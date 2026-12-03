@@ -228,10 +228,10 @@ fn run_taffy_pass(
         tstyle.position = taffy::Position::Absolute;
         if s.has_inset_zero {
           tstyle.inset = taffy::Rect {
-            left: length(0.0),
-            right: length(0.0),
-            top: length(0.0),
-            bottom: length(0.0),
+            left: length(0.0_f32),
+            right: length(0.0_f32),
+            top: length(0.0_f32),
+            bottom: length(0.0_f32),
           };
         }
       }
@@ -398,7 +398,7 @@ fn run_taffy_pass(
           } else {
             tstyle.size.width = length(w);
             if !images_loaded && tstyle.size.height == Dimension::Auto {
-              tstyle.size.height = length(0.0);
+              tstyle.size.height = length(0.0_f32);
             }
           }
         }
@@ -437,7 +437,7 @@ fn run_taffy_pass(
             if let Some(r) = eff_ratio {
               tstyle.aspect_ratio = Some(r);
             } else if !images_loaded && tstyle.size.height == Dimension::Auto {
-              tstyle.size.height = length(0.0);
+              tstyle.size.height = length(0.0_f32);
             }
           } else if let Some(m) = meta.filter(|m| m.width > 0 && m.height > 0) {
             let mut w = m.width as f32;
@@ -462,7 +462,7 @@ fn run_taffy_pass(
             tstyle.size.width = length(w);
             tstyle.size.height = length(h);
           } else if !images_loaded && tstyle.size.height == Dimension::Auto {
-            tstyle.size.height = length(0.0);
+            tstyle.size.height = length(0.0_f32);
           } else if images_loaded {
             // Unsniffed image (e.g. `.svg` logo inside `<a>`) without explicit width/height:
             // avoid collapsing an interactive icon/logo to 0x0!
@@ -478,7 +478,7 @@ fn run_taffy_pass(
                 tstyle.size.width = length(48.0_f32.min(viewport_w));
               }
               if tstyle.size.height == Dimension::Auto {
-                tstyle.size.height = length(24.0);
+                tstyle.size.height = length(24.0_f32);
               }
             }
           }
@@ -626,10 +626,10 @@ fn run_taffy_pass(
           }
         } else if el.tag == "input" {
           if tstyle.size.width == Dimension::Auto {
-            tstyle.size.width = length(160.0);
+            tstyle.size.width = length(160.0_f32);
           }
           if tstyle.size.height == Dimension::Auto {
-            tstyle.size.height = length(32.0);
+            tstyle.size.height = length(32.0_f32);
           }
         } else if st.is_some_and(|s| {
           s.has_pseudo_content
