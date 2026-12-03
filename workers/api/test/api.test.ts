@@ -92,6 +92,11 @@ describe('riplh-api Cloudflare Worker (live workerd + D1 + R2 + Queue)', () => {
       headers: { authorization: 'Bearer wrong_key' },
     }), testEnv)
     expect(badAuth.status).toBe(401)
+    expect(badAuth.headers.get('x-request-id')).toBeTruthy()
+    const errBody = await badAuth.json() as { error: { code: string, retryable: boolean, requestId: string } }
+    expect(errBody.error.code).toBe('unauthorized')
+    expect(errBody.error.retryable).toBe(false)
+    expect(errBody.error.requestId).toBeTruthy()
   })
 
   it('runs POST /v1/audit with CrUX field data and optional full LHR', async () => {
@@ -201,10 +206,11 @@ describe('riplh-api Cloudflare Worker (live workerd + D1 + R2 + Queue)', () => {
     expect(acmeListed.count).toBe(0)
   })
 
-  it('queues async slices and completes them via the Queue consumer with webhook callback', async () => {
+  it('queues async slices and completes them via the Queue consumer with signed webhook callback', async () => {
     const queued: SliceQueueMessage[] = []
-    const webhooks: unknown[] = []
+    const webhooks: Array<{ body: unknown, signature: string | null }> = []
     const testEnv = makeEnv({
+      RIPLH_WEBHOOK_SECRET: 'whsec_test_secret',
       SLICE_QUEUE: {
         send: async (msg) => {
           queued.push(msg)
@@ -215,7 +221,11 @@ describe('riplh-api Cloudflare Worker (live workerd + D1 + R2 + Queue)', () => {
     const mockFetch: typeof fetch = async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString()
       if (url === 'https://hooks.nuxtseo.test/riplh') {
-        webhooks.push(JSON.parse(String(init?.body ?? '{}')))
+        const hdrs = new Headers(init?.headers)
+        webhooks.push({
+          body: JSON.parse(String(init?.body ?? '{}')),
+          signature: hdrs.get('x-riplh-signature'),
+        })
         return new Response('ok', { status: 200 })
       }
       if (url.endsWith('/robots.txt') || url.endsWith('/llms.txt'))
@@ -257,6 +267,7 @@ describe('riplh-api Cloudflare Worker (live workerd + D1 + R2 + Queue)', () => {
     )
     expect(acked).toBe(true)
     expect(webhooks).toHaveLength(1)
+    expect(webhooks[0]?.signature).toMatch(/^t=\d+,v1=[0-9a-f]{64}$/)
 
     const job = await client.getJob(enqueued.jobId)
     expect(job.status).toBe('completed')

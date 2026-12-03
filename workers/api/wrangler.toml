@@ -9,7 +9,7 @@ enabled = true
 [[d1_databases]]
 binding = "DB"
 database_name = "riplh-api"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "0409958e-0a68-47d8-aaf7-3b1a1e519482"
 migrations_dir = "migrations"
 
 [[r2_buckets]]
