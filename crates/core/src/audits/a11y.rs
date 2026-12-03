@@ -2447,7 +2447,7 @@ fn rule_aria_prohibited_attr(doc: &Document, styles: &StyleEngine) -> A11yRuleOu
     let has_any_aria = el
       .attrs
       .iter()
-      .any(|(k, _)| k.len() > 5 && k[..5].eq_ignore_ascii_case("aria-"));
+      .any(|(k, _)| k.len() > 5 && k.as_bytes()[..5].eq_ignore_ascii_case(b"aria-"));
     if !has_any_aria {
       continue;
     }
