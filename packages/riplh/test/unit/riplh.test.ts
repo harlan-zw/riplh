@@ -110,4 +110,13 @@ describe('riplh native NAPI engine', () => {
     expect(calls.get('https://example.com/robots.txt')).toBe(1)
     expect(calls.get('https://example.com/llms.txt')).toBe(1)
   })
+
+  it('rejects non-HTML responses such as docx and pdf without auditing binary bodies', async () => {
+    const mockFetch: typeof fetch = async () => new Response('PK\x03\x04binary', {
+      status: 200,
+      headers: { 'content-type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' },
+    })
+    const auditor = createAuditor({ fetch: mockFetch })
+    await expect(auditor.auditUrl('https://example.com/checklist.docx')).rejects.toThrow('non-HTML')
+  })
 })

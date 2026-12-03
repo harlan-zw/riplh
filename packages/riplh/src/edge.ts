@@ -6,10 +6,10 @@ import {
   extractPageSnapshotJson as _extractPageSnapshotJson,
   finalizePageAuditJson as _finalizePageAuditJson,
 } from '../wasm-bundler/riplh_edge.js'
-import { createEngineApi, createMemoryCache } from './runner.js'
+import { createEngineApi, createMemoryCache, isHtmlContentType } from './runner.js'
 import { wasmPanicError } from './wasm-panic.js'
 
-export { createMemoryCache }
+export { createMemoryCache, isHtmlContentType }
 export type * from './types.js'
 
 function wrap<T extends (...args: any[]) => string>(fn: T): T {
