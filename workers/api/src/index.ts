@@ -167,6 +167,7 @@ export async function handleQueue(
           jobId,
           siteKey: result.siteKey,
           buildKey: result.buildKey,
+          hostOutcome: result.hostOutcome,
           stats: result.stats,
         })
         const headers: Record<string, string> = { 'content-type': 'application/json' }

@@ -273,4 +273,150 @@ describe('riplh-api Cloudflare Worker (live workerd + D1 + R2 + Queue)', () => {
     expect(job.status).toBe('completed')
     expect(job.pages_audited).toBe(1)
   })
+
+  it('enforces origin-scoped headers, excludePaths, and pre-supplied HTML without leaking secrets to CDNs', async () => {
+    const testEnv = makeEnv()
+    const seenHeaders = new Map<string, Record<string, string>>()
+
+    const originFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      const hdrs: Record<string, string> = {}
+      new Headers(init?.headers).forEach((v, k) => {
+        hdrs[k.toLowerCase()] = v
+      })
+      seenHeaders.set(url, hdrs)
+
+      if (url.endsWith('/robots.txt') || url.endsWith('/llms.txt'))
+        return new Response('User-agent: *\nAllow: /\n', { status: 200, headers: { 'content-type': 'text/plain' } })
+      if (url === 'https://cdn.thirdparty.test/ext.css')
+        return new Response('body { color: #000; }', { status: 200, headers: { 'content-type': 'text/css' } })
+      if (url === 'https://scoped.example/ok') {
+        const html = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="description" content="Scoped page test."><link rel="stylesheet" href="https://cdn.thirdparty.test/ext.css"><title>Scoped</title></head><body><main><h1>Scoped</h1></main></body></html>`
+        return new Response(html, { status: 200, headers: { 'content-type': 'text/html' } })
+      }
+      return new Response('Not found', { status: 404 })
+    }
+
+    const client = createRiplhClient({
+      baseUrl: 'https://api.riplh.test',
+      apiKey: 'sk_nuxtseo',
+      fetch: (input, init) => handleFetch(new Request(input, init), testEnv, undefined, originFetch),
+    })
+
+    const res = await client.runSlice({
+      siteKey: 'scoped.example',
+      origin: 'https://scoped.example',
+      buildKey: 'b-scoped',
+      fetchPolicy: {
+        origin: 'https://scoped.example',
+        userAgent: 'NuxtSEOBot/1.0 (+https://nuxtseo.com/bot)',
+        headers: {
+          'x-custom-waf-bypass': 'super-secret-token',
+          'signature-agent': 'sig1="https://nuxtseo.com";type=directory',
+        },
+        excludePaths: ['/admin/**', '/preview/*'],
+      },
+      pages: [
+        'https://scoped.example/ok',
+        'https://scoped.example/admin/secret',
+        { url: 'https://scoped.example/inline', html: sampleHtml('Pre-fetched') },
+      ],
+    })
+
+    expect(res.stats?.pagesAudited).toBe(2)
+    expect(res.stats?.pagesSkipped).toBe(1)
+    expect(res.hostOutcome?.answer).toBe('answered')
+    expect(res.hostOutcome?.rateLimited).toBe(false)
+    // Excluded path and pre-supplied HTML page were never fetched
+    expect(seenHeaders.has('https://scoped.example/admin/secret')).toBe(false)
+    expect(seenHeaders.has('https://scoped.example/inline')).toBe(false)
+    // Exact origin received custom WAF bypass + Web Bot Auth + NuxtSEOBot UA
+    expect(seenHeaders.get('https://scoped.example/ok')?.['x-custom-waf-bypass']).toBe('super-secret-token')
+    expect(seenHeaders.get('https://scoped.example/ok')?.['user-agent']).toBe('NuxtSEOBot/1.0 (+https://nuxtseo.com/bot)')
+    // Third-party CDN NEVER received customer allowlist header!
+    expect(seenHeaders.get('https://cdn.thirdparty.test/ext.css')?.['x-custom-waf-bypass']).toBeUndefined()
+  })
+
+  it('fast-aborts remaining slice pages on Cloudflare bot challenge and persists zero rows', async () => {
+    const testEnv = makeEnv()
+    const fetchedUrls: string[] = []
+
+    const challengeFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      fetchedUrls.push(url)
+      if (url.endsWith('/robots.txt') || url.endsWith('/llms.txt'))
+        return new Response('', { status: 403, headers: { 'cf-mitigated': 'challenge' } })
+      return new Response('<html><title>Just a moment...</title></html>', {
+        status: 403,
+        headers: { 'content-type': 'text/html', 'cf-mitigated': 'challenge' },
+      })
+    }
+
+    const client = createRiplhClient({
+      baseUrl: 'https://api.riplh.test',
+      apiKey: 'sk_nuxtseo',
+      fetch: (input, init) => handleFetch(new Request(input, init), testEnv, undefined, challengeFetch),
+    })
+
+    const res = await client.runSlice({
+      siteKey: 'blocked.example',
+      origin: 'https://blocked.example',
+      buildKey: 'b-blocked',
+      fetchPolicy: { origin: 'https://blocked.example', intervalMs: 1 },
+      pages: [
+        'https://blocked.example/p1',
+        'https://blocked.example/p2',
+        'https://blocked.example/p3',
+      ],
+    })
+
+    expect(res.stats?.pagesAudited).toBe(0)
+    expect(res.stats?.d1Writes).toBe(0)
+    expect(res.hostOutcome?.answer).toBe('refused')
+    expect(res.hostOutcome?.challengeProvider).toBe('cloudflare')
+    expect(res.hostOutcome?.abortedRemaining).toBe(2)
+    // p2 and p3 were never fetched after p1 hit the Cloudflare challenge
+    expect(fetchedUrls).toContain('https://blocked.example/p1')
+    expect(fetchedUrls).not.toContain('https://blocked.example/p2')
+    expect(fetchedUrls).not.toContain('https://blocked.example/p3')
+  })
+
+  it('fast-aborts on consecutive HTTP 429 rate limits and reports rateLimited', async () => {
+    const testEnv = makeEnv()
+    const fetchedUrls: string[] = []
+
+    const rateLimitedFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      fetchedUrls.push(url)
+      if (url.endsWith('/robots.txt') || url.endsWith('/llms.txt'))
+        return new Response('User-agent: *\nAllow: /\n', { status: 200, headers: { 'content-type': 'text/plain' } })
+      return new Response('Too Many Requests', { status: 429, headers: { 'content-type': 'text/html' } })
+    }
+
+    const client = createRiplhClient({
+      baseUrl: 'https://api.riplh.test',
+      apiKey: 'sk_nuxtseo',
+      fetch: (input, init) => handleFetch(new Request(input, init), testEnv, undefined, rateLimitedFetch),
+    })
+
+    const res = await client.runSlice({
+      siteKey: 'ratelimited.example',
+      origin: 'https://ratelimited.example',
+      buildKey: 'b-rl',
+      fetchPolicy: { origin: 'https://ratelimited.example', intervalMs: 1 },
+      pages: [
+        'https://ratelimited.example/p1',
+        'https://ratelimited.example/p2',
+        'https://ratelimited.example/p3',
+        'https://ratelimited.example/p4',
+      ],
+    })
+
+    expect(res.stats?.pagesAudited).toBe(0)
+    expect(res.hostOutcome?.answer).toBe('refused')
+    expect(res.hostOutcome?.rateLimited).toBe(true)
+    expect(res.hostOutcome?.abortedRemaining).toBe(2)
+    expect(fetchedUrls).not.toContain('https://ratelimited.example/p3')
+    expect(fetchedUrls).not.toContain('https://ratelimited.example/p4')
+  })
 })
