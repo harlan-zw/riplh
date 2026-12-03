@@ -51,3 +51,7 @@ oxc_span = { version = "0.56", optional = true }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "audit_bench"
+harness = false
