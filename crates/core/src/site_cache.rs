@@ -146,9 +146,18 @@ pub fn analyze_asset(input: &AssetAnalyzeInput) -> CachedAssetSummary {
         let dec = decoded_bytes.unwrap_or(code.len()).max(code.len());
         decoded_bytes = Some(dec);
         let xfer = if input.transfer_bytes > 0 { input.transfer_bytes } else { dec };
+        let capped_code = if code.len() > crate::css::MAX_CSS_BYTES_PER_SHEET {
+          let mut end = crate::css::MAX_CSS_BYTES_PER_SHEET;
+          while end > 0 && !code.is_char_boundary(end) {
+            end -= 1;
+          }
+          &code[..end]
+        } else {
+          code.as_str()
+        };
         script_summary = Some(analyze_single_script(
           &input.url,
-          code,
+          capped_code,
           dec,
           xfer,
           input.is_first_party,
@@ -164,11 +173,20 @@ pub fn analyze_asset(input: &AssetAnalyzeInput) -> CachedAssetSummary {
         let dec = decoded_bytes.unwrap_or(css.len()).max(css.len());
         decoded_bytes = Some(dec);
         let xfer = if input.transfer_bytes > 0 { input.transfer_bytes } else { dec };
+        let capped_css = if css.len() > crate::css::MAX_CSS_BYTES_PER_SHEET {
+          let mut end = crate::css::MAX_CSS_BYTES_PER_SHEET;
+          while end > 0 && !css.is_char_boundary(end) {
+            end -= 1;
+          }
+          &css[..end]
+        } else {
+          css.as_str()
+        };
         let mut unminified = None;
-        if css.len() >= 2048 {
-          let tok = compute_css_token_length(css);
-          if css.len() > tok {
-            let ratio = (css.len() - tok) as f64 / css.len() as f64;
+        if capped_css.len() >= 2048 {
+          let tok = compute_css_token_length(capped_css);
+          if capped_css.len() > tok {
+            let ratio = (capped_css.len() - tok) as f64 / capped_css.len() as f64;
             let wasted = (xfer as f64 * ratio).round() as usize;
             if ratio >= 0.10 && wasted >= 2048 {
               unminified = Some((xfer, wasted, ratio * 100.0));
@@ -176,7 +194,7 @@ pub fn analyze_asset(input: &AssetAnalyzeInput) -> CachedAssetSummary {
           }
         }
         let mut imports = Vec::new();
-        for line in css.split(';') {
+        for line in capped_css.split(';') {
           let trimmed = line.trim();
           if trimmed.len() > 8 && trimmed[..7].eq_ignore_ascii_case("@import")
             && let Some(u) = extract_quoted_url(&trimmed[7..]) {
@@ -189,7 +207,7 @@ pub fn analyze_asset(input: &AssetAnalyzeInput) -> CachedAssetSummary {
         css_summary = Some(CachedStylesheetSummary {
           unminified,
           imports,
-          content_hash: fnv1a_64(css.as_bytes()),
+          content_hash: fnv1a_64(capped_css.as_bytes()),
         });
       }
     }
