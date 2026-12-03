@@ -7,7 +7,7 @@ export default defineConfig({
         test: {
           name: 'node',
           environment: 'node',
-          include: ['./packages/riplh/test/**/*.test.ts'],
+          include: ['./packages/riplh/test/**/*.test.ts', './bench/**/*.test.ts'],
         },
       }),
     ],

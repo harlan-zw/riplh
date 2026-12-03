@@ -1,0 +1,123 @@
+name: Bundle Size Analysis
+
+on:
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.number || github.sha }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: filter
+        run: |
+          changed=$(git diff --name-only "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}")
+          non_md=$(printf '%s\n' "$changed" | grep -v '\.md$' || true)
+          if [ -n "$non_md" ]; then echo "code=true" >> "$GITHUB_OUTPUT"; else echo "code=false" >> "$GITHUB_OUTPUT"; fi
+
+  analyze-bundle-size:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24.x
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: crates -> target
+
+      - uses: taiki-e/install-action@83ac0ad63c0167e6f06796fab0fce28db1bf3db0 # v2.87.22
+        with:
+          tool: wasm-pack,wasm-opt
+
+      - name: Build base branch artifacts
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          pr_sha=$(git rev-parse HEAD)
+          trap 'git checkout --force --detach "$pr_sha"' EXIT
+
+          git checkout --force --detach "$BASE_SHA"
+          rm -rf /tmp/base-pkg
+          mkdir -p /tmp/base-pkg
+
+          pnpm install --frozen-lockfile
+          pnpm build
+          cp -R packages/riplh/. /tmp/base-pkg/
+
+          git checkout --force --detach "$pr_sha"
+          trap - EXIT
+
+      - name: Build pull request artifacts
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - name: Run performance and WASM memory benchmarks
+        run: |
+          NODE_FLAGS="--expose-gc"
+          RIPLH_PERF_PKG=/tmp/base-pkg node $NODE_FLAGS bench/perf-ci.mjs > /tmp/base-perf.json \
+            || { echo "::warning::base perf run failed; perf deltas will be reported as new"; echo '{}' > /tmp/base-perf.json; }
+          node $NODE_FLAGS bench/perf-ci.mjs > /tmp/pr-perf.json \
+            || { echo "::warning::PR perf run failed; perf section omitted"; echo '{}' > /tmp/pr-perf.json; }
+
+      - name: Resolve baseline label
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          short_sha=$(git rev-parse --short "$BASE_SHA")
+          date=$(git show -s --format=%cs "$BASE_SHA")
+          echo "BASE_LABEL=$BASE_REF @ $short_sha · $date" >> "$GITHUB_ENV"
+
+      - name: Generate bundle and perf report
+        env:
+          BASE_PKG_DIR: /tmp/base-pkg
+          BASE_PERF: /tmp/base-perf.json
+          PR_PERF: /tmp/pr-perf.json
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPORT_DIR: ${{ runner.temp }}/bundle-size-report
+        run: |
+          mkdir -p "$REPORT_DIR"
+          node bench/analyze.ts | tee "$REPORT_DIR/report.md"
+          cat "$REPORT_DIR/report.md" >> "$GITHUB_STEP_SUMMARY"
+          cp /tmp/base-perf.json /tmp/pr-perf.json "$REPORT_DIR/"
+          printf '%s\n' "$PR_NUMBER" > "$REPORT_DIR/pr-number.txt"
+          printf '%s\n' "$HEAD_SHA" > "$REPORT_DIR/head-sha.txt"
+
+      - name: Upload bundle report
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: bundle-size-report
+          path: ${{ runner.temp }}/bundle-size-report
+          if-no-files-found: error
+          retention-days: 1
