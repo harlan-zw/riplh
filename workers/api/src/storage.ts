@@ -1,0 +1,286 @@
+import type {
+  CachedSiteAssetBlob,
+  D1DatabaseLike,
+  PageAuditSummary,
+  R2BucketLike,
+} from './types.js'
+
+interface ExistingPageState {
+  page_key: string
+  etag: string | null
+  content_hash: string
+  audit_hash: string
+}
+
+interface PageAuditRow {
+  tenant_id: string
+  site_key: string
+  page_key: string
+  url: string
+  final_url: string
+  status_code: number
+  etag: string | null
+  content_hash: string
+  audit_hash: string
+  build_key: string
+  seo_score: number | null
+  a11y_score: number | null
+  bp_score: number | null
+  perf_score: number | null
+  agentic_score: number | null
+  perf_source: 'crux' | 'static'
+  failing_json: string
+  csr_shell: number
+  lhr_r2_key: string | null
+  wasm_ms: number
+  audited_at: number
+}
+
+const MAX_CACHED_ASSETS_IN_BLOB = 64
+
+export function siteAssetCacheKey(tenantId: string, siteKey: string, buildKey: string): string {
+  return `assets/v1/${encodeURIComponent(tenantId)}/${encodeURIComponent(siteKey)}/${encodeURIComponent(buildKey)}.json`
+}
+
+export async function loadSiteAssetCache(
+  cache: R2BucketLike,
+  tenantId: string,
+  siteKey: string,
+  buildKey: string,
+): Promise<CachedSiteAssetBlob> {
+  const key = siteAssetCacheKey(tenantId, siteKey, buildKey)
+  const obj = await cache.get(key)
+  if (!obj) {
+    return {
+      version: 1,
+      siteKey,
+      buildKey,
+      updatedAt: Date.now(),
+      assets: {},
+    }
+  }
+  const parsed = await obj.json<Partial<CachedSiteAssetBlob>>()
+  return {
+    version: 1,
+    siteKey,
+    buildKey,
+    updatedAt: parsed.updatedAt ?? Date.now(),
+    robotsTxt: parsed.robotsTxt,
+    llmsTxt: parsed.llmsTxt,
+    assets: parsed.assets ?? {},
+  }
+}
+
+export async function saveSiteAssetCache(
+  cache: R2BucketLike,
+  tenantId: string,
+  blob: CachedSiteAssetBlob,
+): Promise<void> {
+  // Keep blob compact (<~1.5 MiB) so single-GET R2 loads stay sub-10ms in Workers.
+  const keys = Object.keys(blob.assets)
+  if (keys.length > MAX_CACHED_ASSETS_IN_BLOB) {
+    const trimmed: CachedSiteAssetBlob['assets'] = {}
+    for (const k of keys.slice(keys.length - MAX_CACHED_ASSETS_IN_BLOB))
+      trimmed[k] = blob.assets[k]!
+    blob.assets = trimmed
+  }
+  blob.updatedAt = Date.now()
+  await cache.put(
+    siteAssetCacheKey(tenantId, blob.siteKey, blob.buildKey),
+    JSON.stringify(blob),
+    { httpMetadata: { contentType: 'application/json' } },
+  )
+}
+
+export async function loadExistingPageStates(
+  db: D1DatabaseLike,
+  tenantId: string,
+  siteKey: string,
+  pageKeys: string[],
+): Promise<Map<string, ExistingPageState>> {
+  const map = new Map<string, ExistingPageState>()
+  if (pageKeys.length === 0)
+    return map
+  // D1 100-parameter safety chunking (max 50 keys + 2 tenant/site params = 52 params).
+  for (let i = 0; i < pageKeys.length; i += 50) {
+    const chunk = pageKeys.slice(i, i + 50)
+    const placeholders = chunk.map(() => '?').join(',')
+    const { results } = await db
+      .prepare(
+        `SELECT page_key, etag, content_hash, audit_hash
+         FROM page_audits
+         WHERE tenant_id = ? AND site_key = ? AND page_key IN (${placeholders})`,
+      )
+      .bind(tenantId, siteKey, ...chunk)
+      .all<ExistingPageState>()
+    for (const row of results)
+      map.set(row.page_key, row)
+  }
+  return map
+}
+
+export async function upsertChangedPageAudits(
+  db: D1DatabaseLike,
+  summaries: PageAuditSummary[],
+): Promise<number> {
+  if (summaries.length === 0)
+    return 0
+  const stmt = db.prepare(
+    `INSERT INTO page_audits (
+      tenant_id, site_key, page_key, url, final_url, status_code,
+      etag, content_hash, audit_hash, build_key,
+      seo_score, a11y_score, bp_score, perf_score, agentic_score,
+      perf_source, failing_json, csr_shell, lhr_r2_key, wasm_ms, audited_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT (tenant_id, site_key, page_key) DO UPDATE SET
+      url = excluded.url,
+      final_url = excluded.final_url,
+      status_code = excluded.status_code,
+      etag = excluded.etag,
+      content_hash = excluded.content_hash,
+      audit_hash = excluded.audit_hash,
+      build_key = excluded.build_key,
+      seo_score = excluded.seo_score,
+      a11y_score = excluded.a11y_score,
+      bp_score = excluded.bp_score,
+      perf_score = excluded.perf_score,
+      agentic_score = excluded.agentic_score,
+      perf_source = excluded.perf_source,
+      failing_json = excluded.failing_json,
+      csr_shell = excluded.csr_shell,
+      lhr_r2_key = excluded.lhr_r2_key,
+      wasm_ms = excluded.wasm_ms,
+      audited_at = excluded.audited_at`,
+  )
+  const batch = summaries.map(s =>
+    stmt.bind(
+      s.tenantId,
+      s.siteKey,
+      s.pageKey,
+      s.url,
+      s.finalUrl,
+      s.statusCode,
+      s.etag,
+      s.contentHash,
+      s.auditHash,
+      s.buildKey,
+      s.scores.seo,
+      s.scores.accessibility,
+      s.scores.bestPractices,
+      s.scores.performance,
+      s.scores.agentic,
+      s.perfSource,
+      JSON.stringify(s.failingAudits),
+      s.csrShell ? 1 : 0,
+      s.lhrR2Key,
+      s.wasmMs,
+      s.auditedAt,
+    ),
+  )
+  await db.batch(batch)
+  return summaries.length
+}
+
+export async function listSitePageAudits(
+  db: D1DatabaseLike,
+  tenantId: string,
+  siteKey: string,
+  limit = 100,
+  afterPageKey?: string,
+): Promise<PageAuditSummary[]> {
+  const safeLimit = Math.min(Math.max(1, limit), 250)
+  const query = afterPageKey
+    ? `SELECT * FROM page_audits WHERE tenant_id = ? AND site_key = ? AND page_key > ? ORDER BY page_key ASC LIMIT ?`
+    : `SELECT * FROM page_audits WHERE tenant_id = ? AND site_key = ? ORDER BY page_key ASC LIMIT ?`
+  const prepared = afterPageKey
+    ? db.prepare(query).bind(tenantId, siteKey, afterPageKey, safeLimit)
+    : db.prepare(query).bind(tenantId, siteKey, safeLimit)
+  const { results } = await prepared.all<PageAuditRow>()
+  return results.map(r => ({
+    tenantId: r.tenant_id,
+    siteKey: r.site_key,
+    pageKey: r.page_key,
+    url: r.url,
+    finalUrl: r.final_url,
+    statusCode: r.status_code,
+    etag: r.etag,
+    contentHash: r.content_hash,
+    auditHash: r.audit_hash,
+    buildKey: r.build_key,
+    scores: {
+      seo: r.seo_score,
+      accessibility: r.a11y_score,
+      bestPractices: r.bp_score,
+      performance: r.perf_score,
+      agentic: r.agentic_score,
+    },
+    perfSource: r.perf_source,
+    failingAudits: JSON.parse(r.failing_json),
+    csrShell: r.csr_shell === 1,
+    lhrR2Key: r.lhr_r2_key,
+    wasmMs: r.wasm_ms,
+    auditedAt: r.audited_at,
+  }))
+}
+
+export async function createSliceJobRow(
+  db: D1DatabaseLike,
+  params: { jobId: string, tenantId: string, siteKey: string, buildKey: string, pagesTotal: number },
+): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO slice_jobs (job_id, tenant_id, site_key, build_key, status, pages_total, created_at)
+       VALUES (?, ?, ?, ?, 'queued', ?, ?)`,
+    )
+    .bind(params.jobId, params.tenantId, params.siteKey, params.buildKey, params.pagesTotal, Date.now())
+    .run()
+}
+
+export async function completeSliceJobRow(
+  db: D1DatabaseLike,
+  jobId: string,
+  status: 'completed' | 'failed',
+  stats?: {
+    pagesAudited: number
+    pagesUnchanged: number
+    pagesSkipped: number
+    pagesFailed: number
+    assetCacheHits: number
+    assetFetches: number
+    d1Writes: number
+    r2Writes: number
+  },
+  error?: string,
+): Promise<void> {
+  await db
+    .prepare(
+      `UPDATE slice_jobs SET
+         status = ?,
+         pages_audited = ?,
+         pages_unchanged = ?,
+         pages_skipped = ?,
+         pages_failed = ?,
+         asset_cache_hits = ?,
+         asset_fetches = ?,
+         d1_writes = ?,
+         r2_writes = ?,
+         error = ?,
+         completed_at = ?
+       WHERE job_id = ?`,
+    )
+    .bind(
+      status,
+      stats?.pagesAudited ?? 0,
+      stats?.pagesUnchanged ?? 0,
+      stats?.pagesSkipped ?? 0,
+      stats?.pagesFailed ?? 0,
+      stats?.assetCacheHits ?? 0,
+      stats?.assetFetches ?? 0,
+      stats?.d1Writes ?? 0,
+      stats?.r2Writes ?? 0,
+      error ?? null,
+      Date.now(),
+      jobId,
+    )
+    .run()
+}
