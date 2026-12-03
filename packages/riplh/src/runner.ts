@@ -19,6 +19,18 @@ import type {
 
 const MOBILE_UA = 'Mozilla/5.0 (Linux; Android 11; moto g power (2022)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36'
 
+/**
+ * Returns true when an HTTP `Content-Type` header represents an HTML document.
+ * Rejects non-HTML MIME types such as `.docx` (`application/vnd.openxmlformats-officedocument...`),
+ * `.pdf`, JSON, XML feeds, and binary downloads.
+ */
+export function isHtmlContentType(contentType: string | null | undefined): boolean {
+  if (!contentType)
+    return true
+  const mime = contentType.split(';', 1)[0]?.trim().toLowerCase() ?? ''
+  return mime === '' || mime === 'text/html' || mime === 'application/xhtml+xml'
+}
+
 export function createMemoryCache(): SiteAssetCache {
   const assets = new Map<string, CachedAssetSummary>()
   const sheets = new Map<string, CachedStylesheetEntry>()
@@ -140,6 +152,12 @@ export function createEngineApi(bindings: EngineBindings) {
 
       if (!res)
         throw new Error(`Failed to fetch ${url}`)
+
+      const contentType = res.headers.get('content-type')
+      if (!isHtmlContentType(contentType)) {
+        await res.body?.cancel().catch(() => {})
+        throw new Error(`Skipping non-HTML response (${contentType}) for ${current}`)
+      }
 
       const html = await res.text()
       const headers: Record<string, string> = {}

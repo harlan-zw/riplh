@@ -5,9 +5,9 @@ import {
   extractPageSnapshotJson,
   finalizePageAuditJson,
 } from '../napi/index.mjs'
-import { createEngineApi, createMemoryCache } from './runner.js'
+import { createEngineApi, createMemoryCache, isHtmlContentType } from './runner.js'
 
-export { createMemoryCache }
+export { createMemoryCache, isHtmlContentType }
 export type * from './types.js'
 
 const api = createEngineApi({
