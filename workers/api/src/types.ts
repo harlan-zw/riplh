@@ -68,6 +68,17 @@ export interface WorkerEnv {
   RIPLH_API_KEYS?: string
   /** Optional single-tenant shorthand secret. */
   RIPLH_API_KEY?: string
+  /** Optional HMAC-SHA256 secret used to sign outgoing slice webhooks (`x-riplh-signature`). */
+  RIPLH_WEBHOOK_SECRET?: string
+}
+
+export interface ApiErrorEnvelope {
+  error: {
+    code: string
+    message: string
+    retryable: boolean
+    requestId: string
+  }
 }
 
 // ── Domain types ──

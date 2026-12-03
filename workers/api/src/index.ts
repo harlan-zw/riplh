@@ -1,4 +1,5 @@
 import type {
+  ApiErrorEnvelope,
   ExecutionContextLike,
   MessageBatchLike,
   SingleAuditRequest,
@@ -10,11 +11,45 @@ import { authenticateRequest } from './auth.js'
 import { runSingleAudit, runSliceAudit } from './slice-engine.js'
 import { completeSliceJobRow, createSliceJobRow, listSitePageAudits } from './storage.js'
 
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'content-type': 'application/json; charset=utf-8' },
-  })
+export const RIPLH_PRIORITY_HEADER = 'x-riplh-priority'
+export const RIPLH_SIGNATURE_HEADER = 'x-riplh-signature'
+
+function jsonResponse(body: unknown, status = 200, requestId?: string): Response {
+  const headers: Record<string, string> = { 'content-type': 'application/json; charset=utf-8' }
+  if (requestId)
+    headers['x-request-id'] = requestId
+  return new Response(JSON.stringify(body), { status, headers })
+}
+
+function errorResponse(
+  status: number,
+  code: string,
+  message: string,
+  requestId: string,
+  retryable = false,
+): Response {
+  const body: ApiErrorEnvelope = {
+    error: { code, message, retryable, requestId },
+  }
+  return jsonResponse(body, status, requestId)
+}
+
+export async function signWebhookPayload(
+  secret: string,
+  timestampSec: number,
+  body: string,
+): Promise<string> {
+  const enc = new TextEncoder()
+  const key = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  )
+  const mac = await crypto.subtle.sign('HMAC', key, enc.encode(`${timestampSec}.${body}`))
+  const hex = Array.from(new Uint8Array(mac), b => b.toString(16).padStart(2, '0')).join('')
+  return `t=${timestampSec},v1=${hex}`
 }
 
 export async function handleFetch(
@@ -23,6 +58,7 @@ export async function handleFetch(
   _ctx?: ExecutionContextLike,
   fetcher?: typeof globalThis.fetch,
 ): Promise<Response> {
+  const requestId = request.headers.get('x-request-id') || crypto.randomUUID()
   const url = new URL(request.url)
 
   if (request.method === 'GET' && url.pathname === '/health') {
@@ -32,14 +68,14 @@ export async function handleFetch(
       version: '0.1.0',
       implementedAudits: 121,
       totalAudits: 162,
-    })
+    }, 200, requestId)
   }
 
   const auth = authenticateRequest(request, env)
   if (auth._tag === 'Err') {
     if (auth.error._tag === 'MisconfiguredAuth')
-      return jsonResponse({ error: 'API keys not configured' }, 503)
-    return jsonResponse({ error: 'Unauthorized' }, 401)
+      return errorResponse(503, 'auth_misconfigured', 'API keys not configured', requestId, false)
+    return errorResponse(401, 'unauthorized', 'Missing or invalid Bearer token', requestId, false)
   }
   const { tenantId } = auth.value
 
@@ -47,13 +83,13 @@ export async function handleFetch(
   if (request.method === 'POST' && url.pathname === '/v1/audit') {
     const body = await request.json().catch(() => null) as Partial<SingleAuditRequest> | null
     if (!body || typeof body.url !== 'string' || !body.url)
-      return jsonResponse({ error: 'Missing required field: url' }, 400)
+      return errorResponse(400, 'invalid_request', 'Missing required field: url', requestId, false)
     try {
       const result = await runSingleAudit(env, tenantId, body as SingleAuditRequest, { fetcher })
-      return jsonResponse(result)
+      return jsonResponse(result, 200, requestId)
     }
     catch (err) {
-      return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 422)
+      return errorResponse(422, 'audit_failed', err instanceof Error ? err.message : String(err), requestId, false)
     }
   }
 
@@ -61,9 +97,9 @@ export async function handleFetch(
   if (request.method === 'POST' && url.pathname === '/v1/slices') {
     const body = await request.json().catch(() => null) as Partial<SliceAuditRequest> | null
     if (!body || typeof body.siteKey !== 'string' || !body.siteKey || !Array.isArray(body.pages) || body.pages.length === 0)
-      return jsonResponse({ error: 'Missing required fields: siteKey and non-empty pages[]' }, 400)
+      return errorResponse(400, 'invalid_request', 'Missing required fields: siteKey and non-empty pages[]', requestId, false)
     if (body.pages.length > 25)
-      return jsonResponse({ error: 'Maximum 25 pages per slice' }, 400)
+      return errorResponse(400, 'slice_too_large', 'Maximum 25 pages per slice', requestId, false)
 
     const sliceReq = body as SliceAuditRequest
     const jobId = crypto.randomUUID()
@@ -71,7 +107,7 @@ export async function handleFetch(
 
     if (sliceReq.async) {
       if (!env.SLICE_QUEUE)
-        return jsonResponse({ error: 'Async queue binding SLICE_QUEUE is unavailable' }, 503)
+        return errorResponse(503, 'queue_unavailable', 'Async queue binding SLICE_QUEUE is unavailable', requestId, true)
       await createSliceJobRow(env.DB, {
         jobId,
         tenantId,
@@ -80,11 +116,11 @@ export async function handleFetch(
         pagesTotal: sliceReq.pages.length,
       })
       await env.SLICE_QUEUE.send({ jobId, tenantId, request: sliceReq })
-      return jsonResponse({ jobId, siteKey: sliceReq.siteKey, buildKey, status: 'queued' }, 202)
+      return jsonResponse({ jobId, siteKey: sliceReq.siteKey, buildKey, status: 'queued' }, 202, requestId)
     }
 
     const result = await runSliceAudit(env, tenantId, jobId, sliceReq, { fetcher })
-    return jsonResponse(result)
+    return jsonResponse(result, 200, requestId)
   }
 
   // GET /v1/sites/:siteKey/audits — read latest compact page audit summaries for a site
@@ -94,7 +130,7 @@ export async function handleFetch(
     const limit = Number(url.searchParams.get('limit') || 100)
     const after = url.searchParams.get('after') || undefined
     const audits = await listSitePageAudits(env.DB, tenantId, siteKey, limit, after)
-    return jsonResponse({ siteKey, count: audits.length, audits })
+    return jsonResponse({ siteKey, count: audits.length, audits }, 200, requestId)
   }
 
   // GET /v1/jobs/:jobId — inspect async slice job status & telemetry
@@ -106,11 +142,11 @@ export async function handleFetch(
       .bind(jobId, tenantId)
       .first()
     if (!row)
-      return jsonResponse({ error: 'Job not found' }, 404)
-    return jsonResponse(row)
+      return errorResponse(404, 'not_found', 'Job not found', requestId, false)
+    return jsonResponse(row, 200, requestId)
   }
 
-  return jsonResponse({ error: 'Not found' }, 404)
+  return errorResponse(404, 'not_found', 'Not found', requestId, false)
 }
 
 export async function handleQueue(
@@ -126,17 +162,19 @@ export async function handleQueue(
       await completeSliceJobRow(env.DB, jobId, 'completed', result.stats)
 
       if (request.webhookUrl) {
-        await fetchImpl(request.webhookUrl, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            event: 'slice.completed',
-            jobId,
-            siteKey: result.siteKey,
-            buildKey: result.buildKey,
-            stats: result.stats,
-          }),
+        const payload = JSON.stringify({
+          event: 'slice.completed',
+          jobId,
+          siteKey: result.siteKey,
+          buildKey: result.buildKey,
+          stats: result.stats,
         })
+        const headers: Record<string, string> = { 'content-type': 'application/json' }
+        if (env.RIPLH_WEBHOOK_SECRET) {
+          const ts = Math.floor(Date.now() / 1000)
+          headers[RIPLH_SIGNATURE_HEADER] = await signWebhookPayload(env.RIPLH_WEBHOOK_SECRET, ts, payload)
+        }
+        await fetchImpl(request.webhookUrl, { method: 'POST', headers, body: payload })
       }
       msg.ack()
     }

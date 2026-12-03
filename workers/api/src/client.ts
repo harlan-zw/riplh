@@ -1,4 +1,5 @@
 import type {
+  ApiErrorEnvelope,
   PageAuditSummary,
   SingleAuditRequest,
   SingleAuditResponse,
@@ -13,29 +14,69 @@ export interface RiplhClientOptions {
   apiKey: string
   /** Pass `env.RIPLH.fetch.bind(env.RIPLH)` for zero-latency Cloudflare Service Binding calls. */
   fetch?: typeof globalThis.fetch
+  /** Request timeout in ms (defaults to 20s, matching gscdump partner client conventions). */
+  timeoutMs?: number
+  /** Hint priority to the upstream Worker (`interactive` vs `background`). */
+  priority?: 'interactive' | 'background'
+}
+
+export class RiplhApiError extends Error {
+  readonly status: number
+  readonly code: string
+  readonly retryable: boolean
+  readonly requestId?: string
+
+  constructor(params: { status: number, code: string, message: string, retryable: boolean, requestId?: string }) {
+    super(params.message)
+    this.name = 'RiplhApiError'
+    this.status = params.status
+    this.code = params.code
+    this.retryable = params.retryable
+    this.requestId = params.requestId
+  }
 }
 
 /**
- * Lightweight typed client for `riplh-api` (mirrors `nuxtseo.com`'s `gscdump-client` boundary).
+ * Lightweight typed client for `riplh-api` following `gscdump.com` v1 error/timeout/priority conventions,
+ * with zero-latency Cloudflare Service Binding support.
  */
 export function createRiplhClient(options: RiplhClientOptions) {
   const fetcher = options.fetch ?? globalThis.fetch
   const base = options.baseUrl.replace(/\/$/, '')
+  const timeoutMs = options.timeoutMs ?? 20_000
 
   async function request<T>(path: string, init?: RequestInit): Promise<T> {
-    const res = await fetcher(`${base}${path}`, {
-      ...init,
-      headers: {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    try {
+      const headers: Record<string, string> = {
         'authorization': `Bearer ${options.apiKey}`,
         'content-type': 'application/json',
-        ...init?.headers,
-      },
-    })
-    if (!res.ok) {
-      const text = await res.text().catch(() => '')
-      throw new Error(`riplh-api ${res.status} on ${path}: ${text.slice(0, 200)}`)
+      }
+      if (options.priority)
+        headers['x-riplh-priority'] = options.priority
+
+      const res = await fetcher(`${base}${path}`, {
+        ...init,
+        signal: controller.signal,
+        headers: { ...headers, ...init?.headers },
+      })
+      if (!res.ok) {
+        const parsed = await res.json().catch(() => null) as Partial<ApiErrorEnvelope> | null
+        const errObj = parsed?.error
+        throw new RiplhApiError({
+          status: res.status,
+          code: errObj?.code ?? 'unknown',
+          message: errObj?.message ?? `riplh-api ${res.status} on ${path}`,
+          retryable: errObj?.retryable ?? res.status >= 500,
+          requestId: errObj?.requestId ?? res.headers.get('x-request-id') ?? undefined,
+        })
+      }
+      return await res.json() as T
     }
-    return await res.json() as T
+    finally {
+      clearTimeout(timer)
+    }
   }
 
   return {
