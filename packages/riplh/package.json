@@ -1,0 +1,82 @@
+{
+  "name": "riplh",
+  "type": "module",
+  "version": "0.1.0",
+  "description": "Zero-Chrome Lighthouse 13.5 and axe-core auditor in Rust and WebAssembly for Node.js and Cloudflare Workers.",
+  "author": {
+    "name": "Harlan Wilton",
+    "email": "harlan@harlanzw.com",
+    "url": "https://harlanzw.com/"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/harlan-zw/riplh",
+    "directory": "packages/riplh"
+  },
+  "sideEffects": [
+    "./wasm-bundler/riplh_edge.js"
+  ],
+  "exports": {
+    ".": {
+      "workerd": {
+        "types": "./dist/edge.d.mts",
+        "default": "./dist/edge.mjs"
+      },
+      "edge-light": {
+        "types": "./dist/edge.d.mts",
+        "default": "./dist/edge.mjs"
+      },
+      "types": "./dist/index.d.mts",
+      "import": {
+        "types": "./dist/index.d.mts",
+        "default": "./dist/index.mjs"
+      },
+      "default": "./dist/index.mjs"
+    },
+    "./wasm": {
+      "types": "./dist/wasm.d.mts",
+      "default": "./dist/wasm.mjs"
+    },
+    "./wasm/*": "./wasm/*"
+  },
+  "main": "./dist/index.mjs",
+  "types": "./dist/index.d.mts",
+  "bin": {
+    "riplh": "./bin/riplh.mjs"
+  },
+  "files": [
+    "bin",
+    "dist",
+    "napi/",
+    "wasm-bundler/",
+    "wasm/"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "obuild",
+    "build:native": "pnpm --dir ../../crates/node run build:platform",
+    "build:edge": "node ../../scripts/build-wasm-edge.mjs --target web --out-dir ../../packages/riplh/wasm --out-name riplh_edge && node ../../scripts/build-wasm-edge.mjs --target bundler --out-dir ../../packages/riplh/wasm-bundler --out-name riplh_edge",
+    "typecheck": "tsc --noEmit",
+    "dev:prepare": "obuild --stub",
+    "test": "vitest run",
+    "test:attw": "attw --pack",
+    "prepack": "pnpm run build"
+  },
+  "dependencies": {},
+  "optionalDependencies": {
+    "@riplh/rust-darwin-arm64": "workspace:*",
+    "@riplh/rust-darwin-x64": "workspace:*",
+    "@riplh/rust-linux-arm64-gnu": "workspace:*",
+    "@riplh/rust-linux-arm64-musl": "workspace:*",
+    "@riplh/rust-linux-x64-gnu": "workspace:*",
+    "@riplh/rust-linux-x64-musl": "workspace:*",
+    "@riplh/rust-win32-arm64-msvc": "workspace:*",
+    "@riplh/rust-win32-x64-msvc": "workspace:*"
+  },
+  "devDependencies": {
+    "@riplh/rust-build": "workspace:*"
+  }
+}

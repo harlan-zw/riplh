@@ -1,0 +1,103 @@
+name: Release
+
+permissions:
+  contents: write
+  id-token: write
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to resume (for example, v0.1.0)
+        required: true
+        type: string
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  native:
+    uses: ./.github/workflows/release-native.yml
+    with:
+      tag: ${{ inputs.tag || github.ref_name }}
+
+  publish:
+    runs-on: ubuntu-latest
+    needs: [native]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          fetch-depth: 0
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: 'https://registry.npmjs.org'
+
+      - run: pnpm config set registry https://registry.npmjs.org
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Flatten native artifacts for napi
+        run: node scripts/stage-napi-artifacts.mjs
+
+      - name: Move WASM edge artifacts
+        run: |
+          mkdir -p packages/riplh/wasm packages/riplh/wasm-bundler
+          cp -v artifacts/wasm-edge/wasm/* packages/riplh/wasm/
+          cp -v artifacts/wasm-edge/wasm-bundler/* packages/riplh/wasm-bundler/
+
+      - name: Generate NAPI index.js and move to npm dirs
+        working-directory: crates/node
+        run: pnpm exec napi artifacts
+
+      - name: Verify every platform package has its binary
+        run: node scripts/verify-npm-artifacts.mjs
+
+      - name: Copy NAPI entry files to distribution package
+        run: |
+          mkdir -p packages/riplh/napi
+          cp crates/node/index.js packages/riplh/napi/index.mjs
+          cp crates/node/index.d.ts packages/riplh/napi/index.d.ts
+          cp crates/node/index.d.ts packages/riplh/napi/index.d.mts
+
+      - name: Build publishable packages
+        run: pnpm --filter './packages/**' run build
+
+      - name: Publish platform packages
+        run: |
+          failed=""
+          for pkg in crates/node/npm/*/; do
+            if [ -f "$pkg/package.json" ]; then
+              name=$(node -p "require('./$pkg/package.json').name")
+              version=$(node -p "require('./$pkg/package.json').version")
+              if npm view "$name@$version" version >/dev/null 2>&1; then
+                echo "Skipping $name@$version (already published)"
+                continue
+              fi
+              pnpm publish --access public --no-git-checks --provenance --filter "$name" || failed="$failed $name"
+            fi
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::Failed to publish platform packages:$failed"
+            exit 1
+          fi
+
+      - name: Publish riplh
+        run: |
+          version=$(node -p "require('./packages/riplh/package.json').version")
+          if ! npm view "riplh@$version" version >/dev/null 2>&1; then
+            pnpm publish --access public --no-git-checks --provenance --filter riplh
+          fi

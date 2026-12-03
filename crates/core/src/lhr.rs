@@ -1,0 +1,351 @@
+//! Exact Lighthouse 13.5.0 `LHR` (Lighthouse Result) JSON builder driven directly by `lh_schema.rs`.
+
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::audits::{AuditEntry, AuditResult};
+use crate::input::AuditInput;
+use crate::lh_schema::{
+  ACCESSIBILITY_REFS, AGENTIC_BROWSING_REFS, BEST_PRACTICES_REFS, CategoryAuditRef,
+  LIGHTHOUSE_SCHEMA_VERSION, PERFORMANCE_REFS, SEO_REFS,
+};
+
+pub trait ScoreableAudit {
+  fn audit_score(&self) -> Option<f64>;
+  fn audit_score_display_mode(&self) -> &str;
+}
+
+impl ScoreableAudit for AuditResult {
+  fn audit_score(&self) -> Option<f64> {
+    self.score
+  }
+  fn audit_score_display_mode(&self) -> &str {
+    self.score_display_mode.as_str()
+  }
+}
+
+impl ScoreableAudit for AuditEntry {
+  fn audit_score(&self) -> Option<f64> {
+    self.score()
+  }
+  fn audit_score_display_mode(&self) -> &str {
+    self.score_display_mode()
+  }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LighthouseResult<A = AuditResult> {
+  pub lighthouse_version: String,
+  pub requested_url: String,
+  pub main_document_url: String,
+  pub final_url: String,
+  pub final_displayed_url: String,
+  pub fetch_time: String,
+  pub gather_mode: String,
+  pub user_agent: String,
+  pub environment: Value,
+  pub config_settings: Value,
+  pub run_warnings: Vec<String>,
+  pub audits: BTreeMap<String, A>,
+  pub categories: BTreeMap<String, CategoryResult>,
+  pub category_groups: Value,
+  pub timing: Value,
+  pub i18n: Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CategoryResult {
+  pub id: String,
+  pub title: String,
+  pub description: String,
+  pub score: Option<f64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub category_score_display_mode: Option<String>,
+  pub audit_refs: Vec<AuditRef>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditRef {
+  pub id: String,
+  pub weight: f64,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub group: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub acronym: Option<String>,
+}
+
+fn to_refs(schema_refs: &[CategoryAuditRef]) -> Vec<AuditRef> {
+  schema_refs
+    .iter()
+    .map(|r| AuditRef {
+      id: r.id.as_str().to_string(),
+      weight: r.weight,
+      group: r.group.map(|s| s.to_string()),
+      acronym: r.acronym.map(|s| s.to_string()),
+    })
+    .collect()
+}
+
+pub fn build_lhr<A: ScoreableAudit>(
+  input: &AuditInput,
+  audits: BTreeMap<String, A>,
+  timestamp: &str,
+  elapsed_ms: f64,
+  run_warnings: Vec<String>,
+) -> LighthouseResult<A> {
+  // Extract (score, mode) into a tiny non-generic map so the 11 KB LHR metadata/category builder
+  // is NEVER monomorphized twice for `AuditResult` vs `AuditEntry` in WASM!
+  let scores: BTreeMap<&str, (Option<f64>, &str)> = audits
+    .iter()
+    .map(|(k, v)| (k.as_str(), (v.audit_score(), v.audit_score_display_mode())))
+    .collect();
+  let categories = build_categories(input, &scores);
+  let (final_url, gather_mode, environment, config_settings, category_groups, timing, i18n) =
+    build_lhr_meta(input, elapsed_ms);
+  LighthouseResult {
+    lighthouse_version: format!("{}-ssr", LIGHTHOUSE_SCHEMA_VERSION),
+    requested_url: input.url.clone(),
+    main_document_url: final_url.clone(),
+    final_url: final_url.clone(),
+    final_displayed_url: final_url,
+    fetch_time: timestamp.to_string(),
+    gather_mode,
+    user_agent: "riplh/0.1.0 (zero-chrome; workerd-compatible)".to_string(),
+    environment,
+    config_settings,
+    run_warnings,
+    audits,
+    categories,
+    category_groups,
+    timing,
+    i18n,
+  }
+}
+
+fn build_categories(
+  input: &AuditInput,
+  audits: &BTreeMap<&str, (Option<f64>, &str)>,
+) -> BTreeMap<String, CategoryResult> {
+  let mut categories = BTreeMap::new();
+  let want_cat = |name: &str| -> bool {
+    match &input.options.only_categories {
+      None => true,
+      Some(list) => list.iter().any(|c| c.eq_ignore_ascii_case(name)),
+    }
+  };
+
+  if want_cat("seo") {
+    let refs = to_refs(SEO_REFS);
+    categories.insert(
+      "seo".to_string(),
+      CategoryResult {
+        id: "seo".to_string(),
+        title: "SEO".to_string(),
+        description: "These checks ensure that your page is following basic search engine optimization advice.".to_string(),
+        score: compute_weighted_score(&refs, audits),
+        category_score_display_mode: None,
+        audit_refs: refs,
+      },
+    );
+  }
+
+  if want_cat("accessibility") {
+    let refs = to_refs(ACCESSIBILITY_REFS);
+    categories.insert(
+      "accessibility".to_string(),
+      CategoryResult {
+        id: "accessibility".to_string(),
+        title: "Accessibility".to_string(),
+        description: "These checks highlight opportunities to improve the accessibility of your web app.".to_string(),
+        score: compute_weighted_score(&refs, audits),
+        category_score_display_mode: None,
+        audit_refs: refs,
+      },
+    );
+  }
+
+  if want_cat("best-practices") {
+    let refs = to_refs(BEST_PRACTICES_REFS);
+    categories.insert(
+      "best-practices".to_string(),
+      CategoryResult {
+        id: "best-practices".to_string(),
+        title: "Best Practices".to_string(),
+        description: "HTTP, HTML, security headers, and static asset hygiene checks.".to_string(),
+        score: compute_weighted_score(&refs, audits),
+        category_score_display_mode: None,
+        audit_refs: refs,
+      },
+    );
+  }
+
+  let is_snapshot = input.options.gather_mode.eq_ignore_ascii_case("snapshot");
+  if want_cat("performance") {
+    let refs = to_refs(PERFORMANCE_REFS);
+    let score = if is_snapshot {
+      None
+    } else {
+      compute_weighted_score(&refs, audits)
+    };
+    categories.insert(
+      "performance".to_string(),
+      CategoryResult {
+        id: "performance".to_string(),
+        title: "Performance".to_string(),
+        description: "SSR critical-path Lantern FCP/LCP + static insights (TBT, lab CLS, and SI opted out).".to_string(),
+        score,
+        category_score_display_mode: None,
+        audit_refs: refs,
+      },
+    );
+  }
+
+  if input.options.include_agentic && want_cat("agentic-browsing") {
+    let refs = to_refs(AGENTIC_BROWSING_REFS);
+    categories.insert(
+      "agentic-browsing".to_string(),
+      CategoryResult {
+        id: "agentic-browsing".to_string(),
+        title: "Agentic Browsing".to_string(),
+        description: "Checks how well AI agents can discover, understand, and interact with this page (Lighthouse 13.5).".to_string(),
+        score: compute_fraction_score(&refs, audits),
+        category_score_display_mode: Some("fraction".to_string()),
+        audit_refs: refs,
+      },
+    );
+  }
+
+  // Optional Lighthouse Plugin-style category for `gpu-a11y` extra semantic checks (per plugins.md)
+  if input.options.include_semantic {
+    let sem_refs = vec![
+      AuditRef { id: "semantic-image-alt-quality".to_string(), weight: 1.0, group: None, acronym: None },
+      AuditRef { id: "semantic-aria-label-role-echo".to_string(), weight: 1.0, group: None, acronym: None },
+      AuditRef { id: "semantic-aria-live-misuse".to_string(), weight: 1.0, group: None, acronym: None },
+    ];
+    categories.insert(
+      "lighthouse-plugin-semantic-a11y".to_string(),
+      CategoryResult {
+        id: "lighthouse-plugin-semantic-a11y".to_string(),
+        title: "Semantic A11y".to_string(),
+        description: "Extra semantic accessibility checks ported from gpu-a11y that standard Lighthouse misses.".to_string(),
+        score: compute_weighted_score(&sem_refs, audits),
+        category_score_display_mode: None,
+        audit_refs: sem_refs,
+      },
+    );
+  }
+
+  categories
+}
+
+fn build_lhr_meta(input: &AuditInput, elapsed_ms: f64) -> (String, String, Value, Value, Value, Value, Value) {
+  let is_snapshot = input.options.gather_mode.eq_ignore_ascii_case("snapshot");
+  let final_url = input.effective_url().to_string();
+  let gather_mode = if is_snapshot { "snapshot" } else { "navigation" }.to_string();
+  let environment = json!({
+    "hostUserAgent": "riplh/0.1.0",
+    "networkUserAgent": "riplh/0.1.0",
+    "benchmarkIndex": 1000,
+    "credits": {
+      "axe-core": "4.14.0-ssr",
+      "ard": "1.0",
+      "taffy": "0.7",
+      "oxc_parser": "0.56"
+    }
+  });
+  let config_settings = json!({
+    "formFactor": input.options.form_factor,
+    "throttlingMethod": if is_snapshot { "provided" } else { "simulate" },
+    "channel": "riplh",
+    "locale": "en-US",
+  });
+  let category_groups = json!({
+    "metrics": { "title": "Metrics" },
+    "insights": { "title": "Insights" },
+    "diagnostics": { "title": "Diagnostics" },
+    "seo-content": { "title": "Content Best Practices" },
+    "seo-crawl": { "title": "Crawling and Indexing" },
+    "a11y-aria": { "title": "ARIA" },
+    "a11y-color-contrast": { "title": "Contrast" },
+    "a11y-names-labels": { "title": "Names and labels" },
+    "a11y-navigation": { "title": "Navigation" },
+    "a11y-language": { "title": "Internationalization and localization" },
+    "a11y-tables-lists": { "title": "Tables and lists" },
+    "a11y-audio-video": { "title": "Audio and video" },
+    "a11y-best-practices": { "title": "Best practices" },
+    "best-practices-trust-safety": { "title": "Trust and Safety" },
+    "best-practices-ux": { "title": "User Experience" },
+    "best-practices-browser-compat": { "title": "Browser Compatibility" },
+    "best-practices-general": { "title": "General" },
+    "agent-accessibility": { "title": "Accessibility for Agents" },
+    "agent-discoverability": { "title": "Agent Discoverability" },
+    "webmcp": { "title": "WebMCP" },
+    "hidden": { "title": "" }
+  });
+  let timing = json!({
+    "total": elapsed_ms,
+    "entries": []
+  });
+  let i18n = json!({
+    "rendererFormattedStrings": {}
+  });
+  (final_url, gather_mode, environment, config_settings, category_groups, timing, i18n)
+}
+
+fn compute_weighted_score(
+  refs: &[AuditRef],
+  audits: &BTreeMap<&str, (Option<f64>, &str)>,
+) -> Option<f64> {
+  let mut weight_sum = 0.0;
+  let mut score_sum = 0.0;
+  for r in refs {
+    if r.weight <= 0.0 {
+      continue;
+    }
+    if let Some(&(score, mode)) = audits.get(r.id.as_str()) {
+      if matches!(mode, "notApplicable" | "informative" | "manual" | "error") {
+        continue;
+      }
+      if let Some(s) = score {
+        weight_sum += r.weight;
+        score_sum += s * r.weight;
+      }
+    }
+  }
+  if weight_sum <= 0.0 {
+    None
+  } else {
+    Some(((score_sum / weight_sum) * 100.0).round() / 100.0)
+  }
+}
+
+fn compute_fraction_score(
+  refs: &[AuditRef],
+  audits: &BTreeMap<&str, (Option<f64>, &str)>,
+) -> Option<f64> {
+  let mut applicable = 0usize;
+  let mut passed = 0usize;
+  for r in refs {
+    if let Some(&(score, mode)) = audits.get(r.id.as_str()) {
+      if matches!(mode, "notApplicable" | "informative" | "manual" | "error") {
+        continue;
+      }
+      if let Some(s) = score {
+        applicable += 1;
+        if s >= 0.9 {
+          passed += 1;
+        }
+      }
+    }
+  }
+  if applicable == 0 {
+    None
+  } else {
+    Some(((passed as f64 / applicable as f64) * 100.0).round() / 100.0)
+  }
+}

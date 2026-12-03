@@ -1,0 +1,1360 @@
+pub mod accname;
+pub mod aria_spec;
+pub mod audits;
+pub mod axe;
+pub mod css;
+pub mod html;
+pub mod image_sniff;
+pub mod input;
+pub mod js_ast;
+pub mod js_eval;
+pub mod layout;
+pub mod lh_schema;
+pub mod lhr;
+pub mod registry;
+pub mod site_cache;
+pub mod sourcemaps;
+pub mod third_party;
+
+use std::collections::{BTreeMap, HashMap};
+
+use serde::Serialize;
+
+use audits::AuditResult;
+use axe::{AxeResults, build_axe_results};
+use css::{CssOptions, compute_styles};
+use html::url::ParsedUrl;
+use html::{Document, NodeId};
+use image_sniff::{ImageMeta, decode_base64, sniff_image_header};
+use input::AuditInput;
+use js_ast::analyze_scripts;
+use layout::compute_layout;
+use lh_schema::ALL_AUDITS;
+use lhr::{LighthouseResult, build_lhr};
+use registry::{AuditDisposition, RegistryCoverage, coverage_summary, disposition, opted_out_audit_result};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FullAuditOutput {
+  pub lhr: LighthouseResult,
+  pub axe: AxeResults,
+  pub stats: AuditStats,
+  pub needs_browser: EscalationSignals,
+  pub coverage: RegistryCoverage,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditStats {
+  pub html_bytes: usize,
+  pub element_count: usize,
+  pub max_dom_depth: usize,
+  pub stylesheets_parsed: usize,
+  pub agentic_passed: usize,
+  pub agentic_applicable: usize,
+  pub ssr_image_cls: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct EscalationSignals {
+  /// True if body has <150 visible chars and external module/JS scripts (likely empty CSR SPA shell).
+  pub empty_spa_shell: bool,
+  /// True if `oxc_parser` detected imperative `navigator.modelContext.registerTool(...)` calls.
+  pub uses_imperative_webmcp: bool,
+  /// True if predicted TBT >= 200ms or eager JS wire bytes > 250 KiB (higher TBT risk).
+  pub heavy_js_tbt_risk: bool,
+  /// Moonshot A: static AST + bundle + hydration TBT estimate in ms.
+  pub predicted_tbt_ms: f64,
+  /// Moonshot A: TBT risk tier ("low" | "moderate" | "high").
+  pub tbt_risk_tier: String,
+  /// Moonshot C: number of pre-paint JS DOM mutations evaluated & applied before CSS/A11y/SEO.
+  pub prepaint_mutations_applied: usize,
+}
+
+pub fn run_audit(input: &AuditInput) -> FullAuditOutput {
+  let mut doc = Document::parse(&input.html);
+  let js = analyze_scripts(&doc, input);
+  if !js.prepaint.mutations.is_empty() {
+    doc.apply_mutations(&js.prepaint.mutations);
+  }
+
+  let is_desktop = input.options.form_factor.eq_ignore_ascii_case("desktop");
+  let (vw, vh) = if is_desktop { (1350.0f32, 940.0f32) } else { (412.0f32, 823.0f32) };
+
+  // Determine whether CSS is even needed if `onlyCategories` excludes accessibility & performance
+  let css_needed = input.options.include_css
+    && match &input.options.only_categories {
+      None => true,
+      Some(cats) => cats.iter().any(|c| {
+        matches!(
+          c.to_ascii_lowercase().as_str(),
+          "accessibility" | "performance" | "best-practices" | "agentic-browsing"
+        )
+      }),
+    };
+
+  let synthetic_root_class = if js.head_adds_dark {
+    Some("dark")
+  } else if js.head_adds_light {
+    Some("light")
+  } else {
+    None
+  };
+
+  let ext_css: Vec<(&str, &str, usize)> = input
+    .stylesheets
+    .iter()
+    .map(|s| {
+      (
+        s.href.as_deref().unwrap_or("external-stylesheet"),
+        s.content.as_str(),
+        s.transfer_bytes.unwrap_or(s.content.len()),
+      )
+    })
+    .collect();
+
+  let html_wire_bytes = input.html_transfer_bytes.unwrap_or_else(|| {
+    let ce = input.header("content-encoding").unwrap_or("").to_ascii_lowercase();
+    if ce.contains("br") {
+      ((input.html.len() as f64) * 0.15).round() as usize
+    } else if ce.contains("gzip") {
+      ((input.html.len() as f64) * 0.22).round() as usize
+    } else {
+      input.html.len()
+    }
+  });
+  let html_compression_ratio = if input.html.is_empty() {
+    1.0
+  } else {
+    (html_wire_bytes as f64 / input.html.len() as f64).clamp(0.10, 1.0)
+  };
+
+  let styles = compute_styles(
+    &doc,
+    &ext_css,
+    &CssOptions {
+      enabled: css_needed,
+      viewport_width_px: vw as f64,
+      viewport_height_px: vh as f64,
+      synthetic_root_class,
+      dark_mode_emulated: js.head_adds_dark,
+      has_theme_toggle_script: js.has_theme_toggle_script,
+      html_compression_ratio,
+    },
+  );
+
+  // Sniff 24-byte image headers from any provided `headerBytesB64` resources
+  let dpr = if is_desktop { 1.0 } else { 1.75 };
+  let img_metas = collect_sniffed_images(&doc, input, vw as f64, js.head_adds_dark, dpr);
+
+  // Run Taffy 2D layout + 2-pass Image-Shift CLS
+  let layout = compute_layout(
+    &doc,
+    &styles,
+    &img_metas,
+    vw,
+    vh,
+    input.options.include_layout && css_needed,
+  );
+
+  let mut audit_map: BTreeMap<String, AuditResult> = BTreeMap::new();
+
+  // 1. SEO (10/10)
+  for a in audits::seo::run_seo_audits(&doc, &styles, input) {
+    audit_map.insert(a.id.clone(), a);
+  }
+
+  // 2. Accessibility (58/58 weighted + 4 unweighted)
+  let a11y_outcomes = audits::a11y::run_a11y_rules(&doc, &styles, &layout);
+  for o in &a11y_outcomes {
+    audit_map.insert(o.id.to_string(), o.to_audit_result(&doc));
+  }
+
+  // 3. Best Practices (12 implemented: HTTPS, doctype, charset, security, Trusted Types, paste AST, image aspect/responsive)
+  for a in audits::best_practices::run_best_practices_audits(&doc, &styles, &layout, &js, &img_metas, input) {
+    audit_map.insert(a.id.clone(), a);
+  }
+
+  // 4. Performance (Lantern FCP/LCP + 15 SSR insights/diagnostics)
+  for a in audits::perf::run_perf_audits(&doc, &styles, &layout, &js, &img_metas, input) {
+    audit_map.insert(a.id.clone(), a);
+  }
+
+  // 5. Agentic Browsing (Lighthouse 13.5: 6/7 implemented + oxc WebMCP AST)
+  let mut agentic_passed = 0usize;
+  let mut agentic_applicable = 0usize;
+  if input.options.include_agentic {
+    for a in audits::agentic::run_agentic_audits(&doc, &styles, input, &a11y_outcomes, &js) {
+      if !matches!(
+        a.score_display_mode.as_str(),
+        "notApplicable" | "informative" | "manual" | "error"
+      )
+        && let Some(s) = a.score {
+          agentic_applicable += 1;
+          if s >= 0.9 {
+            agentic_passed += 1;
+          }
+        }
+      audit_map.insert(a.id.clone(), a);
+    }
+  }
+
+  // 6. Opt-in semantic checks (`gpu-a11y` plugin category)
+  if input.options.include_semantic {
+    for a in audits::semantic::run_semantic_audits(&doc, &styles) {
+      audit_map.insert(a.id.clone(), a);
+    }
+  }
+
+  // 7. Enforce the compile-time 162-rule registry: populate every OptedOut audit honestly with `score: None`
+  for &audit_id in ALL_AUDITS {
+    let key = audit_id.as_str();
+    if !audit_map.contains_key(key) {
+      match disposition(audit_id) {
+        AuditDisposition::OptedOut { reason, note } => {
+          audit_map.insert(key.to_string(), opted_out_audit_result(audit_id, reason, note));
+        }
+        AuditDisposition::Implemented { .. } => {
+          // Should only occur if optional category (e.g. include_agentic=false) was explicitly disabled
+          audit_map.insert(
+            key.to_string(),
+            AuditResult::not_applicable(key, key, "Disabled by AuditOptions.", None),
+          );
+        }
+      }
+    }
+  }
+
+  // Escalation detection (0-byte auto-router hints)
+  let body_text_len = doc
+    .body_node
+    .map(|b| doc.visible_text(b).len())
+    .unwrap_or(0);
+  let has_ext_script = doc.elements_by_tag("script").any(|id| {
+    doc.element(id).is_some_and(|e| e.has_attr("src"))
+  });
+  let eager_js_bytes: usize = input
+    .resources
+    .iter()
+    .filter(|r| r.resource_type == "script" && !r.is_async_or_defer)
+    .map(|r| r.transfer_bytes)
+    .sum();
+  let needs_browser = EscalationSignals {
+    empty_spa_shell: body_text_len < 150 && has_ext_script,
+    uses_imperative_webmcp: !js.imperative_webmcp_tools.is_empty(),
+    heavy_js_tbt_risk: js.tbt.predicted_tbt_ms >= 200.0 || eager_js_bytes > 250_000,
+    predicted_tbt_ms: js.tbt.predicted_tbt_ms,
+    tbt_risk_tier: js.tbt.risk_tier.to_string(),
+    prepaint_mutations_applied: js.prepaint.mutations.len(),
+  };
+
+  let mut run_warnings = Vec::new();
+  if needs_browser.empty_spa_shell {
+    run_warnings.push(
+      "Sparse SSR HTML with external scripts detected (likely CSR SPA shell); escalate to headless Chrome for hydrated DOM.".to_string(),
+    );
+  }
+  if input.options.experimental_tbt {
+    run_warnings.push(
+      "Experimental static AST TBT prediction enabled; total-blocking-time is estimated statically, not from a live V8 trace.".to_string(),
+    );
+  }
+
+  let timestamp = input
+    .fetch_time
+    .as_deref()
+    .unwrap_or("2026-12-03T00:00:00.000Z");
+  let axe = build_axe_results(&doc, input.effective_url(), timestamp, &a11y_outcomes);
+  let lhr = build_lhr(input, audit_map, timestamp, 0.0, run_warnings);
+
+  let stats = AuditStats {
+    html_bytes: input.html.len(),
+    element_count: doc.element_count,
+    max_dom_depth: doc.max_depth,
+    stylesheets_parsed: doc.inline_styles.len() + input.stylesheets.len(),
+    agentic_passed,
+    agentic_applicable,
+    ssr_image_cls: layout.ssr_image_cls,
+  };
+
+  FullAuditOutput {
+    lhr,
+    axe,
+    stats,
+    needs_browser,
+    coverage: coverage_summary(),
+  }
+}
+
+fn collect_sniffed_images(
+  doc: &Document,
+  input: &AuditInput,
+  vw: f64,
+  dark_mode: bool,
+  dpr: f64,
+) -> HashMap<NodeId, ImageMeta> {
+  let mut by_url: HashMap<String, ImageMeta> = HashMap::new();
+  for a in &input.cached_assets {
+    if let Some(meta) = a.image_meta {
+      by_url.insert(a.url.clone(), meta);
+    }
+  }
+  for r in &input.resources {
+    if by_url.contains_key(&r.url) {
+      continue;
+    }
+    if let Some(b64) = &r.header_bytes_b64 {
+      let bytes = decode_base64(b64);
+      if let Some(meta) = sniff_image_header(&bytes) {
+        by_url.insert(r.url.clone(), meta);
+      }
+    }
+  }
+  let mut out = HashMap::new();
+  if by_url.is_empty() {
+    return out;
+  }
+  let base = ParsedUrl::parse(input.effective_url());
+  let lookup = |raw: &str| -> Option<ImageMeta> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+      return None;
+    }
+    let resolved = base
+      .as_ref()
+      .and_then(|b| b.resolve(trimmed))
+      .map(|u| u.href())
+      .unwrap_or_else(|| trimmed.to_string());
+    by_url.get(&resolved).or_else(|| by_url.get(trimmed)).copied()
+  };
+  let target_w = vw * dpr;
+  let lookup_srcset = |srcset: &str| -> Option<ImageMeta> {
+    let mut candidates: Vec<(f64, ImageMeta)> = Vec::new();
+    for part in srcset.split(',') {
+      let mut toks = part.trim().split_ascii_whitespace();
+      let url_part = toks.next().unwrap_or("");
+      let desc = toks.next().unwrap_or("");
+      let Some(meta) = lookup(url_part) else { continue };
+      let score = if let Some(w) = desc.strip_suffix('w').and_then(|s| s.parse::<f64>().ok()) {
+        w
+      } else if let Some(x) = desc.strip_suffix('x').and_then(|s| s.parse::<f64>().ok()) {
+        x * vw
+      } else {
+        vw
+      };
+      candidates.push((score, meta));
+    }
+    if candidates.is_empty() {
+      return None;
+    }
+    candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    candidates
+      .iter()
+      .find(|(s, _)| *s >= target_w)
+      .or_else(|| candidates.last())
+      .map(|(_, m)| *m)
+  };
+
+  for id in doc.elements_by_tag("img") {
+    let Some(el) = doc.element(id) else { continue };
+    // Evaluate `<picture><source media="..." type="..." srcset="...">` in DOM order
+    let mut found = None;
+    let mut matched_picture_source = false;
+    if let Some(parent_id) = doc.nodes[id].parent
+      && doc.element(parent_id).is_some_and(|p| p.tag == "picture") {
+        for child in doc.children(parent_id) {
+          let Some(src_el) = doc.element(child) else { continue };
+          if src_el.tag != "source" {
+            continue;
+          }
+          if let Some(mime) = src_el.attr("type").map(|t| t.trim().to_ascii_lowercase())
+            && !mime.is_empty()
+              && !matches!(
+                mime.as_str(),
+                "image/avif"
+                  | "image/webp"
+                  | "image/png"
+                  | "image/jpeg"
+                  | "image/jpg"
+                  | "image/gif"
+                  | "image/apng"
+                  | "image/svg+xml"
+              )
+            {
+              continue;
+            }
+          if let Some(media) = src_el.attr("media")
+            && !css::eval_media_query(media, vw, dark_mode) {
+              continue;
+            }
+          if let Some(ss) = src_el.attr("srcset").filter(|s| !s.trim().is_empty()) {
+            matched_picture_source = true;
+            found = lookup_srcset(ss);
+            break;
+          }
+        }
+      }
+    if !matched_picture_source {
+      if let Some(ss) = el.attr("srcset") {
+        found = lookup_srcset(ss);
+      }
+      if found.is_none()
+        && let Some(src) = el.attr("src") {
+          found = lookup(src);
+        }
+    }
+    if let Some(meta) = found {
+      out.insert(id, meta);
+    }
+  }
+  out
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::input::{ArdResource, AuditOptions, FetchedResource, ResourceTimingInput, ScriptInput, StylesheetInput};
+  use std::collections::HashMap;
+
+  #[test]
+  fn registry_162_audits_are_complete_and_honest() {
+    let html = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Registry Contract Test</title>
+  <meta name="description" content="Verifies all 162 Lighthouse 13.5.0 audits are mapped and emitted.">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="canonical" href="https://example.com/demo">
+  <style>
+    @layer base, utilities;
+    @layer base { :root { --fg: #111827; --bg: #ffffff; --muted: #d1d5db; } body { color: var(--fg); background: var(--bg); } }
+    @layer utilities { .low-contrast { color: var(--muted); } }
+    p a { text-decoration: inherit; color: #222222; }
+  </style>
+  <script>
+    navigator.modelContext.registerTool({ name: "checkout", description: "Complete order", inputSchema: { type: "object" } });
+  </script>
+</head>
+<body>
+  <main>
+    <h1>Hello World</h1>
+    <p>Please visit our complete <a href="/docs">documentation</a> for full details.</p>
+    <p class="low-contrast">Hard to read muted text</p>
+    <img src="https://example.com/hero.png" alt="Hero banner">
+    <form toolname="search_docs" tooldescription="Search documentation">
+      <label for="q">Query</label>
+      <input id="q" name="query" required toolparamdescription="Search terms">
+      <button type="submit">Search</button>
+    </form>
+  </main>
+</body>
+</html>"#;
+
+    // Valid 24-byte PNG header (1200 x 630)
+    let mut png = Vec::new();
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    png.extend_from_slice(&13u32.to_be_bytes());
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&1200u32.to_be_bytes());
+    png.extend_from_slice(&630u32.to_be_bytes());
+    let png_b64 = encode_b64(&png);
+
+    let input = AuditInput {
+      url: "https://example.com/demo".to_string(),
+      html: html.to_string(),
+      final_url: None,
+      status_code: 200,
+      headers: HashMap::from([
+        ("content-type".to_string(), "text/html; charset=utf-8".to_string()),
+        ("content-encoding".to_string(), "br".to_string()),
+      ]),
+      redirect_chain: vec![],
+      robots_txt: Some(FetchedResource {
+        status: Some(200),
+        content: Some("User-agent: *\nAllow: /\n".to_string()),
+        error_message: None,
+      }),
+      llms_txt: Some(FetchedResource {
+        status: Some(200),
+        content: Some("# Example\n\n> Clean docs for agents.\n\n- [Docs](https://example.com/docs)\n".to_string()),
+        error_message: None,
+      }),
+      ard_catalog: Some(ArdResource {
+        status: Some(200),
+        content: Some(r#"{"specVersion":"1.0","entries":[{"identifier":"urn:air:example.com:docs","displayName":"Example Docs","type":"application/mcp-server-card+json","url":"https://example.com/.well-known/mcp","representativeQueries":["Search docs","Get API reference"]}]}"#.to_string()),
+        url: Some("https://example.com/.well-known/ai-catalog.json".to_string()),
+        ..Default::default()
+      }),
+      stylesheets: vec![],
+      scripts: vec![ScriptInput {
+        url: "https://example.com/paste.js".to_string(),
+        content: "input.addEventListener('paste', (e) => { e.preventDefault(); });".to_string(),
+        transfer_bytes: Some(100),
+        decoded_bytes: None,
+        source_map: None,
+        source_map_url: None,
+        source_map_valid: None,
+        source_map_error: None,
+        render_blocking: false,
+      }],
+      resources: vec![ResourceTimingInput {
+        url: "https://example.com/hero.png".to_string(),
+        resource_type: "image".to_string(),
+        transfer_bytes: 200_000,
+        decoded_bytes: None,
+        render_blocking: false,
+        is_preload: false,
+        is_modulepreload: false,
+        is_async_or_defer: false,
+        is_hero_candidate: true,
+        fetch_priority: None,
+        duration_ms: None,
+        status_code: Some(200),
+        cache_control: Some("public, max-age=60".to_string()),
+        expires: None,
+        pragma: None,
+        content_type: Some("image/png".to_string()),
+        header_bytes_b64: Some(png_b64),
+        protocol: Some("h2".to_string()),
+      }],
+      cached_assets: vec![],
+      ttfb_ms: Some(120.0),
+      server_response_ms: None,
+      html_transfer_bytes: Some(html.len()),
+      fetch_time: None,
+      http_protocol: Some("h2".to_string()),
+      crux: None,
+      options: AuditOptions {
+        include_css: true,
+        include_layout: true,
+        include_agentic: true,
+        include_semantic: true,
+        experimental_tbt: false,
+        form_factor: "mobile".to_string(),
+        gather_mode: "navigation".to_string(),
+        only_categories: None,
+      },
+    };
+
+    let out = run_audit(&input);
+    // 1. Every single one of the 162 Lighthouse 13.5.0 audits MUST be present in LHR!
+    for &id in ALL_AUDITS {
+      let key = id.as_str();
+      let res = out.lhr.audits.get(key).unwrap_or_else(|| panic!("Missing audit {key} in LHR"));
+      match disposition(id) {
+        AuditDisposition::OptedOut { .. } => {
+          assert!(res.score.is_none(), "OptedOut audit {key} must have score: null");
+          assert!(
+            res.score_display_mode == "notApplicable" || res.score_display_mode == "manual",
+            "OptedOut audit {key} had unexpected mode {}",
+            res.score_display_mode
+          );
+        }
+        AuditDisposition::Implemented { .. } => {
+          assert_ne!(
+            res.description, "Disabled by AuditOptions.",
+            "Implemented audit {key} was not produced by run_audit()!"
+          );
+        }
+      }
+    }
+
+    assert_eq!(out.coverage.total_audits, 162);
+    assert_eq!(out.coverage.opted_out_by_reason.get("notYetImplemented").copied().unwrap_or(0), 0);
+    assert_eq!(out.coverage.implemented_high_fidelity + out.coverage.implemented_emulated, 121);
+    assert_eq!(out.lhr.categories["seo"].score, Some(1.0));
+    assert_eq!(out.lhr.audits["color-contrast"].score, Some(0.0));
+    assert_eq!(out.lhr.audits["link-in-text-block"].score, Some(0.0));
+    assert_eq!(out.lhr.audits["paste-preventing-inputs"].score, Some(0.0));
+    assert_eq!(out.lhr.audits["cache-insight"].score, Some(0.0));
+    assert_eq!(out.lhr.audits["image-delivery-insight"].score, Some(0.0));
+    assert!(out.needs_browser.uses_imperative_webmcp, "oxc_parser should extract registerTool");
+    assert!(out.stats.ssr_image_cls >= 0.0);
+  }
+
+  #[test]
+  fn moonshots_a_b_c_end_to_end() {
+    let html = r#"<!DOCTYPE html>
+<html lang="en" class="client-nojs">
+<head>
+  <title>Moonshot Test Page</title>
+  <meta name="description" content="Testing Moonshots A, B, and C cleanly.">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <script>
+    (function(){
+      function pick(){ return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'; }
+      const s = localStorage.getItem('theme') || 'dark';
+      document.documentElement.classList.add(s === 'system' ? pick() : s);
+      document.documentElement.className = document.documentElement.className.replace('client-nojs', 'client-js');
+    })();
+  </script>
+</head>
+<body>
+  <div id="__nuxt"><main><h1>Hello</h1><p class="used-cls">World</p></main></div>
+  <script id="__NUXT_DATA__" type="application/json">{"payload":"hello"}</script>
+</body>
+</html>"#;
+
+    // 1) Moonshot C: example.com-style sync script injecting generic "Learn more" link
+    let sync_js = r#"var B=document.body; B.children[0].insertAdjacentHTML("afterend", "<p><a href=\"https://iana.org/\">Learn more</a></p>");"#;
+    // 2) Moonshot B: 60KB CSS with mostly unused classes + VLQ duplicated module across 2 bundles + legacy Babel
+    let mut big_css = String::from(".used-cls { color: #111; }\n");
+    for i in 0..950 {
+      big_css.push_str(&format!(".unused-class-{} {{ padding: 12px; margin: 8px; border-radius: 6px; }}\n", i));
+    }
+    let sm1 = r#"{"version":3,"sources":["node_modules/lodash/index.js"],"sourcesContent":["x"],"mappings":"AAAA"}"#;
+    let sm2 = r#"{"version":3,"sources":["node_modules/lodash/index.js"],"sourcesContent":["x"],"mappings":"AAAA"}"#;
+    let dup_js = format!(
+      "Array.prototype.at=function(){{}};Object.hasOwn=function(){{}};{}",
+      "function a(){ throw new TypeError('Cannot call a class as a function'); } ".repeat(90)
+    );
+
+    let input = AuditInput {
+      url: "https://example.com/".to_string(),
+      html: html.to_string(),
+      final_url: None,
+      status_code: 200,
+      headers: HashMap::from([("content-type".to_string(), "text/html; charset=utf-8".to_string())]),
+      redirect_chain: vec![],
+      robots_txt: None,
+      llms_txt: None,
+      ard_catalog: None,
+      stylesheets: vec![StylesheetInput {
+        href: Some("https://example.com/app.css".to_string()),
+        content: big_css.clone(),
+        media: None,
+        transfer_bytes: Some(big_css.len()),
+      }],
+      scripts: vec![
+        ScriptInput {
+          url: "https://example.com/s.js".to_string(),
+          content: sync_js.to_string(),
+          transfer_bytes: Some(sync_js.len()),
+          decoded_bytes: None,
+          source_map: None,
+          source_map_url: None,
+          source_map_valid: None,
+          source_map_error: None,
+          render_blocking: true,
+        },
+        ScriptInput {
+          url: "https://example.com/chunk1.js".to_string(),
+          content: dup_js.clone(),
+          transfer_bytes: Some(dup_js.len()),
+          decoded_bytes: None,
+          source_map: Some(sm1.to_string()),
+          source_map_url: None,
+          source_map_valid: None,
+          source_map_error: None,
+          render_blocking: false,
+        },
+        ScriptInput {
+          url: "https://example.com/chunk2.js".to_string(),
+          content: dup_js.clone(),
+          transfer_bytes: Some(dup_js.len()),
+          decoded_bytes: None,
+          source_map: Some(sm2.to_string()),
+          source_map_url: None,
+          source_map_valid: None,
+          source_map_error: None,
+          render_blocking: false,
+        },
+      ],
+      resources: vec![
+        ResourceTimingInput {
+          url: "https://www.googletagmanager.com/gtm.js".to_string(),
+          resource_type: "script".to_string(),
+          transfer_bytes: 95_000,
+          decoded_bytes: Some(280_000),
+          render_blocking: false,
+          is_preload: false,
+          is_modulepreload: false,
+          is_async_or_defer: true,
+          is_hero_candidate: false,
+          fetch_priority: None,
+          duration_ms: None,
+          status_code: Some(200),
+          cache_control: None,
+          expires: None,
+          pragma: None,
+          content_type: None,
+          header_bytes_b64: None,
+          protocol: Some("h2".to_string()),
+        },
+      ],
+      cached_assets: vec![],
+      ttfb_ms: Some(80.0),
+      server_response_ms: None,
+      html_transfer_bytes: Some(html.len()),
+      fetch_time: None,
+      http_protocol: Some("h2".to_string()),
+      crux: None,
+      options: AuditOptions {
+        include_css: true,
+        include_layout: true,
+        include_agentic: true,
+        include_semantic: false,
+        experimental_tbt: true,
+        form_factor: "mobile".to_string(),
+        gather_mode: "navigation".to_string(),
+        only_categories: None,
+      },
+    };
+
+    let out = run_audit(&input);
+    // Moonshot C: injected "Learn more" link must fail SEO `link-text`!
+    assert_eq!(out.lhr.audits["link-text"].score, Some(0.0));
+    assert!(out.needs_browser.prepaint_mutations_applied >= 2);
+    // Moonshot B: unused-css-rules, legacy-javascript-insight, duplicated-javascript-insight, js-libraries, third-parties-insight
+    assert_eq!(out.lhr.audits["unused-css-rules"].score, Some(0.0));
+    assert_eq!(out.lhr.audits["legacy-javascript-insight"].score, Some(0.0));
+    assert_eq!(out.lhr.audits["duplicated-javascript-insight"].score, Some(0.0));
+    assert_eq!(out.lhr.audits["js-libraries"].score_display_mode, "informative");
+    assert_eq!(out.lhr.audits["third-parties-insight"].score_display_mode, "informative");
+    // Moonshot A: heavy GTM + Nuxt should predict elevated TBT (> 150ms)
+    assert!(out.needs_browser.predicted_tbt_ms > 150.0);
+    assert!(out.lhr.audits["total-blocking-time"].numeric_value.unwrap_or(0.0) > 150.0);
+  }
+
+  fn minimal_input(html: &str) -> AuditInput {
+    AuditInput {
+      url: "https://example.com/".to_string(),
+      html: html.to_string(),
+      final_url: None,
+      status_code: 200,
+      headers: HashMap::from([
+        ("content-type".to_string(), "text/html; charset=utf-8".to_string()),
+        ("content-encoding".to_string(), "br".to_string()),
+      ]),
+      redirect_chain: vec![],
+      robots_txt: None,
+      llms_txt: None,
+      ard_catalog: None,
+      stylesheets: vec![],
+      scripts: vec![],
+      resources: vec![],
+      cached_assets: vec![],
+      ttfb_ms: Some(80.0),
+      server_response_ms: Some(80.0),
+      html_transfer_bytes: Some(html.len()),
+      fetch_time: Some("2026-12-03T00:00:00.000Z".to_string()),
+      http_protocol: Some("h2".to_string()),
+      crux: None,
+      options: AuditOptions {
+        include_css: true,
+        include_layout: true,
+        include_agentic: true,
+        include_semantic: false,
+        experimental_tbt: false,
+        form_factor: "mobile".to_string(),
+        gather_mode: "navigation".to_string(),
+        only_categories: None,
+      },
+    }
+  }
+
+  #[test]
+  fn parity_regressions_fonts_css_js_cache_dom_latency() {
+    // 1) font-display-insight: local() metric override & unused unicode-range & unused family MUST pass;
+    //    used remote font with `font-display: fallback` MUST fail per LH FontDisplay.js:54.
+    let html_fonts_pass = r#"<!DOCTYPE html><html lang="en"><head><style>
+      @font-face { font-family: 'Inter Fallback'; src: local('Arial'); }
+      @font-face { font-family: 'UnusedFont'; src: url('/unused.woff2'); }
+      @font-face { font-family: 'Inter'; src: url('/cyrillic.woff2'); unicode-range: U+0400-045F; }
+      @font-face { font-family: 'Inter'; src: url('/latin.woff2'); font-display: swap; unicode-range: U+0000-00FF; }
+      body { font-family: 'Inter', 'Inter Fallback', sans-serif; }
+    </style></head><body><h1>Hello ASCII world</h1></body></html>"#;
+    let out_fp = run_audit(&minimal_input(html_fonts_pass));
+    assert_eq!(out_fp.lhr.audits["font-display-insight"].score, Some(1.0));
+
+    let html_fonts_fail = r#"<!DOCTYPE html><html lang="en"><head><style>
+      @font-face { font-family: 'Brand'; src: url('/brand.woff2'); font-display: fallback; }
+      body { font-family: 'Brand', sans-serif; }
+    </style></head><body><h1>Hello</h1></body></html>"#;
+    let out_ff = run_audit(&minimal_input(html_fonts_fail));
+    assert_eq!(out_ff.lhr.audits["font-display-insight"].score, Some(0.0));
+
+    // 2) unused-css-rules: Blink @layer block credit lets Tailwind v4 pass when >=1 rule in layer matches
+    let mut layer_css = String::from("@layer utilities { .used { color: #111; } ");
+    for i in 0..800 {
+      layer_css.push_str(&format!(".unused-{i}{{padding:12px;margin:8px;}} "));
+    }
+    layer_css.push('}');
+    let mut inp_layer = minimal_input(r#"<!DOCTYPE html><html lang="en"><body><p class="used">Hi</p></body></html>"#);
+    inp_layer.stylesheets.push(StylesheetInput {
+      href: Some("https://example.com/tw4.css".to_string()),
+      content: layer_css.clone(),
+      media: None,
+      transfer_bytes: Some(layer_css.len()),
+    });
+    let out_layer = run_audit(&inp_layer);
+    assert_eq!(out_layer.lhr.audits["unused-css-rules"].score, Some(1.0));
+
+    // 3) unminified-javascript: regex literal /['"]/ in minified bundle MUST NOT trigger FP
+    let regex_minified = format!(
+      "function f(s){{return s.replace(/['\"]/g,'');}}{}",
+      "var a=1,b=2,c=a+b;".repeat(250)
+    );
+    let mut inp_js = minimal_input(r#"<!DOCTYPE html><html lang="en"><body><h1>Hi</h1></body></html>"#);
+    inp_js.scripts.push(ScriptInput {
+      url: "https://example.com/app.min.js".to_string(),
+      content: regex_minified.clone(),
+      transfer_bytes: Some(regex_minified.len()),
+      decoded_bytes: Some(regex_minified.len()),
+      source_map: None,
+      source_map_url: None,
+      source_map_valid: None,
+      source_map_error: None,
+      render_blocking: false,
+    });
+    let out_js = run_audit(&inp_js);
+    assert_eq!(out_js.lhr.audits["unminified-javascript"].score, Some(1.0));
+
+    // 4) cache-insight: max-age=0 & must-revalidate & Pragma: no-cache SKIP; missing Cache-Control FAILS
+    let mut inp_cache = minimal_input(r#"<!DOCTYPE html><html lang="en"><body><h1>Hi</h1></body></html>"#);
+    inp_cache.resources = vec![
+      ResourceTimingInput {
+        url: "https://example.com/a.js".to_string(),
+        resource_type: "script".to_string(),
+        transfer_bytes: 50_000,
+        decoded_bytes: None,
+        render_blocking: false,
+        is_preload: false,
+        is_modulepreload: false,
+        is_async_or_defer: true,
+        is_hero_candidate: false,
+        fetch_priority: None,
+        duration_ms: None,
+        status_code: Some(200),
+        cache_control: Some("public, max-age=0".to_string()),
+        expires: None,
+        pragma: None,
+        content_type: Some("application/javascript".to_string()),
+        header_bytes_b64: None,
+        protocol: Some("h2".to_string()),
+      },
+      ResourceTimingInput {
+        url: "https://example.com/b.js".to_string(),
+        resource_type: "script".to_string(),
+        transfer_bytes: 50_000,
+        decoded_bytes: None,
+        render_blocking: false,
+        is_preload: false,
+        is_modulepreload: false,
+        is_async_or_defer: true,
+        is_hero_candidate: false,
+        fetch_priority: None,
+        duration_ms: None,
+        status_code: Some(200),
+        cache_control: Some("public, max-age=60, must-revalidate".to_string()),
+        expires: None,
+        pragma: None,
+        content_type: Some("application/javascript".to_string()),
+        header_bytes_b64: None,
+        protocol: Some("h2".to_string()),
+      },
+      ResourceTimingInput {
+        url: "https://example.com/c.js".to_string(),
+        resource_type: "script".to_string(),
+        transfer_bytes: 50_000,
+        decoded_bytes: None,
+        render_blocking: false,
+        is_preload: false,
+        is_modulepreload: false,
+        is_async_or_defer: true,
+        is_hero_candidate: false,
+        fetch_priority: None,
+        duration_ms: None,
+        status_code: Some(200),
+        cache_control: None,
+        expires: None,
+        pragma: Some("no-cache".to_string()),
+        content_type: Some("application/javascript".to_string()),
+        header_bytes_b64: None,
+        protocol: Some("h2".to_string()),
+      },
+    ];
+    let out_cache_pass = run_audit(&inp_cache);
+    assert_eq!(out_cache_pass.lhr.audits["cache-insight"].score, Some(1.0));
+
+    inp_cache.resources.push(ResourceTimingInput {
+      url: "https://example.com/missing.js".to_string(),
+      resource_type: "script".to_string(),
+      transfer_bytes: 50_000,
+      decoded_bytes: None,
+      render_blocking: false,
+      is_preload: false,
+      is_modulepreload: false,
+      is_async_or_defer: true,
+      is_hero_candidate: false,
+      fetch_priority: None,
+      duration_ms: None,
+      status_code: Some(200),
+      cache_control: None,
+      expires: None,
+      pragma: None,
+      content_type: Some("application/javascript".to_string()),
+      header_bytes_b64: None,
+      protocol: Some("h2".to_string()),
+    });
+    let out_cache_fail = run_audit(&inp_cache);
+    assert_eq!(out_cache_fail.lhr.audits["cache-insight"].score, Some(0.0));
+
+    // 5) dom-size-insight never fails in LH 13.5 + document-latency-insight respects server_response_ms > 600ms
+    let mut big_dom = String::from("<!DOCTYPE html><html lang=\"en\"><body>");
+    for i in 0..1600 {
+      big_dom.push_str(&format!("<span>{i}</span>"));
+    }
+    big_dom.push_str("</body></html>");
+    let mut inp_dom = minimal_input(&big_dom);
+    inp_dom.server_response_ms = Some(750.0);
+    inp_dom.ttfb_ms = Some(750.0);
+    let out_dom = run_audit(&inp_dom);
+    assert_eq!(out_dom.lhr.audits["dom-size-insight"].score, Some(1.0));
+    assert_eq!(out_dom.lhr.audits["document-latency-insight"].score, Some(0.0));
+    // 0-script page valid-source-maps returns score: 1 (not notApplicable)
+    assert_eq!(out_dom.lhr.audits["valid-source-maps"].score, Some(1.0));
+  }
+
+  #[test]
+  fn parity_regressions_outliers_target_label_images_has() {
+    // 1) label-content-name-mismatch: role="meter"/"tabpanel"/"region" skipped, CSS `.hidden` text skipped,
+    //    single-char symbol "×" -> incomplete (score 1), real button mismatch -> FAIL!
+    let html_lcnm_pass = r##"<!DOCTYPE html><html lang="en"><head><style>
+      .hidden { display: none; }
+      .wrapper:has([aria-hidden="true"]) { display: none; }
+    </style></head><body>
+      <div role="meter" aria-label="SEO" aria-valuenow="100" aria-valuemin="0" aria-valuemax="100">100</div>
+      <div role="tabpanel" aria-label="Install">npm i foo</div>
+      <button aria-label="Search"><span class="hidden">Ctrl K</span></button>
+      <button aria-label="Close modal">×</button>
+      <div class="wrapper"><a aria-hidden="true" href="#cookies">Manage cookies</a></div>
+    </body></html>"##;
+    let out_lcnm = run_audit(&minimal_input(html_lcnm_pass));
+    assert_eq!(out_lcnm.lhr.audits["label-content-name-mismatch"].score, Some(1.0));
+    // Native `:has([aria-hidden="true"])` hides `.wrapper` -> aria-hidden-focus passes!
+    assert_ne!(out_lcnm.lhr.audits["aria-hidden-focus"].score, Some(0.0));
+    // 0 raster imgs -> image-size-responsive & image-aspect-ratio return score 1 (never notApplicable)
+    assert_eq!(out_lcnm.lhr.audits["image-size-responsive"].score, Some(1.0));
+    assert_eq!(out_lcnm.lhr.audits["image-aspect-ratio"].score, Some(1.0));
+
+    let html_lcnm_fail = r#"<!DOCTYPE html><html lang="en"><body>
+      <button aria-label="Celebrate score">100</button>
+    </body></html>"#;
+    let out_lcnm_fail = run_audit(&minimal_input(html_lcnm_fail));
+    assert_eq!(out_lcnm_fail.lhr.audits["label-content-name-mismatch"].score, Some(0.0));
+
+    // 2) target-size: `height: 100%` must NOT become `16px`, Tailwind v4 `space-y-4` calc must work,
+    //    and `justify-content: space-between` keeps header controls apart!
+    let html_ts = r#"<!DOCTYPE html><html lang="en"><head><style>
+      :root { --spacing: 0.25rem; }
+      .hdr { display: flex; justify-content: space-between; height: 64px; width: 100%; }
+      .hdr a { height: 100%; display: flex; }
+      .space-y-4 > :not(:last-child) { --tw-space-y-reverse: 0; margin-block-end: calc((var(--spacing) * 4) * (1 - var(--tw-space-y-reverse))); }
+    </style></head><body>
+      <header class="hdr">
+        <a href="/">Brand</a>
+        <button style="width:44px;height:44px;flex-shrink:0">Menu</button>
+      </header>
+      <ul class="space-y-4" style="margin-top: 16px">
+        <li><a href="/a">Alpha</a></li>
+        <li><a href="/b">Beta</a></li>
+      </ul>
+    </body></html>"#;
+    let out_ts = run_audit(&minimal_input(html_ts));
+    assert_eq!(
+      out_ts.lhr.audits["target-size"].score,
+      Some(1.0),
+      "target-size details: {:?}",
+      out_ts.lhr.audits["target-size"].details
+    );
+
+    // 3) image-size-responsive: quantized mobile DPR 1.5 -> 48x48 avatar in 32x32 slot PASSES (`ceil(1.5*32)=48`),
+    //    and image-aspect-ratio catches a real 3.5% distortion (1000x1500 in 238x370 = 8.7px error >= 2px)!
+    let make_png = |w: u32, h: u32| -> String {
+      let mut png = Vec::new();
+      png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+      png.extend_from_slice(&13u32.to_be_bytes());
+      png.extend_from_slice(b"IHDR");
+      png.extend_from_slice(&w.to_be_bytes());
+      png.extend_from_slice(&h.to_be_bytes());
+      encode_b64(&png)
+    };
+    let html_img = r#"<!DOCTYPE html><html lang="en"><body>
+      <img src="https://example.com/av.png" width="32" height="32" alt="Avatar">
+      <img src="https://example.com/book.png" width="238" height="370" alt="Book">
+    </body></html>"#;
+    let mut inp_img = minimal_input(html_img);
+    inp_img.resources = vec![
+      ResourceTimingInput {
+        url: "https://example.com/av.png".to_string(),
+        resource_type: "image".to_string(),
+        transfer_bytes: 2000,
+        decoded_bytes: None,
+        render_blocking: false,
+        is_preload: false,
+        is_modulepreload: false,
+        is_async_or_defer: false,
+        is_hero_candidate: false,
+        fetch_priority: None,
+        duration_ms: None,
+        status_code: Some(200),
+        cache_control: Some("public, max-age=31536000".to_string()),
+        expires: None,
+        pragma: None,
+        content_type: Some("image/png".to_string()),
+        header_bytes_b64: Some(make_png(48, 48)),
+        protocol: Some("h2".to_string()),
+      },
+      ResourceTimingInput {
+        url: "https://example.com/book.png".to_string(),
+        resource_type: "image".to_string(),
+        transfer_bytes: 40_000,
+        decoded_bytes: None,
+        render_blocking: false,
+        is_preload: false,
+        is_modulepreload: false,
+        is_async_or_defer: false,
+        is_hero_candidate: false,
+        fetch_priority: None,
+        duration_ms: None,
+        status_code: Some(200),
+        cache_control: Some("public, max-age=31536000".to_string()),
+        expires: None,
+        pragma: None,
+        content_type: Some("image/png".to_string()),
+        header_bytes_b64: Some(make_png(1000, 1500)),
+        protocol: Some("h2".to_string()),
+      },
+    ];
+    let out_img = run_audit(&inp_img);
+    assert_eq!(out_img.lhr.audits["image-size-responsive"].score, Some(1.0));
+    assert_eq!(out_img.lhr.audits["image-aspect-ratio"].score, Some(0.0));
+  }
+
+  #[test]
+  fn parity_regressions_link_text_unsized_images_and_lantern_lcp() {
+    // 1) link-text: arrows/ellipsis MUST pass (no punctuation stripping!), `aria-hidden` arrow included in innerText,
+    //    `mailto:` skipped; plain "See more" inside `aria-hidden` + `inert` STILL fails (Chrome innerText includes it!)
+    let html_lt_pass = r#"<!DOCTYPE html><html lang="en"><body>
+      <a href="/a">Learn more →</a>
+      <a href="/b">More...</a>
+      <a href="/c">Learn more <span aria-hidden="true">→</span></a>
+      <a href="mailto:hi@example.com">click here</a>
+    </body></html>"#;
+    let out_lt_pass = run_audit(&minimal_input(html_lt_pass));
+    assert_eq!(out_lt_pass.lhr.audits["link-text"].score, Some(1.0));
+
+    let html_lt_fail = r#"<!DOCTYPE html><html lang="en"><body>
+      <div aria-hidden="true" inert style="opacity:0"><a href="/plans">See more</a></div>
+    </body></html>"#;
+    let out_lt_fail = run_audit(&minimal_input(html_lt_fail));
+    assert_eq!(out_lt_fail.lhr.audits["link-text"].score, Some(0.0));
+
+    // 2) unsized-images: `position: absolute` + `w-full h-full` + `data:image/svg+xml` PASS;
+    //    `aspect-ratio` alone WITHOUT width/height and `opacity:0` unsized img FAIL!
+    let html_ui_pass = r#"<!DOCTYPE html><html lang="en"><head><style>
+      .abs { position: absolute; }
+      .full { width: 100%; height: 100%; }
+    </style></head><body>
+      <img class="abs" src="/bg.jpg" alt="BG">
+      <img class="full" src="/hero.jpg" alt="Hero">
+      <img src="data:image/svg+xml,<svg></svg>" alt="Icon">
+    </body></html>"#;
+    let out_ui_pass = run_audit(&minimal_input(html_ui_pass));
+    assert_eq!(out_ui_pass.lhr.audits["unsized-images"].score, Some(1.0));
+
+    let html_ui_fail = r#"<!DOCTYPE html><html lang="en"><head><style>
+      .ar-only { aspect-ratio: 16 / 9; }
+    </style></head><body>
+      <img class="ar-only" src="/card.jpg" alt="Card">
+    </body></html>"#;
+    let out_ui_fail = run_audit(&minimal_input(html_ui_fail));
+    assert_eq!(out_ui_fail.lhr.audits["unsized-images"].score, Some(0.0));
+
+    // 3) Lantern TCP/cwnd fix: tiny page (example.com-like) should NOT pay bogus second HTML TTFB (FCP < 1050ms!)
+    let mut tiny = minimal_input("<!DOCTYPE html><html lang=\"en\"><body><h1>Example Domain</h1></body></html>");
+    tiny.ttfb_ms = Some(60.0);
+    tiny.server_response_ms = Some(30.0);
+    let out_tiny = run_audit(&tiny);
+    let tiny_fcp = out_tiny.lhr.audits["first-contentful-paint"].numeric_value.unwrap_or(9999.0);
+    assert!(tiny_fcp < 1050.0, "tiny page FCP should be <1050ms, got {tiny_fcp}");
+  }
+
+  #[test]
+  fn site_wide_cached_assets_and_two_phase_snapshot_parity() {
+    use crate::site_cache::{
+      AssetAnalyzeInput, FinalizePageInput, PageSnapshotInput, analyze_asset,
+      extract_page_snapshot, finalize_page_audit,
+    };
+
+    let legacy_js = format!(
+      "Array.prototype.at=function(){{}};Object.hasOwn=function(){{}};{}",
+      "function a(){ throw new TypeError('Cannot call a class as a function'); } ".repeat(90)
+    );
+    let mut png = Vec::new();
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    png.extend_from_slice(&13u32.to_be_bytes());
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&1000u32.to_be_bytes());
+    png.extend_from_slice(&1500u32.to_be_bytes());
+    let png_b64 = encode_b64(&png);
+
+    // 1) Pre-analyze shared assets ONCE (`pro:enrich-slice`)
+    let cached_js = analyze_asset(&AssetAnalyzeInput {
+      url: "https://example.com/app.js".to_string(),
+      kind: "script".to_string(),
+      content: Some(legacy_js.clone()),
+      header_bytes_b64: None,
+      transfer_bytes: legacy_js.len(),
+      decoded_bytes: Some(legacy_js.len()),
+      status_code: Some(200),
+      cache_control: Some("public, max-age=60".to_string()),
+      expires: None,
+      pragma: None,
+      content_type: Some("application/javascript".to_string()),
+      source_map: None,
+      source_map_url: None,
+      source_map_valid: None,
+      source_map_error: None,
+      protocol: Some("h2".to_string()),
+      is_first_party: true,
+    });
+    assert!(cached_js.script_summary.as_ref().is_some_and(|s| s.legacy_js.is_some()));
+
+    let cached_img = analyze_asset(&AssetAnalyzeInput {
+      url: "https://example.com/book.png".to_string(),
+      kind: "image".to_string(),
+      content: None,
+      header_bytes_b64: Some(png_b64.clone()),
+      transfer_bytes: 40_000,
+      decoded_bytes: None,
+      status_code: Some(200),
+      cache_control: Some("public, max-age=31536000".to_string()),
+      expires: None,
+      pragma: None,
+      content_type: Some("image/png".to_string()),
+      source_map: None,
+      source_map_url: None,
+      source_map_valid: None,
+      source_map_error: None,
+      protocol: Some("h2".to_string()),
+      is_first_party: true,
+    });
+    assert_eq!(cached_img.image_meta.map(|m| (m.width, m.height)), Some((1000, 1500)));
+
+    let html = r#"<!DOCTYPE html><html lang="en"><head><title>Cached Crawl Test</title><meta name="description" content="Valid description for SEO."><meta name="viewport" content="width=device-width, initial-scale=1"></head><body><main><h1>Cached Page</h1><img src="https://example.com/book.png" width="238" height="370" alt="Book"><script src="https://example.com/app.js" defer></script></main></body></html>"#;
+
+    // 2) Verify `AuditInput.cached_assets` produces identical scores to raw uncached `run_audit`!
+    let mut raw_inp = minimal_input(html);
+    raw_inp.scripts.push(ScriptInput {
+      url: "https://example.com/app.js".to_string(),
+      content: legacy_js.clone(),
+      transfer_bytes: Some(legacy_js.len()),
+      decoded_bytes: Some(legacy_js.len()),
+      source_map: None,
+      source_map_url: None,
+      source_map_valid: None,
+      source_map_error: None,
+      render_blocking: false,
+    });
+    raw_inp.resources.push(ResourceTimingInput {
+      url: "https://example.com/book.png".to_string(),
+      resource_type: "image".to_string(),
+      transfer_bytes: 40_000,
+      decoded_bytes: None,
+      render_blocking: false,
+      is_preload: false,
+      is_modulepreload: false,
+      is_async_or_defer: false,
+      is_hero_candidate: false,
+      fetch_priority: None,
+      duration_ms: None,
+      status_code: Some(200),
+      cache_control: Some("public, max-age=31536000".to_string()),
+      expires: None,
+      pragma: None,
+      content_type: Some("image/png".to_string()),
+      header_bytes_b64: Some(png_b64),
+      protocol: Some("h2".to_string()),
+    });
+    let raw_out = run_audit(&raw_inp);
+
+    let mut cached_inp = minimal_input(html);
+    cached_inp.cached_assets = vec![cached_js.clone(), cached_img.clone()];
+    let cached_out = run_audit(&cached_inp);
+    assert_eq!(cached_out.lhr.audits["legacy-javascript-insight"].score, raw_out.lhr.audits["legacy-javascript-insight"].score);
+    assert_eq!(cached_out.lhr.audits["image-aspect-ratio"].score, raw_out.lhr.audits["image-aspect-ratio"].score);
+
+    // 3) Verify 2-phase `nuxtseo.com` Pro flow (`extract_page_snapshot` -> drop HTML -> `finalize_page_audit`)
+    let snap = extract_page_snapshot(&PageSnapshotInput {
+      url: "https://example.com/page-2".to_string(),
+      html: html.to_string(),
+      final_url: None,
+      status_code: 200,
+      headers: HashMap::from([("content-encoding".to_string(), "br".to_string())]),
+      redirect_chain: vec![],
+      ttfb_ms: Some(80.0),
+      server_response_ms: Some(40.0),
+      html_transfer_bytes: Some(html.len()),
+      fetch_time: Some("2026-12-03T00:00:00.000Z".to_string()),
+      http_protocol: Some("h2".to_string()),
+      warm_stylesheets: vec![],
+      cached_assets: vec![cached_img.clone()],
+      crux: None,
+      options: AuditOptions::default(),
+    });
+    assert!(snap.manifest.script_urls.contains(&"https://example.com/app.js".to_string()));
+    assert!(snap.manifest.image_urls.contains(&"https://example.com/book.png".to_string()));
+
+    // Wire JSON round-trip (`PageSnapshot` Serialize -> `StoredPageSnapshot` Deserialize)
+    let snap_json = serde_json::to_string(&snap).expect("serialize PageSnapshot");
+    let stored_snap: site_cache::StoredPageSnapshot =
+      serde_json::from_str(&snap_json).expect("deserialize StoredPageSnapshot");
+
+    let final_out = finalize_page_audit(&FinalizePageInput {
+      snapshot: stored_snap,
+      cached_assets: vec![cached_js, cached_img],
+      robots_txt: Some(FetchedResource {
+        status: Some(200),
+        content: Some("User-agent: *\nAllow: /\n".to_string()),
+        error_message: None,
+      }),
+      llms_txt: Some(FetchedResource {
+        status: Some(200),
+        content: Some("# Example\n\n> Docs.\n\n- [Home](https://example.com/)\n".to_string()),
+        error_message: None,
+      }),
+      ard_catalog: None,
+      crux: None,
+    });
+    assert_eq!(final_out.lhr.audits["robots-txt"].score(), Some(1.0));
+    assert_eq!(final_out.lhr.audits["llms-txt"].score(), Some(1.0));
+    assert_eq!(final_out.lhr.audits["legacy-javascript-insight"].score(), Some(0.0));
+    assert_eq!(final_out.lhr.audits["cache-insight"].score(), Some(0.0));
+    assert_eq!(final_out.lhr.audits["image-aspect-ratio"].score(), Some(0.0));
+    assert_eq!(final_out.lhr.categories["seo"].score, Some(1.0));
+  }
+
+  #[test]
+  fn corpus_1k_deterministic_parity_regressions() {
+    // 1) `landmark-one-main`: multiple <main> PASSES (LH doesn't run landmark-no-duplicate-main),
+    //    visible modal dialog PASSES, Declarative Shadow DOM <template shadowrootmode="open"><main> PASSES
+    let multi_main = minimal_input("<!DOCTYPE html><html lang=\"en\"><head><title>T</title></head><body><main>A</main><main>B</main></body></html>");
+    assert_eq!(run_audit(&multi_main).lhr.audits["landmark-one-main"].score, Some(1.0));
+
+    let modal_page = minimal_input("<!DOCTYPE html><html lang=\"en\"><head><title>T</title></head><body><div role=\"dialog\">Modal</div></body></html>");
+    assert_eq!(run_audit(&modal_page).lhr.audits["landmark-one-main"].score, Some(1.0));
+
+    let dsd_main = minimal_input("<!DOCTYPE html><html lang=\"en\"><head><title>T</title></head><body><my-app><template shadowrootmode=\"open\"><main><h1>Hello</h1></main></template></my-app></body></html>");
+    assert_eq!(run_audit(&dsd_main).lhr.audits["landmark-one-main"].score, Some(1.0));
+
+    // Small `position: absolute; inset: 0` card overlay MUST NOT falsely pass `landmark-one-main`!
+    let abs_card = minimal_input("<!DOCTYPE html><html lang=\"en\"><head><title>T</title></head><body><div style=\"position:relative;width:120px;height:60px\"><span style=\"position:absolute;inset:0\">Card</span></div></body></html>");
+    assert_eq!(run_audit(&abs_card).lhr.audits["landmark-one-main"].score, Some(0.0));
+
+    // 2) `webmcp-schema-validity`: imperative spread registerTool() passes (LH validates declarative forms only)
+    let mut webmcp_inp = minimal_input("<!DOCTYPE html><html lang=\"en\"><head><title>T</title></head><body><main><h1>Nuxt</h1></main></body></html>");
+    webmcp_inp.scripts.push(ScriptInput {
+      url: "https://example.com/_nuxt/app.js".to_string(),
+      content: "navigator.modelContext.registerTool({...toolConfig, execute: () => {}});".to_string(),
+      transfer_bytes: Some(100),
+      decoded_bytes: Some(100),
+      source_map: None,
+      source_map_url: None,
+      source_map_valid: None,
+      source_map_error: None,
+      render_blocking: false,
+    });
+    assert_eq!(run_audit(&webmcp_inp).lhr.audits["webmcp-schema-validity"].score, Some(1.0));
+
+    // 3) `link-text` WHATWG innerText fallback: display:none anchor returns raw textContent ("Learn more" fails!)
+    let mut hidden_lt = minimal_input("<!DOCTYPE html><html lang=\"en\"><head><title>T</title><style>.hidden{display:none}</style></head><body><main><div class=\"hidden\"><a href=\"/docs\">Learn more</a></div></main></body></html>");
+    hidden_lt.options.include_css = true;
+    assert_eq!(run_audit(&hidden_lt).lhr.audits["link-text"].score, Some(0.0));
+
+    // 4) `crawlable-anchors`: `news:` non-special scheme is valid; `<template><a>` ignored; `@click` fails
+    let ca_ok = minimal_input("<!DOCTYPE html><html lang=\"en\"><head><title>T</title></head><body><main><a href=\"news:comp.lang.python\">News</a><template><a target=\"_blank\">Inert</a></template></main></body></html>");
+    assert_eq!(run_audit(&ca_ok).lhr.audits["crawlable-anchors"].score, Some(1.0));
+    let ca_alpine = minimal_input("<!DOCTYPE html><html lang=\"en\"><head><title>T</title></head><body><main><a @click=\"open()\">FAQ</a></main></body></html>");
+    assert_eq!(run_audit(&ca_alpine).lhr.audits["crawlable-anchors"].score, Some(0.0));
+
+    // 5) `robots-txt`: Noindex & Request-rate valid, empty robots.txt is N/A, mid-pattern `$` fails
+    let mut r_ok = minimal_input("<!DOCTYPE html><html lang=\"en\"><head><title>T</title></head><body><main>Hi</main></body></html>");
+    r_ok.robots_txt = Some(FetchedResource {
+      status: Some(200),
+      content: Some("User-agent: *\nNoindex: /private/\nRequest-rate: 1/10s\n".to_string()),
+      error_message: None,
+    });
+    assert_eq!(run_audit(&r_ok).lhr.audits["robots-txt"].score, Some(1.0));
+    let mut r_empty = minimal_input("<!DOCTYPE html><html lang=\"en\"><head><title>T</title></head><body><main>Hi</main></body></html>");
+    r_empty.robots_txt = Some(FetchedResource { status: Some(200), content: Some(String::new()), error_message: None });
+    assert_eq!(run_audit(&r_empty).lhr.audits["robots-txt"].score_display_mode, "notApplicable");
+    let mut r_bad = minimal_input("<!DOCTYPE html><html lang=\"en\"><head><title>T</title></head><body><main>Hi</main></body></html>");
+    r_bad.robots_txt = Some(FetchedResource { status: Some(200), content: Some("User-agent: *\nDisallow: /foo$bar\n".to_string()), error_message: None });
+    assert_eq!(run_audit(&r_bad).lhr.audits["robots-txt"].score, Some(0.0));
+
+    // 6) `select-name` (options are values, not accessible name!) + `list`/`listitem`/`aria-required-parent` (python.org pattern)
+    let sel_and_tree = minimal_input(r#"<!DOCTYPE html><html lang="en"><head><title>T</title></head><body><main><select><option>Choose one</option></select><ul role="tree"><li><ul class="sub"><li role="treeitem">Item</li></ul></li></ul></main></body></html>"#);
+    let out_st = run_audit(&sel_and_tree);
+    assert_eq!(out_st.lhr.audits["select-name"].score, Some(0.0));
+    assert_eq!(out_st.lhr.audits["listitem"].score, Some(0.0));
+    assert_eq!(out_st.lhr.audits["list"].score, Some(0.0));
+    assert_eq!(out_st.lhr.audits["aria-required-parent"].score, Some(0.0));
+
+    // 7) HTML5 implicit `<li>` closing (`<ul><li><p>A<li><p>B` passes `listitem`), `<h4 role="button">` passes `heading-order`,
+    //    `aria-prohibited-attr` applicable on valid `aria-expanded` & fails on `<label aria-label>`
+    let html5_and_aria = minimal_input(r#"<!DOCTYPE html><html lang="en"><head><title>T</title></head><body><main><h1>Top</h1><h4 role="button">Toggle</h4><ul><li><p>Item 1<li><p>Item 2</ul><button aria-expanded="false">Menu</button><label aria-label="Menu"></label></main></body></html>"#);
+    let out_ha = run_audit(&html5_and_aria);
+    assert_eq!(out_ha.lhr.audits["listitem"].score, Some(1.0));
+    assert_eq!(out_ha.lhr.audits["heading-order"].score, Some(1.0));
+    assert_eq!(out_ha.lhr.audits["aria-prohibited-attr"].score, Some(0.0));
+
+    // 8) `render-blocking-insight` ignores `<noscript>` stylesheet & `<script type="text/partytown">`;
+    //    `lcp-discovery-insight` is N/A on text-LCP page with below-the-fold lazy image
+    let perf_html = r#"<!DOCTYPE html><html lang="en"><head><title>T</title><noscript><link rel="stylesheet" href="https://example.com/nojs.css"></noscript><script type="text/partytown" src="https://example.com/pt.js"></script></head><body><main><h1 style="font-size:48px;height:400px">Big Text LCP Hero Headline</h1><div style="height:1000px"></div><img src="https://example.com/below.jpg" width="400" height="300" loading="lazy" alt="Below"></main></body></html>"#;
+    let out_perf = run_audit(&minimal_input(perf_html));
+    assert_eq!(out_perf.lhr.audits["render-blocking-insight"].score, Some(1.0));
+    assert_eq!(out_perf.lhr.audits["lcp-discovery-insight"].score_display_mode, "notApplicable");
+
+    // 9) `meta-description` in `<body>` fails (LH only queries `head meta`)
+    let body_meta = minimal_input("<!DOCTYPE html><html lang=\"en\"><head><title>T</title></head><body><meta name=\"description\" content=\"Late\"><main>Hi</main></body></html>");
+    assert_eq!(run_audit(&body_meta).lhr.audits["meta-description"].score, Some(0.0));
+
+    // 10) `bf-cache` static diagnostic (`Cache-Control: no-store` fails; normal passes) + CrUX field metrics
+    let mut no_store_inp = minimal_input("<!DOCTYPE html><html lang=\"en\"><head><title>T</title></head><body><main>Hi</main></body></html>");
+    no_store_inp.headers.insert("cache-control".to_string(), "private, no-store".to_string());
+    assert_eq!(run_audit(&no_store_inp).lhr.audits["bf-cache"].score, Some(0.0));
+
+    let mut crux_inp = minimal_input("<!DOCTYPE html><html lang=\"en\"><head><title>T</title></head><body><main><h1>Fast</h1></main></body></html>");
+    crux_inp.crux = Some(input::CruxFieldData {
+      lcp_ms: Some(1400.0),
+      fcp_ms: Some(900.0),
+      cls: Some(0.02),
+      inp_ms: Some(120.0),
+    });
+    let crux_out = run_audit(&crux_inp);
+    assert_eq!(crux_out.lhr.audits["bf-cache"].score, Some(1.0));
+    assert!(crux_out.lhr.audits["cumulative-layout-shift"].score.unwrap_or(0.0) >= 0.99);
+    assert!(crux_out.lhr.audits["interaction-to-next-paint"].score.unwrap_or(0.0) >= 0.95);
+    assert_eq!(crux_out.lhr.audits["largest-contentful-paint"].numeric_value, Some(1400.0));
+  }
+
+  fn encode_b64(bytes: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+      let b0 = chunk[0] as u32;
+      let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+      let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+      let n = (b0 << 16) | (b1 << 8) | b2;
+      out.push(TABLE[((n >> 18) & 63) as usize] as char);
+      out.push(TABLE[((n >> 12) & 63) as usize] as char);
+      out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+      out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+  }
+}

@@ -1,0 +1,93 @@
+name: Test
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: filter
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git fetch origin "${{ github.base_ref }}" --depth=1
+            changed=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" | grep -v '\.md$' || true)
+            if [ -n "$changed" ]; then echo "code=true" >> "$GITHUB_OUTPUT"; else echo "code=false" >> "$GITHUB_OUTPUT"; fi
+          else
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  rust-lint:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    name: Rust Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates -> target
+      - working-directory: crates
+        run: cargo clippy --workspace --exclude riplh-edge --locked -- -D warnings
+      - working-directory: crates
+        run: cargo clippy -p riplh-edge --target wasm32-unknown-unknown --locked -- -D warnings
+
+  rust-test:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    name: Rust Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates -> target
+      - working-directory: crates
+        run: cargo test --workspace --exclude riplh-edge --locked
+
+  node-and-edge:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    name: Node, Edge WASM & Workers Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack,wasm-opt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates -> target
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm test:worker
+      - run: pnpm test:attw

@@ -1,0 +1,26 @@
+{
+  "name": "@riplh/rust-darwin-arm64",
+  "version": "0.1.0",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/harlan-zw/riplh.git",
+    "directory": "crates/node/npm/darwin-arm64"
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "main": "rust.darwin-arm64.node",
+  "files": [
+    "rust.darwin-arm64.node"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">= 22.0.0"
+  }
+}

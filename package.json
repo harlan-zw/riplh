@@ -1,0 +1,37 @@
+{
+  "type": "module",
+  "private": true,
+  "packageManager": "pnpm@12.3.4",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/harlan-zw/riplh"
+  },
+  "scripts": {
+    "build": "pnpm --filter riplh run build:native && pnpm --filter riplh run build:edge && pnpm run -r build",
+    "build:ts": "pnpm --filter './packages/**' run build",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "typecheck": "pnpm run -r typecheck",
+    "test": "vitest run",
+    "test:rust": "cargo test --manifest-path crates/Cargo.toml --workspace --exclude riplh-edge",
+    "test:worker": "pnpm --dir crates/edge/test-worker test",
+    "test:attw": "pnpm -r --parallel --filter './packages/**' run test:attw",
+    "release": "pnpm build && bumpp --all --no-commit --no-tag --no-push --output=CHANGELOG.md --execute=\"node scripts/sync-cargo-version.mjs\" packages/*/package.json",
+    "release:beta": "pnpm build && bumpp --all --no-commit --no-tag --no-push --release prerelease --preid beta --output=CHANGELOG.md --execute=\"node scripts/sync-cargo-version.mjs\" packages/*/package.json",
+    "knip": "knip"
+  },
+  "devDependencies": {
+    "@antfu/eslint-config": "catalog:",
+    "@arethetypeswrong/cli": "catalog:",
+    "@types/node": "catalog:",
+    "@typescript/native": "catalog:",
+    "bumpp": "catalog:",
+    "eslint": "catalog:",
+    "knip": "catalog:",
+    "obuild": "catalog:",
+    "riplh": "workspace:*",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}

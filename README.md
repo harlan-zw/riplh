@@ -1,0 +1,81 @@
+# riplh
+
+Zero-Chrome Lighthouse 13.5 and axe-core auditor written in Rust and WebAssembly for Node.js and Cloudflare Workers.
+
+## Why riplh
+
+- **Fast:** Runs 121 Lighthouse 13.5 and axe-core checks in ~20 ms p50 (native NAPI on Node) or ~55 ms p50 (WASM on Cloudflare Workers).
+- **Small Edge WASM:** Under 500 KB gzipped (`workerd` ready, zero browser binary).
+- **High parity:** 95.4% all-audit agreement and 97.7% axe-core A11y rule agreement against Chrome 158 across 100 live production sites.
+- **Site-wide asset caching:** Two-phase snapshot API (`extractPageSnapshot`, `analyzeAsset`, `finalizePageAudit`) deduplicates shared CSS, JS, and image probes across multi-page crawls.
+- **CrUX-ready:** Accepts optional real-user CrUX p75 field metrics (`lcpMs`, `fcpMs`, `cls`, `inpMs`) for Performance and Agentic scores.
+
+## Install
+
+```bash
+pnpm add riplh
+```
+
+## Quickstart
+
+```ts
+import { auditHtml, createAuditor } from 'riplh'
+
+// 1. Audit raw HTML in memory (zero network)
+const report = auditHtml('https://example.com/', '<!DOCTYPE html><html lang="en"><head><title>Hi</title></head><body><main><h1>Hi</h1></main></body></html>')
+console.log(report.lhr.categories.seo?.score)
+
+// 2. Audit live URLs with site-wide shared asset caching
+const auditor = createAuditor()
+const page1 = await auditor.auditUrl('https://example.com/')
+const page2 = await auditor.auditUrl('https://example.com/about')
+```
+
+## Two-Phase Zero-HTML Crawler Flow
+
+For queue-based crawlers that discard raw HTML after crawl:
+
+```ts
+import { analyzeAsset, extractPageSnapshot, finalizePageAudit } from 'riplh'
+
+// Stage 1: while HTML is in RAM
+const snapshot = extractPageSnapshot({ url: 'https://example.com/', html })
+// Discard raw HTML, keep compact `snapshot` (~6 KB)
+
+// Stage 2: analyze each unique subresource URL once per site
+const asset = analyzeAsset({ url: 'https://example.com/app.js', kind: 'script', content: jsCode, transferBytes: 12000 })
+
+// Stage 3: zero-HTML merge
+const finalReport = finalizePageAudit({
+  snapshot,
+  cachedAssets: [asset],
+  robotsTxt: { status: 200, content: 'User-agent: *\nAllow: /\n' },
+  crux: { lcpMs: 1400, fcpMs: 900, cls: 0.02, inpMs: 110 },
+})
+```
+
+## Cloudflare Workers
+
+`riplh` ships a `workerd` export condition. Import directly with no manual WASM init:
+
+```ts
+import { auditHtml } from 'riplh'
+
+export default {
+  async fetch(req: Request) {
+    const html = await req.text()
+    return Response.json(auditHtml('https://example.com/', html))
+  },
+}
+```
+
+## CLI
+
+```bash
+riplh https://example.com/
+cat page.html | riplh --origin https://example.com/ --json
+```
+
+## License
+
+MIT

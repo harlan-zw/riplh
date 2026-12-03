@@ -1,0 +1,26 @@
+{
+  "name": "@riplh/rust-win32-arm64-msvc",
+  "version": "0.1.0",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/harlan-zw/riplh.git",
+    "directory": "crates/node/npm/win32-arm64-msvc"
+  },
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "main": "rust.win32-arm64-msvc.node",
+  "files": [
+    "rust.win32-arm64-msvc.node"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">= 22.0.0"
+  }
+}

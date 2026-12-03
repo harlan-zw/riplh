@@ -1,0 +1,41 @@
+[workspace]
+members = [
+  "core",
+  "node",
+  "edge",
+  "cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.95"
+repository = "https://github.com/harlan-zw/riplh"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+too_many_lines = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+cast_possible_wrap = "allow"
+cast_sign_loss = "allow"
+module_name_repetitions = "allow"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+codegen-units = 1
+# napi catches unwinds and turns them into JS exceptions. wasm32-unknown-unknown
+# ignores this: rustup ships `panic_unwind` built with abort for that target, so
+# the edge crate always aborts and reports panics through its panic hook instead.
+panic = "unwind"
+
+[profile.wasm]
+inherits = "release"
+opt-level = "z"

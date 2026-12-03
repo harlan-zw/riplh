@@ -1,0 +1,58 @@
+{
+  "name": "@riplh/rust-build",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Native Rust Lighthouse & axe-core SSR auditor for riplh, built with NAPI-RS.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/harlan-zw/riplh",
+    "directory": "crates/node"
+  },
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    }
+  },
+  "main": "index.js",
+  "types": "index.d.ts",
+  "files": [
+    "index.d.ts",
+    "index.js"
+  ],
+  "napi": {
+    "binaryName": "rust",
+    "packageName": "@riplh/rust",
+    "targets": [
+      "x86_64-pc-windows-msvc",
+      "x86_64-apple-darwin",
+      "x86_64-unknown-linux-gnu",
+      "x86_64-unknown-linux-musl",
+      "aarch64-unknown-linux-gnu",
+      "aarch64-unknown-linux-musl",
+      "aarch64-apple-darwin",
+      "aarch64-pc-windows-msvc"
+    ]
+  },
+  "engines": {
+    "node": ">= 22.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "artifacts": "napi artifacts",
+    "build": "pnpm run build:platform",
+    "build:platform": "napi build --platform --release --esm",
+    "postbuild:platform": "node ./scripts/move-artifacts.mjs",
+    "build:edge": "pnpm --dir ../../packages/riplh build:edge",
+    "build:debug": "napi build --platform --esm",
+    "prepublishOnly": "napi prepublish -t npm",
+    "version": "napi version"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "catalog:",
+    "typescript": "catalog:"
+  }
+}

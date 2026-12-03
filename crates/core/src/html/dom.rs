@@ -1,0 +1,1213 @@
+//! Single-pass HTML scanner (adapted from mdream's byte scanner patterns) + flat arena DOM.
+
+use std::collections::HashMap;
+
+use super::entities::{decode_html_attribute_entities, decode_html_entities};
+
+pub type NodeId = usize;
+
+#[derive(Debug, Clone)]
+pub struct DoctypeInfo {
+  pub name: String,
+  pub public_id: Option<String>,
+  pub system_id: Option<String>,
+  pub is_html5: bool,
+  pub raw: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ElementData {
+  pub tag: String,
+  pub attrs: Vec<(String, String)>,
+  pub in_head: bool,
+  pub in_svg: bool,
+  pub in_template: bool,
+}
+
+impl ElementData {
+  #[inline]
+  pub fn is_declarative_shadow_template(&self) -> bool {
+    self.tag == "template"
+      && (self
+        .attr("shadowrootmode")
+        .is_some_and(|v| v.eq_ignore_ascii_case("open"))
+        || self
+          .attr("shadowroot")
+          .is_some_and(|v| v.eq_ignore_ascii_case("open")))
+  }
+  #[inline]
+  pub fn attr(&self, name: &str) -> Option<&str> {
+    for (k, v) in &self.attrs {
+      if k.eq_ignore_ascii_case(name) {
+        return Some(v.as_str());
+      }
+    }
+    None
+  }
+
+  #[inline]
+  pub fn has_attr(&self, name: &str) -> bool {
+    self.attr(name).is_some()
+  }
+
+  #[inline]
+  pub fn id(&self) -> Option<&str> {
+    self.attr("id").filter(|s| !s.is_empty())
+  }
+
+  #[inline]
+  pub fn classes(&self) -> impl Iterator<Item = &str> {
+    self
+      .attr("class")
+      .unwrap_or("")
+      .split_ascii_whitespace()
+  }
+
+  pub fn has_class(&self, cls: &str) -> bool {
+    self.classes().any(|c| c == cls)
+  }
+
+  pub fn is_hidden_attr(&self) -> bool {
+    self.has_attr("hidden")
+      || self.has_attr("popover")
+      || (self.tag == "dialog" && !self.has_attr("open"))
+      || self
+        .attr("aria-hidden")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+  }
+
+  /// Visual-only hidden check (does NOT hide `aria-hidden="true"` icons/SVGs from 2D layout!).
+  pub fn is_visual_hidden_attr(&self) -> bool {
+    self.has_attr("hidden")
+      || self.has_attr("popover")
+      || (self.tag == "dialog" && !self.has_attr("open"))
+  }
+}
+
+#[derive(Debug, Clone)]
+pub enum NodeKind {
+  Document,
+  Element(ElementData),
+  Text(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct Node {
+  pub id: NodeId,
+  pub kind: NodeKind,
+  pub parent: Option<NodeId>,
+  pub first_child: Option<NodeId>,
+  pub last_child: Option<NodeId>,
+  pub prev_sibling: Option<NodeId>,
+  pub next_sibling: Option<NodeId>,
+}
+
+impl Node {
+  #[inline]
+  pub fn as_element(&self) -> Option<&ElementData> {
+    match &self.kind {
+      NodeKind::Element(e) => Some(e),
+      _ => None,
+    }
+  }
+
+  #[inline]
+  pub fn as_text(&self) -> Option<&str> {
+    match &self.kind {
+      NodeKind::Text(t) => Some(t.as_str()),
+      _ => None,
+    }
+  }
+}
+
+#[derive(Debug, Clone)]
+pub struct Document {
+  pub nodes: Vec<Node>,
+  pub doctype: Option<DoctypeInfo>,
+  pub html_node: Option<NodeId>,
+  pub head_node: Option<NodeId>,
+  pub body_node: Option<NodeId>,
+  pub id_map: HashMap<String, Vec<NodeId>>,
+  pub element_count: usize,
+  pub max_depth: usize,
+  pub inline_styles: Vec<String>,
+  pub has_meta_charset_in_first_1024: bool,
+  pub meta_charset: Option<String>,
+}
+
+impl Document {
+  pub fn parse(html: &str) -> Self {
+    let mut doc = Self {
+      nodes: Vec::with_capacity((html.len() / 32).clamp(64, 16384)),
+      doctype: None,
+      html_node: None,
+      head_node: None,
+      body_node: None,
+      id_map: HashMap::new(),
+      element_count: 0,
+      max_depth: 0,
+      inline_styles: Vec::new(),
+      has_meta_charset_in_first_1024: false,
+      meta_charset: None,
+    };
+
+    // Node 0 is Document root
+    doc.nodes.push(Node {
+      id: 0,
+      kind: NodeKind::Document,
+      parent: None,
+      first_child: None,
+      last_child: None,
+      prev_sibling: None,
+      next_sibling: None,
+    });
+
+    let mut stack: Vec<(NodeId, String)> = vec![(0, String::new())];
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+    let mut in_head = false;
+    let mut svg_depth = 0usize;
+
+    while pos < len {
+      // Fast scan for next '<'
+      let text_start = pos;
+      while pos < len && bytes[pos] != b'<' {
+        pos += 1;
+      }
+      if pos > text_start {
+        let raw_text = &html[text_start..pos];
+        let decoded = decode_html_entities(raw_text);
+        let parent_id = stack.last().map(|(id, _)| *id).unwrap_or(0);
+        doc.append_child(parent_id, NodeKind::Text(decoded.into_owned()));
+      }
+      if pos >= len {
+        break;
+      }
+
+      // Check comment / doctype / CDATA: `<!`
+      if pos + 1 < len && bytes[pos + 1] == b'!' {
+        if pos + 3 < len && bytes[pos + 2] == b'-' && bytes[pos + 3] == b'-' {
+          pos = skip_comment(bytes, pos);
+          continue;
+        }
+        if pos + 8 < len && bytes[pos + 2..pos + 9].eq_ignore_ascii_case(b"[CDATA[") {
+          if let Some(end) = find_bytes(&bytes[pos + 9..], b"]]>") {
+            let text = &html[pos + 9..pos + 9 + end];
+            let parent_id = stack.last().map(|(id, _)| *id).unwrap_or(0);
+            doc.append_child(parent_id, NodeKind::Text(text.to_string()));
+            pos = pos + 9 + end + 3;
+          } else {
+            pos = len;
+          }
+          continue;
+        }
+        // DOCTYPE or bogus comment
+        let start = pos;
+        pos += 2;
+        while pos < len && bytes[pos] != b'>' {
+          pos += 1;
+        }
+        if pos < len {
+          pos += 1;
+        }
+        let raw = &html[start..pos];
+        if doc.doctype.is_none()
+          && raw.len() >= 9
+          && raw[2..9].eq_ignore_ascii_case("doctype")
+        {
+          doc.doctype = Some(parse_doctype(raw));
+        }
+        continue;
+      }
+
+      // Processing instruction `<?...>`
+      if pos + 1 < len && bytes[pos + 1] == b'?' {
+        pos += 2;
+        while pos < len && bytes[pos] != b'>' {
+          pos += 1;
+        }
+        if pos < len {
+          pos += 1;
+        }
+        continue;
+      }
+
+      // Closing tag `</tag>`
+      if pos + 1 < len && bytes[pos + 1] == b'/' {
+        pos += 2;
+        let name_start = pos;
+        while pos < len && !is_ws(bytes[pos]) && bytes[pos] != b'>' {
+          pos += 1;
+        }
+        let tag_name = html[name_start..pos].to_ascii_lowercase();
+        while pos < len && bytes[pos] != b'>' {
+          pos += 1;
+        }
+        if pos < len {
+          pos += 1;
+        }
+        if !tag_name.is_empty() {
+          // Find matching open tag in stack (bounded search to handle broken HTML cleanly)
+          if let Some(idx) = stack.iter().rposition(|(_, t)| t == &tag_name)
+            && idx > 0 {
+              for (_, popped_tag) in stack.drain(idx..) {
+                if popped_tag == "head" {
+                  in_head = false;
+                } else if popped_tag == "svg" {
+                  svg_depth = svg_depth.saturating_sub(1);
+                }
+              }
+            }
+        }
+        continue;
+      }
+
+      // Start tag `<tag ...>`
+      if pos + 1 < len && bytes[pos + 1].is_ascii_alphabetic() {
+        let tag_start_pos = pos;
+        pos += 1;
+        let name_start = pos;
+        while pos < len
+          && !is_ws(bytes[pos])
+          && bytes[pos] != b'>'
+          && bytes[pos] != b'/'
+        {
+          pos += 1;
+        }
+        let tag_name = html[name_start..pos].to_ascii_lowercase();
+        let (attrs, self_closing, next_pos) = parse_tag_attrs(html, pos);
+        pos = next_pos;
+
+        // HTML5 implicit closing rules
+        apply_implicit_closes(&tag_name, &mut stack, &mut in_head);
+
+        if tag_name == "body" {
+          in_head = false;
+        }
+
+        let elem_in_head = in_head || tag_name == "head";
+        let elem_in_svg = svg_depth > 0 || tag_name == "svg";
+
+        // Detect meta charset within first 1024 bytes (Lighthouse charset audit rule)
+        if tag_name == "meta"
+          && let Some(cs) = extract_meta_charset(&attrs) {
+            if doc.meta_charset.is_none() {
+              doc.meta_charset = Some(cs);
+            }
+            if tag_start_pos < 1024 {
+              doc.has_meta_charset_in_first_1024 = true;
+            }
+          }
+
+        let id_val = attrs
+          .iter()
+          .find(|(k, _)| k == "id")
+          .map(|(_, v)| v.clone())
+          .filter(|v| !v.is_empty());
+
+        let in_template = stack.iter().any(|(nid, t)| {
+          t == "template"
+            && doc
+              .element(*nid)
+              .is_some_and(|e| !e.is_declarative_shadow_template())
+        });
+
+        let parent_id = stack.last().map(|(id, _)| *id).unwrap_or(0);
+        let node_id = doc.append_child(
+          parent_id,
+          NodeKind::Element(ElementData {
+            tag: tag_name.clone(),
+            attrs,
+            in_head: elem_in_head,
+            in_svg: elem_in_svg,
+            in_template,
+          }),
+        );
+
+        doc.element_count += 1;
+        if stack.len() > doc.max_depth {
+          doc.max_depth = stack.len();
+        }
+
+        if !in_template
+          && let Some(id_str) = id_val {
+            doc.id_map.entry(id_str).or_default().push(node_id);
+          }
+
+        if tag_name == "html" && doc.html_node.is_none() {
+          doc.html_node = Some(node_id);
+        } else if tag_name == "head" && doc.head_node.is_none() {
+          doc.head_node = Some(node_id);
+        } else if tag_name == "body" && doc.body_node.is_none() {
+          doc.body_node = Some(node_id);
+        }
+
+        let is_void = is_void_tag(&tag_name) || (self_closing && (elem_in_svg || tag_name != "script" && tag_name != "div" && tag_name != "a" && tag_name != "span" && tag_name != "textarea"));
+
+        // Raw text tags: scan verbatim until matching `</tag>`
+        if !is_void && is_raw_text_tag(&tag_name) {
+          let content_start = pos;
+          let (content_end, after_close) = scan_raw_text_end(bytes, pos, &tag_name);
+          let raw = &html[content_start..content_end];
+          if !raw.is_empty() {
+            let text = if tag_name == "title" || tag_name == "textarea" {
+              decode_html_entities(raw).into_owned()
+            } else {
+              raw.to_string()
+            };
+            if tag_name == "style" {
+              doc.inline_styles.push(text.clone());
+            }
+            doc.append_child(node_id, NodeKind::Text(text));
+          }
+          pos = after_close;
+          continue;
+        }
+
+        if !is_void {
+          if tag_name == "head" {
+            in_head = true;
+          } else if tag_name == "svg" {
+            svg_depth += 1;
+          }
+          stack.push((node_id, tag_name));
+        }
+        continue;
+      }
+
+      // Stray '<' treated as literal text
+      let parent_id = stack.last().map(|(id, _)| *id).unwrap_or(0);
+      doc.append_child(parent_id, NodeKind::Text("<".to_string()));
+      pos += 1;
+    }
+
+    doc
+  }
+
+  fn append_child(&mut self, parent_id: NodeId, kind: NodeKind) -> NodeId {
+    let id = self.nodes.len();
+    let prev = self.nodes[parent_id].last_child;
+    self.nodes.push(Node {
+      id,
+      kind,
+      parent: Some(parent_id),
+      first_child: None,
+      last_child: None,
+      prev_sibling: prev,
+      next_sibling: None,
+    });
+    if let Some(prev_id) = prev {
+      self.nodes[prev_id].next_sibling = Some(id);
+    } else {
+      self.nodes[parent_id].first_child = Some(id);
+    }
+    self.nodes[parent_id].last_child = Some(id);
+    id
+  }
+
+  #[inline]
+  pub fn get(&self, id: NodeId) -> &Node {
+    &self.nodes[id]
+  }
+
+  #[inline]
+  pub fn element(&self, id: NodeId) -> Option<&ElementData> {
+    self.nodes.get(id).and_then(|n| n.as_element())
+  }
+
+  pub fn children(&self, parent_id: NodeId) -> ChildrenIter<'_> {
+    ChildrenIter {
+      doc: self,
+      next: self.nodes[parent_id].first_child,
+    }
+  }
+
+  pub fn ancestors(&self, node_id: NodeId) -> AncestorsIter<'_> {
+    AncestorsIter {
+      doc: self,
+      next: self.nodes[node_id].parent,
+    }
+  }
+
+  pub fn element_ids(&self) -> impl Iterator<Item = NodeId> + '_ {
+    self
+      .nodes
+      .iter()
+      .filter(|n| matches!(n.kind, NodeKind::Element(_)))
+      .map(|n| n.id)
+  }
+
+  pub fn elements_by_tag<'a>(&'a self, tag: &'a str) -> impl Iterator<Item = NodeId> + 'a {
+    self.nodes.iter().filter_map(move |n| match &n.kind {
+      NodeKind::Element(e) if e.tag == tag => Some(n.id),
+      _ => None,
+    })
+  }
+
+  /// Collect raw text content of a subtree (ignoring script/style).
+  pub fn text_content(&self, root: NodeId) -> String {
+    let mut out = String::new();
+    self.collect_text(root, &mut out, false);
+    out
+  }
+
+  /// Collect visible text content of a subtree (skipping script/style/noscript/template/hidden).
+  pub fn visible_text(&self, root: NodeId) -> String {
+    let mut out = String::new();
+    self.collect_text(root, &mut out, true);
+    collapse_whitespace(&out)
+  }
+
+  fn collect_text(&self, id: NodeId, out: &mut String, visible_only: bool) {
+    match &self.nodes[id].kind {
+      NodeKind::Text(t) => out.push_str(t),
+      NodeKind::Element(e) => {
+        if matches!(
+          e.tag.as_str(),
+          "script" | "style" | "template" | "noscript"
+        ) {
+          return;
+        }
+        if visible_only && e.is_hidden_attr() {
+          return;
+        }
+        let is_block = is_block_tag(&e.tag);
+        if is_block && !out.is_empty() && !out.ends_with(' ') {
+          out.push(' ');
+        }
+        for child in self.children(id) {
+          self.collect_text(child, out, visible_only);
+        }
+        if is_block && !out.is_empty() && !out.ends_with(' ') {
+          out.push(' ');
+        }
+      }
+      NodeKind::Document => {
+        for child in self.children(id) {
+          self.collect_text(child, out, visible_only);
+        }
+      }
+    }
+  }
+
+  /// True if `node_id` is inside a closed `<details>` (without `open`) and NOT inside its first `<summary>` child.
+  pub fn is_in_closed_details(&self, node_id: NodeId) -> bool {
+    let mut child = node_id;
+    while let Some(parent) = self.nodes[child].parent {
+      if let Some(pel) = self.element(parent)
+        && pel.tag == "details" && !pel.has_attr("open") {
+          let first_summary = self
+            .children(parent)
+            .find(|&c| self.element(c).is_some_and(|e| e.tag == "summary"));
+          if first_summary != Some(child) {
+            return true;
+          }
+        }
+      child = parent;
+    }
+    false
+  }
+
+  /// Check if node or any ancestor has `hidden`, `inert`, `aria-hidden="true"`, closed `<details>`, or `<template>`/`<head>`.
+  pub fn is_dom_hidden(&self, node_id: NodeId) -> bool {
+    if self.is_in_closed_details(node_id) {
+      return true;
+    }
+    let mut cur = Some(node_id);
+    while let Some(id) = cur {
+      if let Some(el) = self.element(id)
+        && (el.is_hidden_attr()
+          || el.has_attr("inert")
+          || matches!(el.tag.as_str(), "head" | "script" | "style" | "noscript")
+          || (el.tag == "template" && !el.is_declarative_shadow_template()))
+        {
+          return true;
+        }
+      cur = self.nodes[id].parent;
+    }
+    false
+  }
+
+  /// Visual DOM hidden check for 2D layout (preserves `aria-hidden="true"` icons inside buttons/links!).
+  pub fn is_visually_dom_hidden(&self, node_id: NodeId) -> bool {
+    if self.is_in_closed_details(node_id) {
+      return true;
+    }
+    let mut cur = Some(node_id);
+    while let Some(id) = cur {
+      if let Some(el) = self.element(id)
+        && (el.is_visual_hidden_attr()
+          || matches!(el.tag.as_str(), "head" | "script" | "style" | "noscript")
+          || (el.tag == "template" && !el.is_declarative_shadow_template()))
+        {
+          return true;
+        }
+      cur = self.nodes[id].parent;
+    }
+    false
+  }
+
+  /// Generate a compact CSS selector path like Lighthouse/axe (`html > body > main > a.cta`).
+  pub fn selector_for(&self, node_id: NodeId) -> String {
+    let mut parts = Vec::new();
+    let mut cur = Some(node_id);
+    while let Some(id) = cur {
+      if let Some(el) = self.element(id) {
+        if let Some(id_attr) = el.id() {
+          parts.push(format!("{}#{}", el.tag, id_attr));
+          break;
+        }
+        let mut seg = el.tag.clone();
+        let mut nth = 1usize;
+        let mut same_tag_count = 1usize;
+        if let Some(parent_id) = self.nodes[id].parent {
+          let mut seen_self = false;
+          for sib in self.children(parent_id) {
+            if sib == id {
+              seen_self = true;
+              continue;
+            }
+            if let Some(sel) = self.element(sib)
+              && sel.tag == el.tag {
+                same_tag_count += 1;
+                if !seen_self {
+                  nth += 1;
+                }
+              }
+          }
+        }
+        if same_tag_count > 1 {
+          seg.push_str(&format!(":nth-of-type({})", nth));
+        }
+        parts.push(seg);
+      }
+      cur = self.nodes[id].parent;
+    }
+    parts.reverse();
+    parts.join(" > ")
+  }
+
+  /// Generate an outer HTML opening-tag snippet (matching Lighthouse `node.snippet`).
+  pub fn snippet_for(&self, node_id: NodeId) -> String {
+    let Some(el) = self.element(node_id) else {
+      return String::new();
+    };
+    let mut s = format!("<{}", el.tag);
+    for (k, v) in &el.attrs {
+      if s.len() > 200 {
+        break;
+      }
+      s.push(' ');
+      s.push_str(k);
+      if !v.is_empty() {
+        s.push_str("=\"");
+        let truncated: String = v.chars().take(80).collect();
+        s.push_str(&truncated.replace('"', "&quot;"));
+        if v.chars().count() > 80 {
+          s.push_str("...");
+        }
+        s.push('"');
+      }
+    }
+    s.push('>');
+    s
+  }
+
+  pub fn has_ancestor_tag(&self, node_id: NodeId, tag: &str) -> bool {
+    for anc in self.ancestors(node_id) {
+      if let Some(el) = self.element(anc)
+        && el.tag == tag {
+          return true;
+        }
+    }
+    false
+  }
+
+  /// Collect all descendant NodeIds in pre-order traversal.
+  pub fn descendants(&self, root: NodeId) -> std::vec::IntoIter<NodeId> {
+    let mut out = Vec::new();
+    fn walk(doc: &Document, cur: NodeId, out: &mut Vec<NodeId>) {
+      for c in doc.children(cur) {
+        out.push(c);
+        walk(doc, c, out);
+      }
+    }
+    walk(self, root, &mut out);
+    out.into_iter()
+  }
+
+  /// Apply bounded pre-paint JS DOM mutations (Moonshot C) before CSS/layout/SEO/A11y.
+  pub fn apply_mutations(&mut self, mutations: &[crate::js_eval::DomMutation]) {
+    use crate::js_eval::{DomMutation, DomTarget, InsertPosition};
+
+    fn resolve(doc: &Document, target: &DomTarget) -> Option<NodeId> {
+      match target {
+        DomTarget::Html => doc.html_node,
+        DomTarget::Head => doc.head_node,
+        DomTarget::Body => doc.body_node,
+        DomTarget::ChildOf { parent, index } => {
+          let pid = resolve(doc, parent)?;
+          doc.children(pid).filter(|&c| doc.element(c).is_some()).nth(*index)
+        }
+      }
+    }
+
+    fn set_attr_mut(el: &mut ElementData, key: &str, val: String) {
+      for (k, v) in &mut el.attrs {
+        if k.eq_ignore_ascii_case(key) {
+          *v = val;
+          return;
+        }
+      }
+      el.attrs.push((key.to_ascii_lowercase(), val));
+    }
+
+    for m in mutations {
+      match m {
+        DomMutation::AddClass(target, cls) => {
+          if let Some(nid) = resolve(self, target)
+            && let NodeKind::Element(el) = &mut self.nodes[nid].kind {
+              let mut classes: Vec<String> = el
+                .attr("class")
+                .unwrap_or("")
+                .split_ascii_whitespace()
+                .map(|s| s.to_string())
+                .collect();
+              if !classes.iter().any(|c| c == cls) {
+                classes.push(cls.clone());
+                set_attr_mut(el, "class", classes.join(" "));
+              }
+            }
+        }
+        DomMutation::RemoveClass(target, cls) => {
+          if let Some(nid) = resolve(self, target)
+            && let NodeKind::Element(el) = &mut self.nodes[nid].kind {
+              let classes: Vec<String> = el
+                .attr("class")
+                .unwrap_or("")
+                .split_ascii_whitespace()
+                .filter(|&c| c != cls)
+                .map(|s| s.to_string())
+                .collect();
+              set_attr_mut(el, "class", classes.join(" "));
+            }
+        }
+        DomMutation::SetClassName(target, cls) => {
+          if let Some(nid) = resolve(self, target)
+            && let NodeKind::Element(el) = &mut self.nodes[nid].kind {
+              set_attr_mut(el, "class", cls.clone());
+            }
+        }
+        DomMutation::SetAttr(target, k, v) => {
+          if let Some(nid) = resolve(self, target)
+            && let NodeKind::Element(el) = &mut self.nodes[nid].kind {
+              set_attr_mut(el, k, v.clone());
+            }
+        }
+        DomMutation::InsertHtml { target, position, html } => {
+          let Some(tid) = resolve(self, target) else { continue };
+          let parent_id = match position {
+            InsertPosition::AfterBegin | InsertPosition::BeforeEnd => tid,
+            InsertPosition::BeforeBegin | InsertPosition::AfterEnd => {
+              let Some(p) = self.nodes[tid].parent else { continue };
+              p
+            }
+          };
+          let frag = Document::parse(html);
+          for css in &frag.inline_styles {
+            self.inline_styles.push(css.clone());
+          }
+          // Graft top-level children of fragment onto `parent_id` (always appending to `self.nodes`
+          // so parent NodeId < child NodeId invariant is preserved for CSS traversal).
+          let frag_roots: Vec<NodeId> = frag.children(0).collect();
+          for fr in frag_roots {
+            self.graft_subtree(&frag, fr, parent_id);
+          }
+        }
+      }
+    }
+  }
+
+  fn graft_subtree(&mut self, src: &Document, src_id: NodeId, dst_parent: NodeId) {
+    let kind = match &src.nodes[src_id].kind {
+      NodeKind::Document => return,
+      NodeKind::Text(t) => NodeKind::Text(t.clone()),
+      NodeKind::Element(e) => {
+        if matches!(e.tag.as_str(), "script" | "style") {
+          return;
+        }
+        let mut cloned = e.clone();
+        cloned.in_head = false;
+        NodeKind::Element(cloned)
+      }
+    };
+    let new_id = self.nodes.len();
+    let prev_last = self.nodes[dst_parent].last_child;
+    if let NodeKind::Element(ref e) = kind {
+      self.element_count += 1;
+      if let Some(id_val) = e.id() {
+        self.id_map.entry(id_val.to_string()).or_default().push(new_id);
+      }
+    }
+    self.nodes.push(Node {
+      id: new_id,
+      kind,
+      parent: Some(dst_parent),
+      first_child: None,
+      last_child: None,
+      prev_sibling: prev_last,
+      next_sibling: None,
+    });
+    if let Some(prev) = prev_last {
+      self.nodes[prev].next_sibling = Some(new_id);
+    } else {
+      self.nodes[dst_parent].first_child = Some(new_id);
+    }
+    self.nodes[dst_parent].last_child = Some(new_id);
+
+    for child in src.children(src_id) {
+      self.graft_subtree(src, child, new_id);
+    }
+  }
+}
+
+pub struct ChildrenIter<'a> {
+  doc: &'a Document,
+  next: Option<NodeId>,
+}
+
+impl<'a> Iterator for ChildrenIter<'a> {
+  type Item = NodeId;
+  fn next(&mut self) -> Option<NodeId> {
+    let cur = self.next?;
+    self.next = self.doc.nodes[cur].next_sibling;
+    Some(cur)
+  }
+}
+
+pub struct AncestorsIter<'a> {
+  doc: &'a Document,
+  next: Option<NodeId>,
+}
+
+impl<'a> Iterator for AncestorsIter<'a> {
+  type Item = NodeId;
+  fn next(&mut self) -> Option<NodeId> {
+    let cur = self.next?;
+    self.next = self.doc.nodes[cur].parent;
+    Some(cur)
+  }
+}
+
+#[inline(always)]
+fn is_ws(c: u8) -> bool {
+  if c > 32 {
+    return false;
+  }
+  const MASK: u64 = (1u64 << 9) | (1u64 << 10) | (1u64 << 12) | (1u64 << 13) | (1u64 << 32);
+  (MASK >> c) & 1 == 1
+}
+
+fn skip_comment(bytes: &[u8], pos: usize) -> usize {
+  let len = bytes.len();
+  let mut i = pos + 4;
+  if i < len && bytes[i] == b'>' {
+    return i + 1;
+  }
+  if i + 1 < len && bytes[i] == b'-' && bytes[i + 1] == b'>' {
+    return i + 2;
+  }
+  while i + 2 < len {
+    if bytes[i] == b'-' && bytes[i + 1] == b'-' {
+      if bytes[i + 2] == b'>' {
+        return i + 3;
+      }
+      if bytes[i + 2] == b'!' && i + 3 < len && bytes[i + 3] == b'>' {
+        return i + 4;
+      }
+    }
+    i += 1;
+  }
+  len
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+  haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn parse_doctype(raw: &str) -> DoctypeInfo {
+  let inner = raw
+    .trim()
+    .strip_prefix("<!")
+    .unwrap_or(raw)
+    .strip_suffix('>')
+    .unwrap_or(raw)
+    .trim();
+  // Strip "DOCTYPE"
+  let rest = if inner.len() >= 7 {
+    inner[7..].trim()
+  } else {
+    ""
+  };
+  let mut parts = rest.split_ascii_whitespace();
+  let name = parts.next().unwrap_or("").to_ascii_lowercase();
+  let remainder: String = parts.collect::<Vec<_>>().join(" ");
+  let lower_rem = remainder.to_ascii_lowercase();
+  let public_id = if lower_rem.contains("public") {
+    extract_quoted(&remainder, 0)
+  } else {
+    None
+  };
+  let system_id = if lower_rem.contains("public") {
+    extract_quoted(&remainder, 1)
+  } else if lower_rem.contains("system") {
+    extract_quoted(&remainder, 0)
+  } else {
+    None
+  };
+  let is_html5 = name == "html" && public_id.is_none() && system_id.is_none();
+  DoctypeInfo {
+    name,
+    public_id,
+    system_id,
+    is_html5,
+    raw: raw.to_string(),
+  }
+}
+
+fn extract_quoted(s: &str, index: usize) -> Option<String> {
+  let bytes = s.as_bytes();
+  let mut i = 0;
+  let mut found = 0;
+  while i < bytes.len() {
+    if bytes[i] == b'"' || bytes[i] == b'\'' {
+      let quote = bytes[i];
+      let start = i + 1;
+      i += 1;
+      while i < bytes.len() && bytes[i] != quote {
+        i += 1;
+      }
+      if found == index {
+        return Some(s[start..i].to_string());
+      }
+      found += 1;
+    }
+    i += 1;
+  }
+  None
+}
+
+fn parse_tag_attrs(html: &str, start: usize) -> (Vec<(String, String)>, bool, usize) {
+  let bytes = html.as_bytes();
+  let len = bytes.len();
+  let mut i = start;
+  let mut attrs: Vec<(String, String)> = Vec::new();
+  let mut self_closing = false;
+
+  while i < len {
+    while i < len && is_ws(bytes[i]) {
+      i += 1;
+    }
+    if i >= len {
+      break;
+    }
+    if bytes[i] == b'>' {
+      i += 1;
+      break;
+    }
+    if bytes[i] == b'/' {
+      if i + 1 < len && bytes[i + 1] == b'>' {
+        self_closing = true;
+        i += 2;
+        break;
+      }
+      i += 1;
+      continue;
+    }
+
+    // Attribute name
+    let name_start = i;
+    while i < len
+      && !is_ws(bytes[i])
+      && bytes[i] != b'='
+      && bytes[i] != b'>'
+      && bytes[i] != b'/'
+    {
+      i += 1;
+    }
+    if i == name_start {
+      i += 1;
+      continue;
+    }
+    let name = html[name_start..i].to_ascii_lowercase();
+
+    while i < len && is_ws(bytes[i]) {
+      i += 1;
+    }
+
+    let value = if i < len && bytes[i] == b'=' {
+      i += 1;
+      while i < len && is_ws(bytes[i]) {
+        i += 1;
+      }
+      if i < len && (bytes[i] == b'"' || bytes[i] == b'\'') {
+        let quote = bytes[i];
+        i += 1;
+        let val_start = i;
+        while i < len && bytes[i] != quote {
+          i += 1;
+        }
+        let raw_val = &html[val_start..i];
+        if i < len {
+          i += 1;
+        }
+        decode_html_attribute_entities(raw_val).into_owned()
+      } else {
+        let val_start = i;
+        while i < len && !is_ws(bytes[i]) && bytes[i] != b'>' {
+          i += 1;
+        }
+        decode_html_attribute_entities(&html[val_start..i]).into_owned()
+      }
+    } else {
+      String::new()
+    };
+
+    // HTML5 duplicate attribute rule: first occurrence wins
+    if !attrs.iter().any(|(k, _)| k == &name) {
+      attrs.push((name, value));
+    }
+  }
+
+  (attrs, self_closing, i)
+}
+
+fn scan_raw_text_end(bytes: &[u8], start: usize, tag: &str) -> (usize, usize) {
+  let tag_bytes = tag.as_bytes();
+  let tag_len = tag_bytes.len();
+  let len = bytes.len();
+  let mut i = start;
+  while i + 2 + tag_len <= len {
+    if bytes[i] == b'<'
+      && bytes[i + 1] == b'/'
+      && bytes[i + 2..i + 2 + tag_len].eq_ignore_ascii_case(tag_bytes)
+    {
+      let after_name = i + 2 + tag_len;
+      if after_name >= len || is_ws(bytes[after_name]) || bytes[after_name] == b'>' || bytes[after_name] == b'/' {
+        let mut close_end = after_name;
+        while close_end < len && bytes[close_end] != b'>' {
+          close_end += 1;
+        }
+        if close_end < len {
+          close_end += 1;
+        }
+        return (i, close_end);
+      }
+    }
+    i += 1;
+  }
+  (len, len)
+}
+
+fn apply_implicit_closes(tag: &str, stack: &mut Vec<(NodeId, String)>, in_head: &mut bool) {
+  if tag == "body" {
+    if let Some(idx) = stack.iter().rposition(|(_, t)| t == "head") {
+      stack.truncate(idx);
+      *in_head = false;
+    }
+    return;
+  }
+  if is_p_closing_tag(tag) {
+    pop_in_scope(
+      stack,
+      &["p"],
+      &["applet", "caption", "html", "table", "td", "th", "marquee", "object", "template", "button"],
+    );
+  }
+  match tag {
+    "li" => pop_in_scope(
+      stack,
+      &["li"],
+      &["ul", "ol", "menu", "dir", "table", "td", "th", "caption", "template", "html", "body", "marquee", "object", "applet", "button"],
+    ),
+    "dt" | "dd" => pop_in_scope(
+      stack,
+      &["dt", "dd"],
+      &["dl", "table", "td", "th", "caption", "template", "html", "body", "marquee", "object", "applet", "button"],
+    ),
+    "td" | "th" => pop_if_top(stack, &["td", "th"]),
+    "tr" => pop_if_top(stack, &["td", "th", "tr"]),
+    "thead" | "tbody" | "tfoot" => {
+      pop_if_top(stack, &["td", "th", "tr", "thead", "tbody", "tfoot"])
+    }
+    "option" => pop_if_top(stack, &["option"]),
+    "optgroup" => pop_if_top(stack, &["option", "optgroup"]),
+    _ => {}
+  }
+}
+
+fn pop_in_scope(stack: &mut Vec<(NodeId, String)>, targets: &[&str], barriers: &[&str]) {
+  for idx in (1..stack.len()).rev() {
+    let t = stack[idx].1.as_str();
+    if targets.contains(&t) {
+      stack.truncate(idx);
+      return;
+    }
+    if barriers.contains(&t) {
+      return;
+    }
+  }
+}
+
+fn pop_if_top(stack: &mut Vec<(NodeId, String)>, tags: &[&str]) {
+  while stack.len() > 1 {
+    if let Some((_, top)) = stack.last()
+      && tags.contains(&top.as_str()) {
+        stack.pop();
+        continue;
+      }
+    break;
+  }
+}
+
+fn is_void_tag(tag: &str) -> bool {
+  matches!(
+    tag,
+    "area"
+      | "base"
+      | "br"
+      | "col"
+      | "embed"
+      | "hr"
+      | "img"
+      | "input"
+      | "link"
+      | "meta"
+      | "param"
+      | "source"
+      | "track"
+      | "wbr"
+  )
+}
+
+fn is_raw_text_tag(tag: &str) -> bool {
+  matches!(tag, "script" | "style" | "title" | "textarea" | "xmp" | "iframe")
+}
+
+fn is_p_closing_tag(tag: &str) -> bool {
+  matches!(
+    tag,
+    "address"
+      | "article"
+      | "aside"
+      | "blockquote"
+      | "details"
+      | "div"
+      | "dl"
+      | "fieldset"
+      | "figcaption"
+      | "figure"
+      | "footer"
+      | "form"
+      | "h1"
+      | "h2"
+      | "h3"
+      | "h4"
+      | "h5"
+      | "h6"
+      | "header"
+      | "hgroup"
+      | "hr"
+      | "main"
+      | "menu"
+      | "nav"
+      | "ol"
+      | "p"
+      | "pre"
+      | "section"
+      | "table"
+      | "ul"
+  )
+}
+
+fn is_block_tag(tag: &str) -> bool {
+  matches!(
+    tag,
+    "p" | "div"
+      | "li"
+      | "h1"
+      | "h2"
+      | "h3"
+      | "h4"
+      | "h5"
+      | "h6"
+      | "br"
+      | "hr"
+      | "tr"
+      | "td"
+      | "th"
+      | "section"
+      | "article"
+      | "header"
+      | "footer"
+      | "nav"
+      | "main"
+      | "aside"
+      | "blockquote"
+      | "dt"
+      | "dd"
+      | "option"
+  )
+}
+
+fn extract_meta_charset(attrs: &[(String, String)]) -> Option<String> {
+  for (k, v) in attrs {
+    if k == "charset" && !v.trim().is_empty() {
+      return Some(v.trim().to_ascii_lowercase());
+    }
+  }
+  let mut is_content_type = false;
+  let mut content = None;
+  for (k, v) in attrs {
+    if k == "http-equiv" && v.trim().eq_ignore_ascii_case("content-type") {
+      is_content_type = true;
+    } else if k == "content" {
+      content = Some(v.as_str());
+    }
+  }
+  if is_content_type
+    && let Some(c) = content {
+      let lower = c.to_ascii_lowercase();
+      if let Some(idx) = lower.find("charset=") {
+        let rest = &lower[idx + 8..];
+        let cs = rest
+          .split(|ch: char| ch == ';' || ch.is_ascii_whitespace() || ch == '"' || ch == '\'')
+          .find(|s| !s.is_empty());
+        if let Some(cs) = cs {
+          return Some(cs.to_string());
+        }
+      }
+    }
+  None
+}
+
+pub fn collapse_whitespace(s: &str) -> String {
+  let mut out = String::with_capacity(s.len());
+  let mut prev_ws = true;
+  for ch in s.chars() {
+    if ch.is_whitespace() {
+      if !prev_ws {
+        out.push(' ');
+        prev_ws = true;
+      }
+    } else {
+      out.push(ch);
+      prev_ws = false;
+    }
+  }
+  if out.ends_with(' ') {
+    out.pop();
+  }
+  out
+}

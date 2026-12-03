@@ -1,0 +1,36 @@
+minimumReleaseAgeExcludePrune: true
+trustPolicy: no-downgrade
+shellEmulator: true
+
+packages:
+  - packages/*
+  - crates/node
+  - crates/node/npm/*
+  - crates/edge/test-worker
+
+overrides:
+  # fflate 0.8.3 emits a trailing empty Gunzip chunk that breaks @arethetypeswrong/cli tarball extraction.
+  fflate: 0.8.2
+
+allowBuilds:
+  esbuild: true
+  workerd: true
+
+onlyBuiltDependencies:
+  - esbuild
+  - workerd
+
+catalog:
+  '@antfu/eslint-config': ^9.5.1
+  '@arethetypeswrong/cli': ^0.18.5
+  '@cloudflare/vitest-plugin': ^1.4.0
+  '@napi-rs/cli': ^3.10.8
+  '@types/node': ^26.6.5
+  '@typescript/native': npm:typescript@^7.0.2
+  bumpp: ^12.3.0
+  eslint: ^10.12.0
+  knip: ^6.41.0
+  obuild: ^0.4.44
+  typescript: npm:@typescript/typescript6@^6.0.2
+  vitest: ^5.0.3
+  wrangler: ^4.149.0

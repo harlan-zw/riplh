@@ -1,0 +1,38 @@
+# Dependencies
+node_modules
+
+# Logs
+*.log*
+
+# Temp directories
+.temp
+.tmp
+.cache
+.wrangler
+
+# Generated dirs
+dist
+coverage
+*.lcov
+
+# IDE & OS
+.vscode
+.idea
+.DS_Store
+
+# Env
+.env
+.env.*
+!.env.example
+
+# Native & WASM build outputs (ignored here, NOT via nested .gitignore, so npm pack includes them)
+*.node
+packages/riplh/napi/
+packages/riplh/wasm/
+packages/riplh/wasm-bundler/
+crates/*/target/
+crates/target/
+crates/edge/pkg/
+crates/edge/pkg-bundler/
+crates/edge/test-worker/wasm/
+scripts/scratchpad/

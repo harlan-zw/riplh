@@ -1,0 +1,23 @@
+[package]
+name = "riplh-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "NAPI bindings for riplh. Thin wrapper exposing the Rust auditor to Node.js."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+napi = { version = "3.14.2", default-features = false, features = ["napi9"] }
+napi-derive = "3.6.12"
+riplh = { path = "../core" }
+serde_json = "1.0"
+
+[lints]
+workspace = true
+
+[build-dependencies]
+napi-build = "2.6.0"

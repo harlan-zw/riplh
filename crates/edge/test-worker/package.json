@@ -1,0 +1,14 @@
+{
+  "name": "riplh-edge-worker-test",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "catalog:",
+    "riplh": "workspace:*",
+    "vitest": "catalog:",
+    "wrangler": "catalog:"
+  }
+}

@@ -1,0 +1,156 @@
+name: Build Native
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+
+env:
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            use_napi_cross: true
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            use_zigbuild: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04
+            use_zigbuild: true
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+          - target: aarch64-pc-windows-msvc
+            os: windows-latest
+
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - if: matrix.use_zigbuild
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.15.2
+
+      - if: matrix.use_zigbuild
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates -> target
+
+      - name: Build native module (zigbuild)
+        if: matrix.use_zigbuild
+        working-directory: crates/node
+        run: pnpm exec napi build --platform --release --esm --target ${{ matrix.target }} -x
+
+      - name: Build native module (napi-cross)
+        if: matrix.use_napi_cross
+        working-directory: crates/node
+        run: pnpm exec napi build --platform --release --esm --target ${{ matrix.target }} --use-napi-cross
+
+      - name: Build native module
+        if: ${{ !matrix.use_zigbuild && !matrix.use_napi_cross }}
+        working-directory: crates/node
+        run: pnpm exec napi build --platform --release --esm --target ${{ matrix.target }}
+
+      - name: Move artifacts
+        working-directory: crates/node
+        run: node ./scripts/move-artifacts.mjs
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bindings-${{ matrix.target }}
+          path: |
+            crates/node/npm/**/*.node
+            !crates/node/npm/**/node_modules/**
+          if-no-files-found: error
+
+      - name: Upload NAPI loader
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        uses: actions/upload-artifact@v4
+        with:
+          name: napi-loader
+          path: |
+            crates/node/index.js
+            crates/node/index.d.ts
+          if-no-files-found: error
+
+  build-wasm-edge:
+    name: Build WASM Edge
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates -> target
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack,wasm-opt
+
+      - name: Build WASM edge module
+        run: |
+          node scripts/build-wasm-edge.mjs --target web --out-dir packages/riplh/wasm --out-name riplh_edge
+          node scripts/build-wasm-edge.mjs --target bundler --out-dir packages/riplh/wasm-bundler --out-name riplh_edge
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm-edge
+          path: |
+            packages/riplh/wasm/
+            packages/riplh/wasm-bundler/
+          if-no-files-found: error
