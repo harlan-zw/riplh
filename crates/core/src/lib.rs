@@ -1433,6 +1433,38 @@ mod tests {
     assert!(summary.css_summary.is_some());
   }
 
+  #[test]
+  fn non_ascii_and_binary_garbage_never_panics_on_utf8_boundaries() {
+    // Reproduces real-world `.docx` / binary payload crash at `a11y.rs:2450`
+    // plus matching multi-byte prefix slices in `dom.rs` and `site_cache.rs`.
+    let weird_html = "<!\u{FFFD}\u{FFFD}doctype><html lang=\"en\"><head><title>T</title></head><body>\
+      <div \u{FFFD}\u{FFFD}i=\"1\" aria-\u{FFFD}=\"2\">Hello</div></body></html>";
+    let out = run_audit(&minimal_input(weird_html));
+    assert!(out.lhr.categories.contains_key("accessibility"));
+
+    let weird_css = "\u{FFFD}\u{FFFD}\u{FFFD}import url(\"a.css\"); body { color: red; }";
+    let asset = site_cache::analyze_asset(&site_cache::AssetAnalyzeInput {
+      url: "https://example.com/weird.css".to_string(),
+      kind: "stylesheet".to_string(),
+      content: Some(weird_css.to_string()),
+      header_bytes_b64: None,
+      transfer_bytes: weird_css.len(),
+      decoded_bytes: Some(weird_css.len()),
+      status_code: Some(200),
+      cache_control: None,
+      expires: None,
+      pragma: None,
+      content_type: Some("text/css".to_string()),
+      protocol: None,
+      is_first_party: true,
+      source_map: None,
+      source_map_url: None,
+      source_map_valid: None,
+      source_map_error: None,
+    });
+    assert!(asset.css_summary.is_some());
+  }
+
   fn encode_b64(bytes: &[u8]) -> String {
     const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();

@@ -196,7 +196,7 @@ pub fn analyze_asset(input: &AssetAnalyzeInput) -> CachedAssetSummary {
         let mut imports = Vec::new();
         for line in capped_css.split(';') {
           let trimmed = line.trim();
-          if trimmed.len() > 8 && trimmed[..7].eq_ignore_ascii_case("@import")
+          if trimmed.len() > 8 && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"@import")
             && let Some(u) = extract_quoted_url(&trimmed[7..]) {
               imports.push(u);
               if imports.len() >= 8 {

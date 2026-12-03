@@ -299,7 +299,7 @@ impl Document {
         let raw = &html[start..pos];
         if doc.doctype.is_none()
           && raw.len() >= 9
-          && raw[2..9].eq_ignore_ascii_case("doctype")
+          && raw.as_bytes()[2..9].eq_ignore_ascii_case(b"doctype")
         {
           doc.doctype = Some(parse_doctype(raw));
         }
