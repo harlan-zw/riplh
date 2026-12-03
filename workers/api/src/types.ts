@@ -141,6 +141,36 @@ export interface CachedSiteAssetBlob {
   } | null>
 }
 
+// ── Crawl / fetch policy (mirrors nuxtseo.com sites.crawlConfig + crawl_host_rate) ──
+
+export type BotChallengeProvider = 'cloudflare' | 'vercel' | 'datadome' | 'generic'
+
+export interface SliceFetchPolicy {
+  /** Exact origin (e.g. `https://nuxtseo.com`) that `headers` and `excludePaths` apply to. Never sent to third-party origins or subdomains. */
+  origin?: string
+  /** Origin-scoped request headers (e.g. Web Bot Auth `Signature*` + customer allowlist headers). Never persisted to D1/R2/logs. */
+  headers?: Record<string, string>
+  /** Optional honest bot User-Agent override (e.g. `NuxtSEOBot/1.0 (+https://nuxtseo.com/bot)`). */
+  userAgent?: string
+  /** Path glob patterns skipped before any origin fetch. */
+  excludePaths?: string[]
+  /** Minimum delay in ms between origin HTML fetches (clamped to 0..5000ms). */
+  intervalMs?: number
+}
+
+export interface SliceHostOutcome {
+  /** Matches nuxtseo.com `HostSliceAnswer`: `answered` if any origin page returned non-refusal, `refused` if all refused (401/403/429), `silent` if none responded. */
+  answer: 'answered' | 'refused' | 'silent'
+  /** True if any origin response returned HTTP 429. */
+  rateLimited: boolean
+  /** Detected WAF/CAPTCHA provider when a challenge aborted the slice. */
+  challengeProvider?: BotChallengeProvider
+  /** Number of remaining pages skipped after fast-aborting on a challenge or rate limit. */
+  abortedRemaining: number
+  /** Observed origin HTTP status codes for caller-side rate adaptation. */
+  statuses: number[]
+}
+
 // ── API request / response contracts ──
 
 export interface SingleAuditRequest {
@@ -150,6 +180,7 @@ export interface SingleAuditRequest {
   buildKey?: string
   crux?: CruxFieldData
   options?: AuditOptions
+  fetchPolicy?: SliceFetchPolicy
   includeLhr?: boolean
   store?: boolean
   storeLhr?: boolean
@@ -164,6 +195,8 @@ export interface SingleAuditResponse {
 
 export interface SlicePageTarget {
   url: string
+  /** Optional caller-supplied HTML to skip re-fetching an already-crawled page. */
+  html?: string
   /** Optional caller-known ETag or content hash for zero-CPU unchanged skipping. */
   etag?: string | null
   contentHash?: string | null
@@ -176,6 +209,7 @@ export interface SliceAuditRequest {
   pages: Array<string | SlicePageTarget>
   crux?: CruxFieldData
   options?: AuditOptions
+  fetchPolicy?: SliceFetchPolicy
   async?: boolean
   storeLhr?: boolean
   webhookUrl?: string
@@ -198,6 +232,7 @@ export interface SliceAuditResponse {
   siteKey: string
   buildKey: string
   status: 'queued' | 'completed'
+  hostOutcome?: SliceHostOutcome
   stats?: {
     pagesTotal: number
     pagesAudited: number

@@ -1,5 +1,134 @@
 import type { CruxFieldData, FullAuditOutput } from 'riplh'
-import type { CompactFailingAudit, PageAuditSummary } from './types.js'
+import type {
+  BotChallengeProvider,
+  CompactFailingAudit,
+  PageAuditSummary,
+  SliceFetchPolicy,
+  SliceHostOutcome,
+} from './types.js'
+
+export const RIPLH_BOT_USER_AGENT = 'RiplhBot/1.0 (+https://riplh.com/bot)'
+
+const ACCESS_REFUSAL_STATUSES = new Set([401, 403, 429])
+
+export function isAccessRefusalStatus(status: number | null | undefined): boolean {
+  return status != null && ACCESS_REFUSAL_STATUSES.has(status)
+}
+
+function globToRegExp(pattern: string): RegExp {
+  const normalized = pattern.startsWith('/') ? pattern : `/${pattern}`
+  let regex = '^'
+  for (let i = 0; i < normalized.length; i++) {
+    const ch = normalized[i]!
+    if (ch === '*' && normalized[i + 1] === '*') {
+      regex += '.*'
+      i++
+    }
+    else if (ch === '*') {
+      regex += '[^/]*'
+    }
+    else if (ch === '?') {
+      regex += '[^/]'
+    }
+    else {
+      regex += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    }
+  }
+  regex += '$'
+  return new RegExp(regex)
+}
+
+/**
+ * Match a URL's pathname against customer-configured `excludePaths` globs.
+ * Scoped strictly to `siteOrigin` when provided so third-party URLs are never mis-filtered.
+ */
+export function matchExcludedPath(
+  rawUrl: string,
+  excludePaths?: readonly string[],
+  siteOrigin?: string,
+): string | null {
+  if (!excludePaths?.length)
+    return null
+  try {
+    const parsed = new URL(rawUrl)
+    if (siteOrigin && parsed.origin.toLowerCase() !== siteOrigin.toLowerCase())
+      return null
+    const pathname = parsed.pathname || '/'
+    for (const pattern of excludePaths) {
+      const trimmed = pattern.trim()
+      if (!trimmed)
+        continue
+      if (globToRegExp(trimmed).test(pathname))
+        return trimmed
+    }
+    return null
+  }
+  catch {
+    return null
+  }
+}
+
+/**
+ * Build outbound request headers for `url`.
+ * Origin-scoped headers from `policy.headers` (e.g. customer WAF bypass or Web Bot Auth)
+ * are attached ONLY when `new URL(url).origin` matches `policy.origin` exactly,
+ * preventing credential leaks to third-party CDNs or subdomains.
+ */
+export function buildOriginRequestHeaders(
+  url: string,
+  policy?: SliceFetchPolicy,
+  extra?: Record<string, string>,
+): Record<string, string> {
+  const out: Record<string, string> = {}
+
+  if (policy?.headers && policy.origin) {
+    try {
+      if (new URL(url).origin.toLowerCase() === policy.origin.toLowerCase()) {
+        for (const [k, v] of Object.entries(policy.headers)) {
+          if (k && typeof v === 'string')
+            out[k.toLowerCase()] = v
+        }
+      }
+    }
+    catch {
+      // Unparseable target URL receives no custom headers.
+    }
+  }
+
+  if (extra) {
+    for (const [k, v] of Object.entries(extra))
+      out[k.toLowerCase()] = v
+  }
+
+  out['user-agent'] = policy?.userAgent?.trim() || out['user-agent'] || RIPLH_BOT_USER_AGENT
+  return out
+}
+
+export function summarizeHostOutcome(
+  statuses: readonly number[],
+  challengeProvider: BotChallengeProvider | undefined,
+  abortedRemaining: number,
+): SliceHostOutcome {
+  let refused = false
+  let answered = false
+  let rateLimited = false
+  for (const status of statuses) {
+    if (status === 429)
+      rateLimited = true
+    if (isAccessRefusalStatus(status))
+      refused = true
+    else
+      answered = true
+  }
+  const answer = answered ? 'answered' : refused ? 'refused' : 'silent'
+  return {
+    answer,
+    rateLimited,
+    ...(challengeProvider ? { challengeProvider } : {}),
+    abortedRemaining,
+    statuses: [...statuses],
+  }
+}
 
 const NON_HTML_EXTENSIONS = new Set([
   '.docx',
@@ -223,18 +352,45 @@ export function projectAuditSummary(params: {
   }
 }
 
-export function isBotChallengeResponse(status: number, htmlHead: string, headers: Record<string, string>): boolean {
+const VERCEL_CHECKPOINT_MARKERS = [
+  'vercel security checkpoint',
+  'we’re verifying your browser',
+  'we\'re verifying your browser',
+]
+
+export function detectBotChallenge(
+  status: number,
+  htmlHead: string,
+  headers: Record<string, string>,
+): BotChallengeProvider | null {
+  if (headers['cf-mitigated']?.toLowerCase().includes('challenge'))
+    return 'cloudflare'
+  if (headers['x-vercel-mitigated']?.toLowerCase() === 'challenge')
+    return 'vercel'
+
+  const lower = htmlHead.slice(0, 16_384).toLowerCase()
+  if (VERCEL_CHECKPOINT_MARKERS.some(marker => lower.includes(marker)))
+    return 'vercel'
+
   if (status !== 403 && status !== 429 && status !== 503)
-    return false
-  if (headers['cf-mitigated'] === 'challenge')
-    return true
-  const lower = htmlHead.slice(0, 8192).toLowerCase()
-  return (
+    return null
+
+  if (
     lower.includes('just a moment...')
     || lower.includes('cf-browser-verification')
     || lower.includes('challenge-platform')
     || lower.includes('attention required! | cloudflare')
-    || lower.includes('verify you are human')
-    || lower.includes('datadome')
-  )
+  ) {
+    return 'cloudflare'
+  }
+  if (lower.includes('datadome'))
+    return 'datadome'
+  if (lower.includes('verify you are human'))
+    return 'generic'
+
+  return null
+}
+
+export function isBotChallengeResponse(status: number, htmlHead: string, headers: Record<string, string>): boolean {
+  return detectBotChallenge(status, htmlHead, headers) !== null
 }
