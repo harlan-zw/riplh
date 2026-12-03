@@ -6,6 +6,69 @@ use super::entities::{decode_html_attribute_entities, decode_html_entities};
 
 pub type NodeId = usize;
 
+/// Maximum HTML input bytes scanned into the DOM arena (protects 128 MiB Workers).
+pub const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum DOM arena nodes allocated per document (element_count still tracks true total).
+pub const MAX_DOM_NODES: usize = 15_000;
+
+#[inline]
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+  if s.len() <= max_bytes {
+    return s.len();
+  }
+  let mut end = max_bytes;
+  while end > 0 && !s.is_char_boundary(end) {
+    end -= 1;
+  }
+  end
+}
+
+#[inline]
+fn is_json_data_script(attrs: &[(String, String)]) -> bool {
+  attrs.iter().any(|(k, v)| {
+    k.eq_ignore_ascii_case("type")
+      && v
+        .split(';')
+        .next()
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+  })
+}
+
+/// Pure visual leaf SVG primitives that carry no A11y name, role, or ID and are never traversed by Taffy.
+#[inline]
+fn is_collapsible_svg_leaf(tag: &str, attrs: &[(String, String)]) -> bool {
+  if !matches!(
+    tag,
+    "path"
+      | "circle"
+      | "rect"
+      | "line"
+      | "polyline"
+      | "polygon"
+      | "ellipse"
+      | "stop"
+      | "fegaussianblur"
+      | "feoffset"
+      | "feblend"
+      | "fecolormatrix"
+      | "fecomposite"
+      | "feflood"
+      | "femergenode"
+      | "metadata"
+  ) {
+    return false;
+  }
+  !attrs.iter().any(|(k, _)| {
+    k.eq_ignore_ascii_case("id")
+      || k.eq_ignore_ascii_case("role")
+      || k.eq_ignore_ascii_case("aria-label")
+      || k.eq_ignore_ascii_case("aria-labelledby")
+      || k.eq_ignore_ascii_case("aria-describedby")
+      || k.eq_ignore_ascii_case("tabindex")
+  })
+}
+
 #[derive(Debug, Clone)]
 pub struct DoctypeInfo {
   pub name: String,
@@ -131,14 +194,25 @@ pub struct Document {
   pub element_count: usize,
   pub max_depth: usize,
   pub inline_styles: Vec<String>,
+  /// Byte lengths of non-executable `<script type="application/json">` blobs omitted from `nodes`.
+  pub skipped_script_bytes: HashMap<NodeId, usize>,
+  pub html_truncated: bool,
+  pub dom_truncated: bool,
   pub has_meta_charset_in_first_1024: bool,
   pub meta_charset: Option<String>,
 }
 
 impl Document {
   pub fn parse(html: &str) -> Self {
+    let html_truncated = html.len() > MAX_HTML_BYTES;
+    let html = if html_truncated {
+      &html[..floor_char_boundary(html, MAX_HTML_BYTES)]
+    } else {
+      html
+    };
+
     let mut doc = Self {
-      nodes: Vec::with_capacity((html.len() / 32).clamp(64, 16384)),
+      nodes: Vec::with_capacity((html.len() / 32).clamp(64, MAX_DOM_NODES)),
       doctype: None,
       html_node: None,
       head_node: None,
@@ -147,6 +221,9 @@ impl Document {
       element_count: 0,
       max_depth: 0,
       inline_styles: Vec::new(),
+      skipped_script_bytes: HashMap::new(),
+      html_truncated,
+      dom_truncated: false,
       has_meta_charset_in_first_1024: false,
       meta_charset: None,
     };
@@ -168,6 +245,8 @@ impl Document {
     let mut pos = 0usize;
     let mut in_head = false;
     let mut svg_depth = 0usize;
+    let mut skipped_svg_depth = 0usize;
+    let mut overflow_depth = 0usize;
 
     while pos < len {
       // Fast scan for next '<'
@@ -175,11 +254,15 @@ impl Document {
       while pos < len && bytes[pos] != b'<' {
         pos += 1;
       }
-      if pos > text_start {
-        let raw_text = &html[text_start..pos];
-        let decoded = decode_html_entities(raw_text);
-        let parent_id = stack.last().map(|(id, _)| *id).unwrap_or(0);
-        doc.append_child(parent_id, NodeKind::Text(decoded.into_owned()));
+      if pos > text_start && skipped_svg_depth == 0 {
+        if doc.nodes.len() < MAX_DOM_NODES {
+          let raw_text = &html[text_start..pos];
+          let decoded = decode_html_entities(raw_text);
+          let parent_id = stack.last().map(|(id, _)| *id).unwrap_or(0);
+          doc.append_child(parent_id, NodeKind::Text(decoded.into_owned()));
+        } else {
+          doc.dom_truncated = true;
+        }
       }
       if pos >= len {
         break;
@@ -193,9 +276,11 @@ impl Document {
         }
         if pos + 8 < len && bytes[pos + 2..pos + 9].eq_ignore_ascii_case(b"[CDATA[") {
           if let Some(end) = find_bytes(&bytes[pos + 9..], b"]]>") {
-            let text = &html[pos + 9..pos + 9 + end];
-            let parent_id = stack.last().map(|(id, _)| *id).unwrap_or(0);
-            doc.append_child(parent_id, NodeKind::Text(text.to_string()));
+            if skipped_svg_depth == 0 && doc.nodes.len() < MAX_DOM_NODES {
+              let text = &html[pos + 9..pos + 9 + end];
+              let parent_id = stack.last().map(|(id, _)| *id).unwrap_or(0);
+              doc.append_child(parent_id, NodeKind::Text(text.to_string()));
+            }
             pos = pos + 9 + end + 3;
           } else {
             pos = len;
@@ -248,6 +333,16 @@ impl Document {
           pos += 1;
         }
         if !tag_name.is_empty() {
+          if tag_name == "svg" {
+            skipped_svg_depth = 0;
+          } else if skipped_svg_depth > 0 {
+            skipped_svg_depth -= 1;
+            continue;
+          }
+          if overflow_depth > 0 {
+            overflow_depth -= 1;
+            continue;
+          }
           // Find matching open tag in stack (bounded search to handle broken HTML cleanly)
           if let Some(idx) = stack.iter().rposition(|(_, t)| t == &tag_name)
             && idx > 0 {
@@ -279,6 +374,46 @@ impl Document {
         let (attrs, self_closing, next_pos) = parse_tag_attrs(html, pos);
         pos = next_pos;
 
+        let elem_in_svg = svg_depth > 0 || tag_name == "svg";
+        let is_void = is_void_tag(&tag_name)
+          || (self_closing
+            && (elem_in_svg
+              || (tag_name != "script"
+                && tag_name != "div"
+                && tag_name != "a"
+                && tag_name != "span"
+                && tag_name != "textarea")));
+
+        // Collapse pure visual leaf SVG primitives (e.g. `<path d="...">`) without losing element_count or max_depth.
+        if svg_depth > 0 && (skipped_svg_depth > 0 || is_collapsible_svg_leaf(&tag_name, &attrs)) {
+          doc.element_count += 1;
+          let depth = stack.len() + skipped_svg_depth;
+          if depth > doc.max_depth {
+            doc.max_depth = depth;
+          }
+          if !is_void {
+            skipped_svg_depth += 1;
+          }
+          continue;
+        }
+
+        // Hard DOM arena node cap: keep counting elements/depth and advance past raw text tags cleanly.
+        if doc.nodes.len() >= MAX_DOM_NODES {
+          doc.dom_truncated = true;
+          doc.element_count += 1;
+          let depth = stack.len() + overflow_depth;
+          if depth > doc.max_depth {
+            doc.max_depth = depth;
+          }
+          if !is_void && is_raw_text_tag(&tag_name) {
+            let (_, after_close) = scan_raw_text_end(bytes, pos, &tag_name);
+            pos = after_close;
+          } else if !is_void {
+            overflow_depth += 1;
+          }
+          continue;
+        }
+
         // HTML5 implicit closing rules
         apply_implicit_closes(&tag_name, &mut stack, &mut in_head);
 
@@ -287,7 +422,6 @@ impl Document {
         }
 
         let elem_in_head = in_head || tag_name == "head";
-        let elem_in_svg = svg_depth > 0 || tag_name == "svg";
 
         // Detect meta charset within first 1024 bytes (Lighthouse charset audit rule)
         if tag_name == "meta"
@@ -305,6 +439,8 @@ impl Document {
           .find(|(k, _)| k == "id")
           .map(|(_, v)| v.clone())
           .filter(|v| !v.is_empty());
+
+        let skip_json_script_body = tag_name == "script" && is_json_data_script(&attrs);
 
         let in_template = stack.iter().any(|(nid, t)| {
           t == "template"
@@ -343,23 +479,28 @@ impl Document {
           doc.body_node = Some(node_id);
         }
 
-        let is_void = is_void_tag(&tag_name) || (self_closing && (elem_in_svg || tag_name != "script" && tag_name != "div" && tag_name != "a" && tag_name != "span" && tag_name != "textarea"));
-
         // Raw text tags: scan verbatim until matching `</tag>`
         if !is_void && is_raw_text_tag(&tag_name) {
           let content_start = pos;
           let (content_end, after_close) = scan_raw_text_end(bytes, pos, &tag_name);
           let raw = &html[content_start..content_end];
           if !raw.is_empty() {
-            let text = if tag_name == "title" || tag_name == "textarea" {
-              decode_html_entities(raw).into_owned()
-            } else {
-              raw.to_string()
-            };
             if tag_name == "style" {
-              doc.inline_styles.push(text.clone());
+              // Store inline CSS once in `inline_styles` (never read from child text nodes).
+              doc.inline_styles.push(raw.to_string());
+            } else if skip_json_script_body {
+              // Record exact byte length for hydration payload checks without allocating multi-MB JSON text.
+              doc.skipped_script_bytes.insert(node_id, raw.len());
+            } else if doc.nodes.len() < MAX_DOM_NODES {
+              let text = if tag_name == "title" || tag_name == "textarea" {
+                decode_html_entities(raw).into_owned()
+              } else {
+                raw.to_string()
+              };
+              doc.append_child(node_id, NodeKind::Text(text));
+            } else {
+              doc.dom_truncated = true;
             }
-            doc.append_child(node_id, NodeKind::Text(text));
           }
           pos = after_close;
           continue;
@@ -377,8 +518,10 @@ impl Document {
       }
 
       // Stray '<' treated as literal text
-      let parent_id = stack.last().map(|(id, _)| *id).unwrap_or(0);
-      doc.append_child(parent_id, NodeKind::Text("<".to_string()));
+      if skipped_svg_depth == 0 && doc.nodes.len() < MAX_DOM_NODES {
+        let parent_id = stack.last().map(|(id, _)| *id).unwrap_or(0);
+        doc.append_child(parent_id, NodeKind::Text("<".to_string()));
+      }
       pos += 1;
     }
 

@@ -397,6 +397,12 @@ fn eval_single_mq(mut q: &str, vw: f64, dark_mode: bool) -> bool {
   if negated { !result } else { result }
 }
 
+/// Maximum CSS bytes parsed from any single stylesheet (protects 128 MiB Workers).
+pub const MAX_CSS_BYTES_PER_SHEET: usize = 1024 * 1024;
+
+/// Maximum cumulative CSS bytes parsed across all inline + external stylesheets per page.
+pub const MAX_TOTAL_CSS_BYTES: usize = 2 * 1024 * 1024;
+
 #[cfg(not(feature = "css"))]
 pub fn compute_styles(
   doc: &Document,
@@ -1663,8 +1669,8 @@ mod engine {
     let mut order = 0usize;
     let mut layers = LayerTracker::new();
 
-    // Parse ALL inline <style> + external stylesheets (generous 2.5 MB budget — no more truncating Tailwind themes!)
-    let mut budget = 2_500_000usize;
+    // Parse inline <style> + external stylesheets under bounded per-sheet and total budgets.
+    let mut budget = MAX_TOTAL_CSS_BYTES;
     let html_ratio = if opts.html_compression_ratio > 0.0 {
       opts.html_compression_ratio
     } else {
@@ -1683,23 +1689,12 @@ mod engine {
       .map(|&(label, css, xfer)| (label.to_string(), css, xfer));
 
     for (label, css, transfer_bytes) in inline_iter.chain(ext_iter) {
-      // Unminified CSS check (exact Lighthouse `computeCSSTokenLength`: >=5% and >=2048B)
-      if css.len() >= 2048 {
-        let tok_len = compute_css_token_length(css);
-        if css.len() > tok_len {
-          let ratio = (css.len() - tok_len) as f64 / css.len() as f64;
-          let wasted = (transfer_bytes as f64 * ratio).round() as usize;
-          if ratio >= 0.05 && wasted >= 2048 {
-            unminified_css.push((label.clone(), transfer_bytes, wasted, ratio * 100.0));
-          }
-        }
-      }
-
       if budget == 0 {
         continue;
       }
-      let slice = if css.len() > budget {
-        let mut end = budget;
+      let sheet_cap = budget.min(MAX_CSS_BYTES_PER_SHEET);
+      let slice = if css.len() > sheet_cap {
+        let mut end = sheet_cap;
         while end > 0 && !css.is_char_boundary(end) {
           end -= 1;
         }
@@ -1708,6 +1703,18 @@ mod engine {
         css
       };
       budget = budget.saturating_sub(slice.len());
+
+      // Unminified CSS check (exact Lighthouse `computeCSSTokenLength`: >=5% and >=2048B)
+      if slice.len() >= 2048 {
+        let tok_len = compute_css_token_length(slice);
+        if slice.len() > tok_len {
+          let ratio = (slice.len() - tok_len) as f64 / slice.len() as f64;
+          let wasted = (transfer_bytes as f64 * ratio).round() as usize;
+          if ratio >= 0.05 && wasted >= 2048 {
+            unminified_css.push((label.clone(), transfer_bytes, wasted, ratio * 100.0));
+          }
+        }
+      }
 
       let sheet_idx = sheet_stats.len().min(u16::MAX as usize) as u16;
       let mut sheet_total_bytes = 0usize;

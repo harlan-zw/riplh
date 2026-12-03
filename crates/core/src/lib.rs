@@ -1342,6 +1342,97 @@ mod tests {
     assert_eq!(crux_out.lhr.audits["largest-contentful-paint"].numeric_value, Some(1400.0));
   }
 
+  #[test]
+  fn memory_bounds_hydration_svg_and_taffy_preservation() {
+    // 1) Non-executable hydration JSON (`type="application/json"`) omits DOM text allocation
+    //    while preserving `skipped_script_bytes` for `detect_js_libraries` and keeping `ld+json` intact.
+    let big_json = format!("{{\"items\":[{}]}}", "\"x\",".repeat(50_000));
+    let html = format!(
+      "<!DOCTYPE html><html lang=\"en\"><head><title>T</title>\
+       <style>.btn{{display:inline-block;padding:8px}}</style>\
+       <script type=\"application/ld+json\">{{\"@context\":\"https://schema.org\"}}</script>\
+       </head><body><main><h1>Hi</h1>\
+       <a class=\"btn\" href=\"/home\"><svg width=\"24\" height=\"24\" role=\"img\"><title>Home</title>{}</svg></a>\
+       </main><script id=\"__NUXT_DATA__\" type=\"application/json\">{}</script></body></html>",
+      "<path d=\"M0 0 L10 10\"/>".repeat(120),
+      big_json
+    );
+    let doc = html::dom::Document::parse(&html);
+    assert!(!doc.html_truncated);
+    assert!(!doc.dom_truncated);
+    // Inline `<style>` stored once in `inline_styles`, not duplicated in child text nodes
+    assert_eq!(doc.inline_styles.len(), 1);
+    let style_id = doc.elements_by_tag("style").next().expect("style tag");
+    assert_eq!(doc.children(style_id).count(), 0);
+    // Hydration script kept as element with exact `skipped_script_bytes` and 0 child text nodes
+    let nuxt_id = doc.id_map["__NUXT_DATA__"][0];
+    assert_eq!(doc.children(nuxt_id).count(), 0);
+    assert_eq!(doc.skipped_script_bytes.get(&nuxt_id).copied(), Some(big_json.len()));
+    // JSON-LD kept intact
+    let ld_id = doc
+      .elements_by_tag("script")
+      .into_iter()
+      .find(|&id| doc.element(id).and_then(|e| e.attr("type")) == Some("application/ld+json"))
+      .expect("ld+json present");
+    let ld_text: String = doc.children(ld_id).filter_map(|c| doc.nodes[c].as_text()).collect();
+    assert!(ld_text.contains("schema.org"));
+    // 120 `<path>` elements collapsed out of `doc.nodes`, while `element_count` still counts them!
+    assert!(doc.nodes.len() < 40, "expected collapsed SVG nodes, got {}", doc.nodes.len());
+    assert!(doc.element_count >= 130, "expected true element_count >= 130, got {}", doc.element_count);
+
+    // Full audit preserves `svg-img-alt`, Taffy `target-size` (24+16=40px >= 24px passes), and hydration byte detection
+    let inp = minimal_input(&html);
+    let libs = audits::js_libs::detect_js_libraries(&doc, &inp);
+    assert_eq!(libs.hydration_payload_bytes, big_json.len());
+    let out = run_audit(&inp);
+    assert_eq!(out.lhr.audits["svg-img-alt"].score, Some(1.0));
+    assert_eq!(out.lhr.audits["target-size"].score, Some(1.0));
+
+    // 2) Huge DOM (> MAX_DOM_NODES) stays strictly bounded while producing a valid LHR
+    let huge_dom = format!(
+      "<!DOCTYPE html><html lang=\"en\"><head><title>Big</title></head><body><main>{}</main></body></html>",
+      "<div>x</div>".repeat(10_000)
+    );
+    let big_doc = html::dom::Document::parse(&huge_dom);
+    assert!(big_doc.dom_truncated);
+    assert!(big_doc.nodes.len() <= html::dom::MAX_DOM_NODES);
+    assert!(big_doc.element_count >= 10_000);
+    let big_out = run_audit(&minimal_input(&huge_dom));
+    assert!(big_out.lhr.categories.contains_key("seo"));
+
+    // 3) Oversized HTML (> MAX_HTML_BYTES) and CSS (> MAX_CSS_BYTES_PER_SHEET) complete cleanly
+    let huge_html = format!(
+      "<!DOCTYPE html><html lang=\"en\"><head><title>Huge</title></head><body><main><p>{}</p></main></body></html>",
+      "a".repeat(html::dom::MAX_HTML_BYTES + 1024)
+    );
+    let trunc_doc = html::dom::Document::parse(&huge_html);
+    assert!(trunc_doc.html_truncated);
+
+    let huge_css = ".a { color: red; }\n".repeat(70_000); // > 1 MiB
+    assert!(huge_css.len() > css::MAX_CSS_BYTES_PER_SHEET);
+    let summary = site_cache::analyze_asset(&site_cache::AssetAnalyzeInput {
+      url: "https://example.com/huge.css".to_string(),
+      kind: "stylesheet".to_string(),
+      content: Some(huge_css.clone()),
+      header_bytes_b64: None,
+      transfer_bytes: 200_000,
+      decoded_bytes: Some(huge_css.len()),
+      status_code: Some(200),
+      cache_control: None,
+      expires: None,
+      pragma: None,
+      content_type: Some("text/css".to_string()),
+      protocol: None,
+      is_first_party: true,
+      source_map: None,
+      source_map_url: None,
+      source_map_valid: None,
+      source_map_error: None,
+    });
+    assert_eq!(summary.decoded_bytes, Some(huge_css.len()));
+    assert!(summary.css_summary.is_some());
+  }
+
   fn encode_b64(bytes: &[u8]) -> String {
     const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
