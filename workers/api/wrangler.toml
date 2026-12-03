@@ -1,0 +1,27 @@
+name = "riplh-api"
+main = "src/index.ts"
+compatibility_date = "2026-08-11"
+compatibility_flags = [ "nodejs_compat" ]
+
+[observability]
+enabled = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "riplh-api"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "CACHE"
+bucket_name = "riplh-cache"
+
+[[queues.producers]]
+binding = "SLICE_QUEUE"
+queue = "riplh-slices"
+
+[[queues.consumers]]
+queue = "riplh-slices"
+max_batch_size = 1
+max_concurrency = 4
+max_retries = 3

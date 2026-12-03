@@ -1,0 +1,265 @@
+import type { SliceQueueMessage, WorkerEnv } from '../src/types.js'
+import { env } from 'cloudflare:workers'
+import { beforeAll, describe, expect, it } from 'vitest'
+import { createRiplhClient } from '../src/client.js'
+import { handleFetch, handleQueue } from '../src/index.js'
+
+const INIT_SQL = `
+CREATE TABLE IF NOT EXISTS page_audits (
+  tenant_id TEXT NOT NULL,
+  site_key TEXT NOT NULL,
+  page_key TEXT NOT NULL,
+  url TEXT NOT NULL,
+  final_url TEXT NOT NULL,
+  status_code INTEGER NOT NULL,
+  etag TEXT,
+  content_hash TEXT NOT NULL,
+  audit_hash TEXT NOT NULL,
+  build_key TEXT NOT NULL,
+  seo_score INTEGER,
+  a11y_score INTEGER,
+  bp_score INTEGER,
+  perf_score INTEGER,
+  agentic_score INTEGER,
+  perf_source TEXT NOT NULL DEFAULT 'static',
+  failing_json TEXT NOT NULL,
+  csr_shell INTEGER NOT NULL DEFAULT 0,
+  lhr_r2_key TEXT,
+  wasm_ms REAL NOT NULL DEFAULT 0,
+  audited_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, site_key, page_key)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS slice_jobs (
+  job_id TEXT PRIMARY KEY NOT NULL,
+  tenant_id TEXT NOT NULL,
+  site_key TEXT NOT NULL,
+  build_key TEXT NOT NULL,
+  status TEXT NOT NULL,
+  pages_total INTEGER NOT NULL,
+  pages_audited INTEGER NOT NULL DEFAULT 0,
+  pages_unchanged INTEGER NOT NULL DEFAULT 0,
+  pages_skipped INTEGER NOT NULL DEFAULT 0,
+  pages_failed INTEGER NOT NULL DEFAULT 0,
+  asset_cache_hits INTEGER NOT NULL DEFAULT 0,
+  asset_fetches INTEGER NOT NULL DEFAULT 0,
+  d1_writes INTEGER NOT NULL DEFAULT 0,
+  r2_writes INTEGER NOT NULL DEFAULT 0,
+  error TEXT,
+  created_at INTEGER NOT NULL,
+  completed_at INTEGER
+) WITHOUT ROWID;
+`
+
+function makeEnv(extra: Partial<WorkerEnv> = {}): WorkerEnv {
+  return {
+    ...(env as unknown as WorkerEnv),
+    RIPLH_API_KEYS: 'nuxtseo-pro:sk_nuxtseo,acme:sk_acme',
+    ...extra,
+  }
+}
+
+function sampleHtml(title: string, extraComment = ''): string {
+  return `<!DOCTYPE html><html lang="en"><head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta name="description" content="Sample page ${title} for riplh API testing.">
+    <link rel="stylesheet" href="https://demo.example/app.css">
+    <script src="https://demo.example/app.js" defer></script>
+    <title>${title}</title>
+  </head><body><main><h1>${title}</h1><p>Read our <a href="/docs">documentation guide</a>.</p>${extraComment}</main></body></html>`
+}
+
+describe('riplh-api Cloudflare Worker (live workerd + D1 + R2 + Queue)', () => {
+  beforeAll(async () => {
+    const db = (env as unknown as WorkerEnv).DB
+    for (const stmt of INIT_SQL.split(';').map(s => s.trim()).filter(Boolean))
+      await db.prepare(stmt).run()
+  })
+
+  it('serves /health and enforces multi-tenant Bearer auth', async () => {
+    const testEnv = makeEnv()
+    const health = await handleFetch(new Request('https://api.riplh.test/health'), testEnv)
+    expect(health.status).toBe(200)
+    const healthJson = await health.json() as { ok: boolean, implementedAudits: number }
+    expect(healthJson.ok).toBe(true)
+    expect(healthJson.implementedAudits).toBe(121)
+
+    const unauth = await handleFetch(new Request('https://api.riplh.test/v1/sites/demo/audits'), testEnv)
+    expect(unauth.status).toBe(401)
+
+    const badAuth = await handleFetch(new Request('https://api.riplh.test/v1/sites/demo/audits', {
+      headers: { authorization: 'Bearer wrong_key' },
+    }), testEnv)
+    expect(badAuth.status).toBe(401)
+  })
+
+  it('runs POST /v1/audit with CrUX field data and optional full LHR', async () => {
+    const testEnv = makeEnv()
+    const client = createRiplhClient({
+      baseUrl: 'https://api.riplh.test',
+      apiKey: 'sk_nuxtseo',
+      fetch: (input, init) => handleFetch(new Request(input, init), testEnv),
+    })
+
+    const res = await client.audit({
+      url: 'https://harlanzw.com/',
+      html: sampleHtml('Harlan'),
+      crux: { lcpMs: 1350, fcpMs: 850, cls: 0.01, inpMs: 110 },
+      includeLhr: true,
+    })
+
+    expect(res.summary.scores.seo).toBe(100)
+    expect(res.summary.scores.accessibility).toBe(100)
+    expect(res.summary.perfSource).toBe('crux')
+    expect(res.lhr?.audits['largest-contentful-paint']?.numericValue).toBe(1350)
+  })
+
+  it('deduplicates assets across slices, skips .docx, and writes 0 D1/R2 on unchanged re-runs', async () => {
+    const testEnv = makeEnv()
+    const calls = new Map<string, number>()
+    let commentNonce = ''
+
+    const originFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      calls.set(url, (calls.get(url) ?? 0) + 1)
+
+      const headers = new Headers(init?.headers)
+      if (url === 'https://demo.example/page-1' && headers.get('if-none-match') === '"etag-p1"')
+        return new Response(null, { status: 304 })
+
+      if (url.endsWith('/robots.txt'))
+        return new Response('User-agent: *\nAllow: /\n', { status: 200, headers: { 'content-type': 'text/plain' } })
+      if (url.endsWith('/llms.txt'))
+        return new Response('# Demo\n\n> Docs.\n', { status: 200, headers: { 'content-type': 'text/plain' } })
+      if (url.endsWith('/app.css'))
+        return new Response('body { color: #111; background: #fff; }', { status: 200, headers: { 'content-type': 'text/css', 'cache-control': 'public, max-age=31536000' } })
+      if (url.endsWith('/app.js'))
+        return new Response('export const ok = 1;', { status: 200, headers: { 'content-type': 'application/javascript', 'cache-control': 'public, max-age=31536000' } })
+      if (url.endsWith('/page-1'))
+        return new Response(sampleHtml('Page 1'), { status: 200, headers: { 'content-type': 'text/html', 'etag': '"etag-p1"' } })
+      if (url.endsWith('/page-2'))
+        return new Response(sampleHtml('Page 2', commentNonce), { status: 200, headers: { 'content-type': 'text/html' } })
+      return new Response('Not found', { status: 404 })
+    }
+
+    const client = createRiplhClient({
+      baseUrl: 'https://api.riplh.test',
+      apiKey: 'sk_nuxtseo',
+      fetch: (input, init) => handleFetch(new Request(input, init), testEnv, undefined, originFetch),
+    })
+
+    // Run 1: cold slice (2 HTML pages + 1 .docx skipped before fetch)
+    const run1 = await client.runSlice({
+      siteKey: 'demo.example',
+      buildKey: 'build-abc',
+      pages: [
+        'https://demo.example/page-1',
+        'https://demo.example/page-2',
+        'https://demo.example/downloads/checklist.docx',
+      ],
+      crux: { lcpMs: 1400, cls: 0.02, inpMs: 120 },
+    })
+
+    expect(run1.stats?.pagesAudited).toBe(2)
+    expect(run1.stats?.pagesSkipped).toBe(1)
+    expect(run1.stats?.d1Writes).toBe(2)
+    expect(run1.stats?.r2Writes).toBe(1) // single site asset cache blob!
+    expect(calls.get('https://demo.example/downloads/checklist.docx')).toBeUndefined()
+    expect(calls.get('https://demo.example/app.css')).toBe(1)
+    expect(calls.get('https://demo.example/app.js')).toBe(1)
+
+    // Run 2: page-1 gets HTTP 304 (0 WASM CPU!), page-2 changes only an HTML comment (auditHash matches -> 0 D1 writes!)
+    commentNonce = '<!-- nonce-2 -->'
+    const run2 = await client.runSlice({
+      siteKey: 'demo.example',
+      buildKey: 'build-abc',
+      pages: [
+        'https://demo.example/page-1',
+        'https://demo.example/page-2',
+      ],
+      crux: { lcpMs: 1400, cls: 0.02, inpMs: 120 },
+    })
+
+    expect(run2.stats?.pagesUnchanged).toBe(2)
+    expect(run2.stats?.d1Writes).toBe(0)
+    expect(run2.stats?.r2Writes).toBe(0)
+    expect(run2.stats?.assetFetches).toBe(0)
+    expect(calls.get('https://demo.example/app.css')).toBe(1) // still 1 total!
+
+    // Tenant isolation check: nuxtseo-pro sees 2 audits, acme sees 0
+    const listed = await client.listSiteAudits('demo.example')
+    expect(listed.count).toBe(2)
+    expect(listed.audits[0]?.perfSource).toBe('crux')
+
+    const acmeClient = createRiplhClient({
+      baseUrl: 'https://api.riplh.test',
+      apiKey: 'sk_acme',
+      fetch: (input, init) => handleFetch(new Request(input, init), testEnv, undefined, originFetch),
+    })
+    const acmeListed = await acmeClient.listSiteAudits('demo.example')
+    expect(acmeListed.count).toBe(0)
+  })
+
+  it('queues async slices and completes them via the Queue consumer with webhook callback', async () => {
+    const queued: SliceQueueMessage[] = []
+    const webhooks: unknown[] = []
+    const testEnv = makeEnv({
+      SLICE_QUEUE: {
+        send: async (msg) => {
+          queued.push(msg)
+        },
+      },
+    })
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      if (url === 'https://hooks.nuxtseo.test/riplh') {
+        webhooks.push(JSON.parse(String(init?.body ?? '{}')))
+        return new Response('ok', { status: 200 })
+      }
+      if (url.endsWith('/robots.txt') || url.endsWith('/llms.txt'))
+        return new Response('ok', { status: 200, headers: { 'content-type': 'text/plain' } })
+      if (url.endsWith('/app.css') || url.endsWith('/app.js'))
+        return new Response('', { status: 200, headers: { 'content-type': 'text/plain' } })
+      return new Response(sampleHtml('Queued Page'), { status: 200, headers: { 'content-type': 'text/html' } })
+    }
+
+    const client = createRiplhClient({
+      baseUrl: 'https://api.riplh.test',
+      apiKey: 'sk_nuxtseo',
+      fetch: (input, init) => handleFetch(new Request(input, init), testEnv, undefined, mockFetch),
+    })
+
+    const enqueued = await client.runSlice({
+      siteKey: 'queued.example',
+      buildKey: 'b1',
+      pages: ['https://queued.example/'],
+      async: true,
+      webhookUrl: 'https://hooks.nuxtseo.test/riplh',
+    })
+    expect(enqueued.status).toBe('queued')
+    expect(queued).toHaveLength(1)
+
+    let acked = false
+    await handleQueue(
+      {
+        queue: 'riplh-slices',
+        messages: [{
+          id: 'm1',
+          body: queued[0]!,
+          ack: () => { acked = true },
+          retry: () => {},
+        }],
+      },
+      testEnv,
+      mockFetch,
+    )
+    expect(acked).toBe(true)
+    expect(webhooks).toHaveLength(1)
+
+    const job = await client.getJob(enqueued.jobId)
+    expect(job.status).toBe('completed')
+    expect(job.pages_audited).toBe(1)
+  })
+})

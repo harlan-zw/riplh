@@ -4,6 +4,7 @@ shellEmulator: true
 
 packages:
   - packages/*
+  - workers/*
   - crates/node
   - crates/node/npm/*
   - crates/edge/test-worker
