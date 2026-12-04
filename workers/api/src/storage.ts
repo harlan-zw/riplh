@@ -223,17 +223,73 @@ export async function listSitePageAudits(
   }))
 }
 
+export const DEFAULT_STALE_SLICE_JOB_MS = 10 * 60_000
+
 export async function createSliceJobRow(
   db: D1DatabaseLike,
-  params: { jobId: string, tenantId: string, siteKey: string, buildKey: string, pagesTotal: number },
+  params: { jobId: string, tenantId: string, siteKey: string, buildKey: string, pagesTotal: number, nowMs?: number },
 ): Promise<void> {
   await db
     .prepare(
       `INSERT INTO slice_jobs (job_id, tenant_id, site_key, build_key, status, pages_total, created_at)
        VALUES (?, ?, ?, ?, 'queued', ?, ?)`,
     )
-    .bind(params.jobId, params.tenantId, params.siteKey, params.buildKey, params.pagesTotal, Date.now())
+    .bind(params.jobId, params.tenantId, params.siteKey, params.buildKey, params.pagesTotal, params.nowMs ?? Date.now())
     .run()
+}
+
+/**
+ * Transition abandoned `queued` jobs older than `maxAgeMs` to `failed` so an
+ * evicted Worker isolate or dropped queue message never leaves a job stuck
+ * forever in `queued`.
+ */
+export async function reconcileStaleSliceJobs(
+  db: D1DatabaseLike,
+  params: {
+    tenantId: string
+    siteKey?: string
+    jobId?: string
+    maxAgeMs?: number
+    nowMs?: number
+  },
+): Promise<number> {
+  const now = params.nowMs ?? Date.now()
+  const cutoff = now - (params.maxAgeMs ?? DEFAULT_STALE_SLICE_JOB_MS)
+  const reason = 'Stale queued job timed out (isolate interrupted or queue delivery expired)'
+
+  if (params.jobId) {
+    const res = await db
+      .prepare(
+        `UPDATE slice_jobs
+         SET status = 'failed', error = ?, completed_at = ?
+         WHERE job_id = ? AND tenant_id = ? AND status = 'queued' AND created_at <= ?`,
+      )
+      .bind(reason, now, params.jobId, params.tenantId, cutoff)
+      .run()
+    return Number((res.meta as { changes?: number } | undefined)?.changes ?? 0)
+  }
+
+  if (params.siteKey) {
+    const res = await db
+      .prepare(
+        `UPDATE slice_jobs
+         SET status = 'failed', error = ?, completed_at = ?
+         WHERE tenant_id = ? AND site_key = ? AND status = 'queued' AND created_at <= ?`,
+      )
+      .bind(reason, now, params.tenantId, params.siteKey, cutoff)
+      .run()
+    return Number((res.meta as { changes?: number } | undefined)?.changes ?? 0)
+  }
+
+  const res = await db
+    .prepare(
+      `UPDATE slice_jobs
+       SET status = 'failed', error = ?, completed_at = ?
+       WHERE tenant_id = ? AND status = 'queued' AND created_at <= ?`,
+    )
+    .bind(reason, now, params.tenantId, cutoff)
+    .run()
+  return Number((res.meta as { changes?: number } | undefined)?.changes ?? 0)
 }
 
 export async function completeSliceJobRow(

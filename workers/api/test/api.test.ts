@@ -3,6 +3,7 @@ import { env } from 'cloudflare:workers'
 import { beforeAll, describe, expect, it } from 'vitest'
 import { createRiplhClient } from '../src/client.js'
 import { handleFetch, handleQueue } from '../src/index.js'
+import { createSliceJobRow, DEFAULT_STALE_SLICE_JOB_MS } from '../src/storage.js'
 
 const INIT_SQL = `
 CREATE TABLE IF NOT EXISTS page_audits (
@@ -418,5 +419,108 @@ describe('riplh-api Cloudflare Worker (live workerd + D1 + R2 + Queue)', () => {
     expect(res.hostOutcome?.abortedRemaining).toBe(2)
     expect(fetchedUrls).not.toContain('https://ratelimited.example/p3')
     expect(fetchedUrls).not.toContain('https://ratelimited.example/p4')
+  })
+
+  it('marks stale queued jobs as failed on inspection and marks enqueue failures failed immediately', async () => {
+    const db = (env as unknown as WorkerEnv).DB
+    const staleJobId = 'stale-job-test-1'
+    await createSliceJobRow(db, {
+      jobId: staleJobId,
+      tenantId: 'nuxtseo-pro',
+      siteKey: 'stale.example',
+      buildKey: 'b1',
+      pagesTotal: 15,
+      nowMs: Date.now() - DEFAULT_STALE_SLICE_JOB_MS - 60_000,
+    })
+
+    const failingQueueEnv = makeEnv({
+      SLICE_QUEUE: {
+        send: async () => {
+          throw new Error('queue send boom')
+        },
+      },
+    })
+    const client = createRiplhClient({
+      baseUrl: 'https://api.riplh.test',
+      apiKey: 'sk_nuxtseo',
+      fetch: (input, init) => handleFetch(new Request(input, init), failingQueueEnv),
+    })
+
+    // Inspecting a stale queued job transitions it cleanly to failed.
+    const stale = await client.getJob(staleJobId)
+    expect(stale.status).toBe('failed')
+    expect(stale.error).toContain('Stale queued job timed out')
+    expect(stale.completed_at).toBeTruthy()
+
+    // Enqueue failure returns 503 and leaves zero stuck queued rows.
+    const enqueueRes = await handleFetch(new Request('https://api.riplh.test/v1/slices', {
+      method: 'POST',
+      headers: { 'authorization': 'Bearer sk_nuxtseo', 'content-type': 'application/json' },
+      body: JSON.stringify({ siteKey: 'enqueue-fail.example', pages: ['https://enqueue-fail.example/'], async: true }),
+    }), failingQueueEnv)
+    expect(enqueueRes.status).toBe(503)
+    const stuck = await db
+      .prepare('SELECT COUNT(*) as c FROM slice_jobs WHERE site_key = ? AND status = ?')
+      .bind('enqueue-fail.example', 'queued')
+      .first<{ c: number }>()
+    expect(stuck?.c).toBe(0)
+  })
+
+  it('keeps slice job completed when webhook delivery throws', async () => {
+    const db = (env as unknown as WorkerEnv).DB
+    const jobId = 'webhook-fail-job-1'
+    await createSliceJobRow(db, {
+      jobId,
+      tenantId: 'nuxtseo-pro',
+      siteKey: 'webhook-fail.example',
+      buildKey: 'b1',
+      pagesTotal: 1,
+    })
+    const testEnv = makeEnv({ RIPLH_WEBHOOK_SECRET: 'whsec_test_secret' })
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      if (url === 'https://hooks.nuxtseo.test/down')
+        throw new Error('webhook connection refused')
+      if (url.endsWith('/robots.txt') || url.endsWith('/llms.txt'))
+        return new Response('ok', { status: 200, headers: { 'content-type': 'text/plain' } })
+      if (url.endsWith('/app.css') || url.endsWith('/app.js'))
+        return new Response('', { status: 200, headers: { 'content-type': 'text/plain' } })
+      return new Response(sampleHtml('Webhook Resilience'), { status: 200, headers: { 'content-type': 'text/html' } })
+    }
+
+    let acked = false
+    let retried = false
+    await handleQueue(
+      {
+        queue: 'riplh-slices',
+        messages: [{
+          id: 'm-wh',
+          body: {
+            jobId,
+            tenantId: 'nuxtseo-pro',
+            request: {
+              siteKey: 'webhook-fail.example',
+              pages: ['https://webhook-fail.example/'],
+              async: true,
+              webhookUrl: 'https://hooks.nuxtseo.test/down',
+            },
+          },
+          ack: () => { acked = true },
+          retry: () => { retried = true },
+        }],
+      },
+      testEnv,
+      mockFetch,
+    )
+
+    expect(acked).toBe(true)
+    expect(retried).toBe(false)
+    const row = await db
+      .prepare('SELECT status, pages_audited FROM slice_jobs WHERE job_id = ?')
+      .bind(jobId)
+      .first<{ status: string, pages_audited: number }>()
+    expect(row?.status).toBe('completed')
+    expect(row?.pages_audited).toBe(1)
   })
 })

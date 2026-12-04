@@ -9,7 +9,7 @@ import type {
 } from './types.js'
 import { authenticateRequest } from './auth.js'
 import { runSingleAudit, runSliceAudit } from './slice-engine.js'
-import { completeSliceJobRow, createSliceJobRow, listSitePageAudits } from './storage.js'
+import { completeSliceJobRow, createSliceJobRow, listSitePageAudits, reconcileStaleSliceJobs } from './storage.js'
 
 export const RIPLH_PRIORITY_HEADER = 'x-riplh-priority'
 export const RIPLH_SIGNATURE_HEADER = 'x-riplh-signature'
@@ -108,6 +108,7 @@ export async function handleFetch(
     if (sliceReq.async) {
       if (!env.SLICE_QUEUE)
         return errorResponse(503, 'queue_unavailable', 'Async queue binding SLICE_QUEUE is unavailable', requestId, true)
+      await reconcileStaleSliceJobs(env.DB, { tenantId, siteKey: sliceReq.siteKey })
       await createSliceJobRow(env.DB, {
         jobId,
         tenantId,
@@ -115,7 +116,14 @@ export async function handleFetch(
         buildKey,
         pagesTotal: sliceReq.pages.length,
       })
-      await env.SLICE_QUEUE.send({ jobId, tenantId, request: sliceReq })
+      try {
+        await env.SLICE_QUEUE.send({ jobId, tenantId, request: sliceReq })
+      }
+      catch (err) {
+        const message = err instanceof Error ? err.message : String(err)
+        await completeSliceJobRow(env.DB, jobId, 'failed', undefined, `Queue enqueue failed: ${message}`)
+        return errorResponse(503, 'queue_enqueue_failed', `Failed to enqueue slice job: ${message}`, requestId, true)
+      }
       return jsonResponse({ jobId, siteKey: sliceReq.siteKey, buildKey, status: 'queued' }, 202, requestId)
     }
 
@@ -137,6 +145,7 @@ export async function handleFetch(
   const jobMatch = /^\/v1\/jobs\/([^/]+)$/.exec(url.pathname)
   if (request.method === 'GET' && jobMatch) {
     const jobId = decodeURIComponent(jobMatch[1]!)
+    await reconcileStaleSliceJobs(env.DB, { tenantId, jobId })
     const row = await env.DB
       .prepare('SELECT * FROM slice_jobs WHERE job_id = ? AND tenant_id = ?')
       .bind(jobId, tenantId)
@@ -154,7 +163,7 @@ export async function handleQueue(
   env: WorkerEnv,
   fetcher?: typeof globalThis.fetch,
 ): Promise<void> {
-  const fetchImpl = fetcher ?? globalThis.fetch
+  const fetchImpl: typeof globalThis.fetch = fetcher ?? ((input, init) => fetch(input, init))
   for (const msg of batch.messages) {
     const { jobId, tenantId, request } = msg.body
     try {
@@ -175,7 +184,17 @@ export async function handleQueue(
           const ts = Math.floor(Date.now() / 1000)
           headers[RIPLH_SIGNATURE_HEADER] = await signWebhookPayload(env.RIPLH_WEBHOOK_SECRET, ts, payload)
         }
-        await fetchImpl(request.webhookUrl, { method: 'POST', headers, body: payload })
+        try {
+          await fetchImpl(request.webhookUrl, { method: 'POST', headers, body: payload })
+        }
+        catch (webhookErr) {
+          // Keep the completed slice audit intact if webhook delivery fails transiently.
+          console.warn('[riplh-api] webhook delivery failed after slice completion', {
+            jobId,
+            siteKey: result.siteKey,
+            error: webhookErr instanceof Error ? webhookErr.message : String(webhookErr),
+          })
+        }
       }
       msg.ack()
     }
