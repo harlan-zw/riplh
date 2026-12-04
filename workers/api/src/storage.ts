@@ -181,22 +181,8 @@ export async function upsertChangedPageAudits(
   return summaries.length
 }
 
-export async function listSitePageAudits(
-  db: D1DatabaseLike,
-  tenantId: string,
-  siteKey: string,
-  limit = 100,
-  afterPageKey?: string,
-): Promise<PageAuditSummary[]> {
-  const safeLimit = Math.min(Math.max(1, limit), 250)
-  const query = afterPageKey
-    ? `SELECT * FROM page_audits WHERE tenant_id = ? AND site_key = ? AND page_key > ? ORDER BY page_key ASC LIMIT ?`
-    : `SELECT * FROM page_audits WHERE tenant_id = ? AND site_key = ? ORDER BY page_key ASC LIMIT ?`
-  const prepared = afterPageKey
-    ? db.prepare(query).bind(tenantId, siteKey, afterPageKey, safeLimit)
-    : db.prepare(query).bind(tenantId, siteKey, safeLimit)
-  const { results } = await prepared.all<PageAuditRow>()
-  return results.map(r => ({
+function rowToPageAuditSummary(r: PageAuditRow): PageAuditSummary {
+  return {
     tenantId: r.tenant_id,
     siteKey: r.site_key,
     pageKey: r.page_key,
@@ -220,7 +206,38 @@ export async function listSitePageAudits(
     lhrR2Key: r.lhr_r2_key,
     wasmMs: r.wasm_ms,
     auditedAt: r.audited_at,
-  }))
+  }
+}
+
+export async function getSitePageAudit(
+  db: D1DatabaseLike,
+  tenantId: string,
+  siteKey: string,
+  pageKey: string,
+): Promise<PageAuditSummary | null> {
+  const row = await db
+    .prepare('SELECT * FROM page_audits WHERE tenant_id = ? AND site_key = ? AND page_key = ? LIMIT 1')
+    .bind(tenantId, siteKey, pageKey)
+    .first<PageAuditRow>()
+  return row ? rowToPageAuditSummary(row) : null
+}
+
+export async function listSitePageAudits(
+  db: D1DatabaseLike,
+  tenantId: string,
+  siteKey: string,
+  limit = 100,
+  afterPageKey?: string,
+): Promise<PageAuditSummary[]> {
+  const safeLimit = Math.min(Math.max(1, limit), 250)
+  const query = afterPageKey
+    ? `SELECT * FROM page_audits WHERE tenant_id = ? AND site_key = ? AND page_key > ? ORDER BY page_key ASC LIMIT ?`
+    : `SELECT * FROM page_audits WHERE tenant_id = ? AND site_key = ? ORDER BY page_key ASC LIMIT ?`
+  const prepared = afterPageKey
+    ? db.prepare(query).bind(tenantId, siteKey, afterPageKey, safeLimit)
+    : db.prepare(query).bind(tenantId, siteKey, safeLimit)
+  const { results } = await prepared.all<PageAuditRow>()
+  return results.map(rowToPageAuditSummary)
 }
 
 export const DEFAULT_STALE_SLICE_JOB_MS = 10 * 60_000

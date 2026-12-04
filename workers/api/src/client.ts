@@ -95,6 +95,12 @@ export function createRiplhClient(options: RiplhClientOptions) {
         `/v1/sites/${encodeURIComponent(siteKey)}/audits${suffix}`,
       )
     },
+    getSitePageAudit: (siteKey: string, pageKey: string) => {
+      const qs = new URLSearchParams({ pageKey })
+      return request<{ siteKey: string, audit: PageAuditSummary }>(
+        `/v1/sites/${encodeURIComponent(siteKey)}/audits/page?${qs.toString()}`,
+      )
+    },
     getJob: (jobId: string) =>
       request<Record<string, unknown>>(`/v1/jobs/${encodeURIComponent(jobId)}`),
   }

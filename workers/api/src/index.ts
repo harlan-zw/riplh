@@ -9,7 +9,7 @@ import type {
 } from './types.js'
 import { authenticateRequest } from './auth.js'
 import { runSingleAudit, runSliceAudit } from './slice-engine.js'
-import { completeSliceJobRow, createSliceJobRow, listSitePageAudits, reconcileStaleSliceJobs } from './storage.js'
+import { completeSliceJobRow, createSliceJobRow, getSitePageAudit, listSitePageAudits, reconcileStaleSliceJobs } from './storage.js'
 
 export const RIPLH_PRIORITY_HEADER = 'x-riplh-priority'
 export const RIPLH_SIGNATURE_HEADER = 'x-riplh-signature'
@@ -129,6 +129,19 @@ export async function handleFetch(
 
     const result = await runSliceAudit(env, tenantId, jobId, sliceReq, { fetcher })
     return jsonResponse(result, 200, requestId)
+  }
+
+  // GET /v1/sites/:siteKey/audits/page?pageKey=... — O(1) lookup for one audited page
+  const pageMatch = /^\/v1\/sites\/([^/]+)\/audits\/page$/.exec(url.pathname)
+  if (request.method === 'GET' && pageMatch) {
+    const siteKey = decodeURIComponent(pageMatch[1]!)
+    const pageKey = url.searchParams.get('pageKey')
+    if (!pageKey)
+      return errorResponse(400, 'invalid_request', 'Missing required query parameter: pageKey', requestId, false)
+    const audit = await getSitePageAudit(env.DB, tenantId, siteKey, pageKey)
+    if (!audit)
+      return errorResponse(404, 'not_found', 'Audit not found', requestId, false)
+    return jsonResponse({ siteKey, audit }, 200, requestId)
   }
 
   // GET /v1/sites/:siteKey/audits — read latest compact page audit summaries for a site
