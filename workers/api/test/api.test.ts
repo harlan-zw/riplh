@@ -523,4 +523,44 @@ describe('riplh-api Cloudflare Worker (live workerd + D1 + R2 + Queue)', () => {
     expect(row?.status).toBe('completed')
     expect(row?.pages_audited).toBe(1)
   })
+
+  it('looks up one stored page audit by pageKey in O(1) and returns 404 when absent or 400 when missing pageKey', async () => {
+    const testEnv = makeEnv()
+    const originFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      if (url.endsWith('/robots.txt') || url.endsWith('/llms.txt'))
+        return new Response('ok', { status: 200, headers: { 'content-type': 'text/plain' } })
+      if (url.endsWith('/app.css') || url.endsWith('/app.js'))
+        return new Response('', { status: 200, headers: { 'content-type': 'text/plain' } })
+      return new Response(sampleHtml('Lookup Page'), { status: 200, headers: { 'content-type': 'text/html' } })
+    }
+    const client = createRiplhClient({
+      baseUrl: 'https://api.riplh.test',
+      apiKey: 'sk_nuxtseo',
+      fetch: (input, init) => handleFetch(new Request(input, init), testEnv, undefined, originFetch),
+    })
+
+    await client.runSlice({
+      siteKey: 'lookup.example',
+      pages: ['https://lookup.example/docs/guide?tab=cli'],
+    })
+
+    const found = await client.getSitePageAudit('lookup.example', '/docs/guide?tab=cli')
+    expect(found.siteKey).toBe('lookup.example')
+    expect(found.audit.pageKey).toBe('/docs/guide?tab=cli')
+    expect(found.audit.url).toBe('https://lookup.example/docs/guide?tab=cli')
+
+    await expect(client.getSitePageAudit('lookup.example', '/does-not-exist')).rejects.toMatchObject({
+      status: 404,
+      code: 'not_found',
+    })
+
+    const badReq = await handleFetch(
+      new Request('https://api.riplh.test/v1/sites/lookup.example/audits/page', {
+        headers: { authorization: 'Bearer sk_nuxtseo' },
+      }),
+      testEnv,
+    )
+    expect(badReq.status).toBe(400)
+  })
 })
