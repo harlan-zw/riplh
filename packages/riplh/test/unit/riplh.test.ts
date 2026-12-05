@@ -3,13 +3,11 @@ import {
   analyzeAsset,
   audit,
   auditHtml,
-  auditUrl,
   createAuditor,
   extractPageSnapshot,
   extractSubresourceManifest,
   finalizePageAudit,
 } from '../../src/index.js'
-import { expectHydratedSettingsFailures, hydratedSettingsHtml } from '../fixtures/hydrated-settings.js'
 import { expectedManifest, manifestInput } from '../fixtures/manifest.js'
 
 const CLEAN_HTML = `<!DOCTYPE html>
@@ -52,6 +50,7 @@ describe('riplh native NAPI engine', () => {
   })
 
 <<<<<<< HEAD
+<<<<<<< HEAD
   it('discovers the same ordered subresources as a full page snapshot', () => {
     const manifest = extractSubresourceManifest(manifestInput)
     expect(manifest).toEqual(expectedManifest)
@@ -71,6 +70,8 @@ describe('riplh native NAPI engine', () => {
 >>>>>>> 557fb15 (fix(a11y): replay bounded DOMContentLoaded label and button edits)
   })
 
+=======
+>>>>>>> aa593b3 (test: isolate DOM-ready regressions on both runtimes)
   it('supports two-phase snapshot and zero-HTML site-cached finalization', () => {
     const htmlWithAssets = `<!DOCTYPE html>
 <html lang="en">

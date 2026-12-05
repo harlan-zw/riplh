@@ -13,7 +13,7 @@ export default defineConfig({
         test: {
           name: 'workers',
           pool: cloudflarePool(),
-          include: ['test/worker.test.ts'],
+          include: ['test/*.test.ts'],
         },
       },
     ],
