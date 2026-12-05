@@ -21,6 +21,7 @@
     "test:worker": "pnpm --dir crates/edge/test-worker test && pnpm --dir workers/api test",
     "test:api": "pnpm --dir workers/api test",
     "test:chrome": "node scripts/chrome-oracle/verify.mjs",
+    "test:chrome:a11y": "node scripts/chrome-oracle/a11y.mjs",
     "test:attw": "pnpm -r --parallel --filter './packages/**' run test:attw",
     "bench": "node --expose-gc bench/perf-ci.mjs --pretty",
     "bench:worker": "node workers/api/bench/slice-25.mjs",
