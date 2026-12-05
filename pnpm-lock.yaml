@@ -140,6 +140,9 @@ catalogs:
     lighthouse:
       specifier: 13.7.0
       version: 13.7.0
+    miniflare:
+      specifier: 5.20261129.0-beta
+      version: 5.20261129.0-beta
     obuild:
       specifier: ^0.4.44
       version: 0.4.45
@@ -287,6 +290,9 @@ importers:
       '@cloudflare/vitest-plugin':
         specifier: 'catalog:'
         version: 1.10.2(@types/node@26.6.11)(vitest@5.1.2(@types/node@26.6.11)(vite@8.4.1(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))
+      miniflare:
+        specifier: 'catalog:'
+        version: 5.20261129.0-beta(@types/node@26.6.11)
       vitest:
         specifier: 'catalog:'
         version: 5.1.2(@types/node@26.6.11)(vite@8.4.1(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))

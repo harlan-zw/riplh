@@ -840,6 +840,8 @@ export async function runSliceAudit(
   }
   await resolveAssets(refetched)
 
+  // All fetched and refetched candidate bodies are live together here, immediately before finalization.
+  const retainedHtmlCodeUnits = pages.reduce((sum, page) => sum + (page.input?.html.length ?? 0), 0)
   let assetRefsTotal = 0
   let assetCacheHits = 0
   const toPersist: PageAuditWrite[] = []
@@ -968,6 +970,7 @@ export async function runSliceAudit(
       pagesUnchanged,
       pagesSkipped,
       pagesFailed,
+      retainedHtmlCodeUnits,
       assetRefsTotal,
       assetCacheHits,
       assetFetches,
