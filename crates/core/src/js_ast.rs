@@ -10,7 +10,7 @@ use crate::audits::legacy_js::{LegacyJsFinding, detect_legacy_js};
 use crate::html::Document;
 use crate::input::AuditInput;
 #[cfg(feature = "js-ast")]
-use crate::js_eval::dom_ready::{self, AttrEdit};
+use crate::js_eval::dom_ready::{self, Edit};
 use crate::js_eval::{PrepaintEvalResult, eval_prepaint_scripts};
 use crate::site_cache::CachedScriptSummary;
 use crate::sourcemaps::{SourceMapReport, analyze_source_map};
@@ -36,7 +36,7 @@ pub struct JsAnalysis {
   /// Moonshot C: exact symbolic pre-paint evaluation result (mutations applied to Document).
   pub prepaint: PrepaintEvalResult,
   #[cfg(feature = "js-ast")]
-  pub(crate) dom_ready_handlers: Vec<Vec<AttrEdit>>,
+  pub(crate) dom_ready_handlers: Vec<Vec<Edit>>,
   /// Imperative WebMCP tools discovered via AST (`navigator.modelContext.registerTool(...)`).
   pub imperative_webmcp_tools: Vec<ImperativeWebMcpTool>,
   /// Static paste-blocking handlers (`addEventListener('paste', ... preventDefault)`).
@@ -141,7 +141,7 @@ pub fn analyze_single_script(
 }
 
 #[cfg(feature = "js-ast")]
-fn dom_ready_handlers(doc: &Document, input: &AuditInput) -> Vec<Vec<AttrEdit>> {
+fn dom_ready_handlers(doc: &Document, input: &AuditInput) -> Vec<Vec<Edit>> {
   // A truncated document or a script policy can change which listeners actually run.
   fn has_script_policy(policy: &str) -> bool {
     policy.split([';', ',']).filter_map(|part| part.split_ascii_whitespace().next()).any(|name| {

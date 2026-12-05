@@ -913,12 +913,14 @@ impl Document {
     }
   }
 
-  /// Apply supported accessibility attribute edits in callback order.
+  /// Apply supported accessibility edits in callback order.
   #[cfg(feature = "js-ast")]
   pub(crate) fn apply_dom_ready_edits(
     &mut self,
-    handlers: &[Vec<crate::js_eval::dom_ready::AttrEdit>],
+    handlers: &[Vec<crate::js_eval::dom_ready::Edit>],
   ) {
+    use crate::js_eval::dom_ready::Edit;
+
     if handlers.is_empty() || self.html_truncated || self.dom_truncated {
       return;
     }
@@ -927,15 +929,18 @@ impl Document {
     let mut resolved = Vec::new();
     for handler in handlers {
       for edit in handler {
-        if !matches!(edit.name, "aria-label" | "for") {
+        if let Edit::Attribute { name, .. } = edit
+          && !matches!(*name, "aria-label" | "for")
+        {
           return;
         }
+        let id = edit.id();
         let mut target = None;
-        for &node_id in self.id_map.get(&edit.id).into_iter().flatten() {
+        for &node_id in self.id_map.get(id).into_iter().flatten() {
           let Some(el) = self.element(node_id) else {
             return;
           };
-          if el.id() != Some(edit.id.as_str()) {
+          if el.id() != Some(id) {
             return;
           }
           // Document-level lookups cannot reach template contents or shadow trees.
@@ -957,14 +962,37 @@ impl Document {
       }
     }
 
+    // Keep only the final effective color for each target.
+    let mut colors = HashMap::new();
     for (node_id, edit) in resolved {
-      if let NodeKind::Element(el) = &mut self.nodes[node_id].kind {
-        if let Some(value) = &edit.value {
-          el.set_attr(edit.name, value.clone());
-        } else {
-          el.attrs
-            .retain(|(name, _)| !name.eq_ignore_ascii_case(edit.name));
+      match edit {
+        Edit::Attribute { name, value, .. } => {
+          if let NodeKind::Element(el) = &mut self.nodes[node_id].kind {
+            if let Some(value) = value {
+              el.set_attr(name, value.clone());
+            } else {
+              el.attrs.retain(|(key, _)| !key.eq_ignore_ascii_case(name));
+            }
+          }
         }
+        Edit::Color { value, .. } => match literal_color(value) {
+          Ok(Some(color)) => {
+            colors.insert(node_id, color);
+          }
+          Ok(None) => {}
+          Err(()) => {
+            colors.remove(&node_id);
+          }
+        },
+      }
+    }
+    for (node_id, color) in colors {
+      // An associated form control can shadow HTMLFormElement.style.
+      if let NodeKind::Element(el) = &mut self.nodes[node_id].kind
+        && (el.tag != "form" || el.in_svg)
+        && let Some(style) = set_inline_color(el.attr("style").unwrap_or_default(), color)
+      {
+        el.set_attr("style", style);
       }
     }
   }
@@ -1010,6 +1038,84 @@ impl Document {
       self.graft_subtree(src, child, new_id);
     }
   }
+}
+
+#[cfg(feature = "js-ast")]
+fn is_simple_style_text(text: &str) -> bool {
+  text.bytes().all(|byte| {
+    byte.is_ascii_alphanumeric() || byte.is_ascii_whitespace() || b"#!%+,-.:;_".contains(&byte)
+  })
+}
+
+/// Distinguish applied values from invalid no-ops and values the projection cannot resolve.
+#[cfg(feature = "js-ast")]
+fn literal_color(raw: &str) -> Result<Option<&str>, ()> {
+  use crate::css::color::parse_color;
+
+  let value = raw.trim_ascii();
+  if raw.is_empty() {
+    return Ok(Some(""));
+  }
+  if value.is_empty() || (is_simple_style_text(value) && value.contains([';', '!'])) {
+    return Ok(None);
+  }
+  if value
+    .strip_prefix('#')
+    .is_some_and(|hex| hex.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+  {
+    return Ok(parse_color(value).map(|_| value));
+  }
+  if value.bytes().all(|byte| byte.is_ascii_alphabetic()) && parse_color(value).is_some() {
+    return Ok(Some(value));
+  }
+  Err(())
+}
+
+/// Rewrite only declaration lists whose semicolons can be split unambiguously.
+#[cfg(feature = "js-ast")]
+fn set_inline_color(style: &str, color: &str) -> Option<String> {
+  const MAX_STYLE_BYTES: usize = 8_192;
+  if style.len() > MAX_STYLE_BYTES || !is_simple_style_text(style) {
+    return None;
+  }
+
+  let mut updated = String::new();
+  let mut removed_color = false;
+  for raw in style.split_inclusive(';') {
+    let decl = raw.trim_end_matches(';').trim_ascii();
+    if !decl.is_empty() {
+      let (name, _) = decl.split_once(':')?;
+      let name = name.trim_ascii();
+      if name.eq_ignore_ascii_case("all") {
+        return None;
+      }
+      if name.eq_ignore_ascii_case("color") {
+        removed_color = true;
+        continue;
+      }
+      if name.is_empty()
+        || !name
+          .bytes()
+          .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+      {
+        return None;
+      }
+    }
+    updated.push_str(raw);
+  }
+  if color.is_empty() {
+    return removed_color.then(|| {
+      if updated
+        .trim_matches(|ch: char| ch == ';' || ch.is_ascii_whitespace())
+        .is_empty()
+      {
+        String::new()
+      } else {
+        updated
+      }
+    });
+  }
+  Some(format!("color: {color};{updated}"))
 }
 
 pub struct ChildrenIter<'a> {
@@ -1455,10 +1561,10 @@ pub fn collapse_whitespace(s: &str) -> String {
 #[cfg(all(test, feature = "js-ast"))]
 mod tests {
   use super::Document;
-  use crate::js_eval::dom_ready::AttrEdit;
+  use crate::js_eval::dom_ready::Edit;
 
-  fn label(id: &str, value: &str) -> AttrEdit {
-    AttrEdit {
+  fn label(id: &str, value: &str) -> Edit {
+    Edit::Attribute {
       id: id.to_owned(),
       name: "aria-label",
       value: Some(value.to_owned()),
@@ -1498,5 +1604,71 @@ mod tests {
     let second = doc.element(doc.id_map["second"][0]).unwrap();
     assert_eq!(first.attr("aria-label"), Some("prefix"));
     assert_eq!(second.attr("aria-label"), Some("next callback"));
+  }
+
+  fn color(id: &str, value: &str) -> Edit {
+    Edit::Color {
+      id: id.to_owned(),
+      value: value.to_owned(),
+    }
+  }
+
+  #[test]
+  fn dom_ready_color_replaces_inline_priority_and_preserves_other_declarations() {
+    let mut doc = Document::parse(
+      r##"<p id="target" style="display:block;COLOR:#aaa!important; color:#bbb; font-size:14px"></p>"##,
+    );
+
+    doc.apply_dom_ready_edits(&[
+      vec![
+        color("target", "#111"),
+        color("missing", "#222"),
+        color("target", "#333"),
+      ],
+      vec![
+        color("target", "red; display:none"),
+        color("target", "red !important"),
+        color("target", "#xx"),
+      ],
+    ]);
+
+    let target = doc.id_map["target"][0];
+    assert_eq!(
+      doc.element(target).unwrap().attr("style"),
+      Some("color: #111;display:block; font-size:14px"),
+    );
+
+    doc.apply_dom_ready_edits(&[vec![color("target", "")]]);
+    assert_eq!(
+      doc.element(target).unwrap().attr("style"),
+      Some("display:block; font-size:14px"),
+    );
+  }
+
+  #[test]
+  fn dom_ready_color_falls_back_for_unknown_values_and_complex_inline_styles() {
+    let mut doc = Document::parse(
+      r##"<p id="unknown" style="color:#aaa"></p>
+      <p id="complex" style="background: url('a;b'); color:#aaa"></p>
+      <p id="known"></p>"##,
+    );
+
+    doc.apply_dom_ready_edits(&[vec![
+      color("unknown", "#111"),
+      color("unknown", "var(--color)"),
+      label("unknown", "Changed"),
+      color("complex", "#111"),
+      color("known", "var(--color)"),
+      color("known", "navy"),
+    ]]);
+
+    let get = |id: &str| doc.element(doc.id_map[id][0]).unwrap();
+    assert_eq!(get("unknown").attr("style"), Some("color:#aaa"));
+    assert_eq!(get("unknown").attr("aria-label"), Some("Changed"));
+    assert_eq!(
+      get("complex").attr("style"),
+      Some("background: url('a;b'); color:#aaa")
+    );
+    assert_eq!(get("known").attr("style"), Some("color: navy;"));
   }
 }

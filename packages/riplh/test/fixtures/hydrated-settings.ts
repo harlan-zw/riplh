@@ -9,21 +9,28 @@ const fixture = (fixtures as { id: string, html: string }[]).find(({ id }) => id
 if (!fixture)
   throw new Error('Missing hydrated-settings fixture')
 
-export const hydratedSettingsHtml = fixture.html
+const lowContrastHtml = fixture.html
+  .replace('#instructions { color: #aaa; }', '#instructions { color: #111; }')
+  .replace('.style.color = \'#111\'', '.style.color = \'#aaa\'')
 
-export function expectHydratedSettingsFailures(audits: LighthouseResult['audits']) {
-  for (const [auditId, nodeId] of [
-    ['label', 'email-input'],
-    ['button-name', 'action-secondary'],
-  ]) {
-    const audit = audits[auditId]
-    expect(audit?.score, auditId).toBe(0)
+export const hydratedSettingsCases = [
+  { effect: 'fixes', html: fixture.html, contrastFailures: [] },
+  { effect: 'breaks', html: lowContrastHtml, contrastFailures: ['instructions'] },
+]
+
+export function expectHydratedSettingsAudits(audits: LighthouseResult['audits'], contrastFailures: string[]) {
+  const failingNodes: Record<string, string[]> = {
+    'label': ['email-input'],
+    'button-name': ['action-secondary'],
+    'color-contrast': contrastFailures,
+  }
+  for (const [auditId, nodeIds] of Object.entries(failingNodes)) {
     const expected = {
-      score: 0,
+      score: nodeIds.length ? 0 : 1,
       scoreDisplayMode: 'binary',
-      details: { items: [{ node: { type: 'node', selector: `#${nodeId}` } }] },
+      details: { items: nodeIds.map(id => ({ node: { type: 'node', selector: `#${id}` } })) },
     }
-    const { riplh, lighthouse } = compareAudit(audit, expected)
+    const { riplh, lighthouse } = compareAudit(audits[auditId], expected)
     expect(riplh, auditId).toEqual(lighthouse)
   }
 }
