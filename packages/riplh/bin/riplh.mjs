@@ -6,10 +6,12 @@ import { auditHtml, auditUrl } from 'riplh'
 const USAGE = `Usage:
   riplh <url> [--desktop] [--json]
   cat page.html | riplh --origin <url> [--json]
+  riplh scan --help
 `
 
 const args = process.argv.slice(2)
-if (args.includes('-h') || args.includes('--help')) {
+const scan = args[0] === 'scan'
+if (!scan && (args.includes('-h') || args.includes('--help'))) {
   process.stdout.write(USAGE)
   process.exit(0)
 }
@@ -34,6 +36,11 @@ function printSummary(res) {
 }
 
 async function main() {
+  if (scan) {
+    const { runScan } = await import('./site-scan.mjs')
+    process.exitCode = await runScan(args.slice(1))
+    return
+  }
   if (targetUrl) {
     const res = await auditUrl(targetUrl, {
       options: { formFactor: desktop ? 'desktop' : 'mobile' },

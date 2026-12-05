@@ -31,6 +31,53 @@ const page1 = await auditor.auditUrl('https://example.com/')
 const page2 = await auditor.auditUrl('https://example.com/about')
 ```
 
+## Headless site scan
+
+```bash
+riplh scan --sitemap https://example.com/sitemap.xml --limit 200 > scan.jsonl
+riplh scan --urls pages.txt --concurrency 1 --delay 500 > scan.jsonl
+cat pages.txt | riplh scan --urls - --desktop > scan.jsonl
+```
+
+Provide a sitemap URL or a UTF-8 file with one absolute HTTP(S) URL per line. A
+path of `-` reads the list from stdin. Blank lines and lines starting with `#`
+are ignored. The sitemap URL or the first valid URL in the list sets the scan's
+origin (scheme, host, and port). The scan skips URLs on other origins and
+rejects cross-origin page and sitemap redirects. It removes URL fragments,
+preserves query strings, and selects each normalized URL once.
+
+The scan accepts UTF-8 XML sitemap URL sets and indexes, including gzip files,
+and visits up to 32 sitemap documents. It avoids repeatedly visiting indexes
+that reference one another. The discovery input and each sitemap are limited to
+8 MiB after decompression, with up to 50,000 entries per sitemap. The scan only
+discovers pages from the supplied source. It does not follow HTML links or use
+`robots.txt` rules to decide which pages to request.
+
+| Option | Effect |
+| --- | --- |
+| `--limit <count>` | Select at most this many pages. Defaults to 100 and accepts 1â€“1000. |
+| `--concurrency <count>` | Audit up to this many pages per batch. Defaults to 2 and accepts 1â€“8. |
+| `--delay <ms>` | Pause between batches for up to 60,000 ms. Defaults to 0. Use `--concurrency 1 --delay 500` to space out page audits. |
+| `--desktop` | Use the desktop form factor. The default is mobile. |
+| `--same-origin-assets` | Restrict auditor subrequests to the scan origin. By default the auditor can probe resources such as CSS hosted on another origin. |
+
+The shared auditor can probe several resources concurrently within a page
+audit. Page bodies are limited to 4 MiB and auditor subresources to 2 MiB.
+Unavailable subresources are handled by the auditor as part of the page audit.
+
+Stdout is newline-delimited JSON. Each selected URL produces a record in
+discovery order with `type: "page"` and the requested `url`. Successful records
+have `status: "ok"` and a full SDK `report`. Failed records have
+`status: "error"` and an `error` message.
+
+The last record has `type: "summary"` and reports the scan `origin`,
+`selected`, `succeeded`, `failed`, duplicate page URLs (`duplicates`),
+out-of-scope entries (`skipped`), and `discoveryErrors` with up to ten
+`discoveryIssues`. `limited` is true if an additional unique page was found
+beyond the page limit. That planned limit can still yield `complete: true`.
+Exit status is 0 for a complete scan, 1 for discovery, audit, or output
+failures, and 2 for invalid command-line arguments.
+
 ## Two-Phase Zero-HTML Crawler Flow
 
 For queue-based crawlers that discard raw HTML after crawl:
