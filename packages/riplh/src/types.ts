@@ -318,7 +318,7 @@ export interface SiteAssetCache {
   setSiteFile?: (origin: string, path: string, resource: FetchedResource) => Promise<void> | void
 }
 
-export interface UrlAuditOptions {
+export interface AuditUrlOptions {
   options?: AuditOptions
   crux?: CruxFieldData | null
   /** Read the audited HTML and its final URL without another request. */

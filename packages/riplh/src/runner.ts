@@ -3,6 +3,7 @@ import type {
   AuditInput,
   AuditOptions,
   AuditorOptions,
+  AuditUrlOptions,
   CachedAssetSummary,
   CachedStylesheetEntry,
   EngineBindings,
@@ -15,7 +16,6 @@ import type {
   SiteAssetCache,
   StylesheetInput,
   SubresourceManifest,
-  UrlAuditOptions,
 } from './types.js'
 import { readCachePolicy } from './cache-policy.js'
 
@@ -216,7 +216,7 @@ export function createEngineApi(bindings: EngineBindings & {
 
     async function auditUrl(
       url: string,
-      overrides: UrlAuditOptions = {},
+      overrides: AuditUrlOptions = {},
     ): Promise<FullAuditOutput> {
       const t0 = performance.now()
       const redirectChain: string[] = []
@@ -402,7 +402,7 @@ export function createEngineApi(bindings: EngineBindings & {
     extractSubresourceManifest,
     finalizePageAudit,
     createAuditor,
-    auditUrl: (url: string, opts?: AuditorOptions & UrlAuditOptions) =>
+    auditUrl: (url: string, opts?: AuditorOptions & AuditUrlOptions) =>
       createAuditor(opts).auditUrl(url, opts),
   }
 }
