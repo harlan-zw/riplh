@@ -1,6 +1,6 @@
-//! Compile-time exhaustive Lighthouse 13.5.0 rule registry.
+//! Compile-time exhaustive registry for the pinned Lighthouse schema.
 //!
-//! Every single audit in `lh_schema::LighthouseAuditId` (all 162 rules) MUST be mapped here
+//! Every audit in `lh_schema::LighthouseAuditId` must be mapped here
 //! with NO wildcard `_ =>` arm. Upgrading Lighthouse and running `sync-lighthouse-schema.mjs`
 //! causes a compile error until every new audit is either implemented or explicitly opted out.
 
@@ -63,7 +63,7 @@ pub enum AuditDisposition {
   },
 }
 
-/// Exhaustive compile-time mapping of all 162 Lighthouse 13.5.0 audits.
+/// Exhaustive compile-time mapping of the pinned Lighthouse audits.
 /// NEVER add a `_ =>` arm here!
 pub const fn disposition(id: LighthouseAuditId) -> AuditDisposition {
   use AuditDisposition::{Implemented, OptedOut};
@@ -119,7 +119,7 @@ pub const fn disposition(id: LighthouseAuditId) -> AuditDisposition {
       note: "Lighthouse marks this accessibility check as a manual audit.",
     },
 
-    // ── Agentic Browsing (Lighthouse 13.5.0: 6/7 implemented, CLS browser-only) ──
+    // ── Agentic Browsing (6/7 implemented, CLS browser-only) ──
     AgentAccessibilityTree | LlmsTxt | ArdSchema => Implemented { mode: HighFidelity },
     WebmcpFormCoverage | WebmcpRegisteredTools | WebmcpSchemaValidity => Implemented {
       mode: EmulatedTradeoff,

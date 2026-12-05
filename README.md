@@ -1,6 +1,6 @@
 # riplh
 
-Zero-Chrome Lighthouse 13.5 and axe-core auditor written in Rust and WebAssembly for Node.js and Cloudflare Workers.
+Zero-Chrome Lighthouse and axe-core auditor written in Rust and WebAssembly for Node.js and Cloudflare Workers.
 
 ## Why riplh
 
@@ -75,6 +75,12 @@ export default {
 riplh https://example.com/
 cat page.html | riplh --origin https://example.com/ --json
 ```
+
+## Updating Lighthouse
+
+The exact Lighthouse version in `pnpm-workspace.yaml` supplies the audit IDs and category references for the Rust report. After changing the pin, run `pnpm install` and `pnpm schema:sync`, then review the generated diff. The Rust registry requires a disposition for each new audit. CI runs `pnpm schema:check` to detect drift.
+
+To replay `redirects-http` locally, run `pnpm build` and set `CHROME_PATH` to the Chrome for Testing executable matching `node scripts/chrome-oracle/redirects.mjs --chrome-version`. Run `pnpm test:redirects` with OpenSSL on your path, or set `OPENSSL_PATH` to its executable. The comparison starts local HTTP and HTTPS servers and checks the score and display mode for each navigation.
 
 ## License
 

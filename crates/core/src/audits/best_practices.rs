@@ -1,6 +1,7 @@
 //! Lighthouse 13.5 Best Practices (HTTP + HTML hygiene + security headers + Taffy/oxc micro-emulation).
 //! Browser-only JS runtime audits are mapped in `registry.rs` with explicit `OptOutReason`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
@@ -80,17 +81,138 @@ fn audit_is_on_https(doc: &Document, input: &AuditInput) -> AuditResult {
   )
 }
 
-fn audit_redirects_http(input: &AuditInput) -> AuditResult {
-  let final_https = input.effective_url().trim().to_ascii_lowercase().starts_with("https://");
+pub(crate) fn audit_redirects_http(input: &AuditInput) -> AuditResult {
+  const ID: &str = "redirects-http";
+  const TITLE: &str = "Redirects HTTP traffic to HTTPS";
+  const DESCRIPTION: &str = "Make sure that you redirect all HTTP traffic to HTTPS in order to enable secure web features for all your users. [Learn more](https://developer.chrome.com/docs/lighthouse/pwa/redirects-http/).";
+
+  let requested_url = clean_redirect_url(&input.url);
+  let started_http = requested_url.split_once(':').is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("http"));
+  if input.options.gather_mode.eq_ignore_ascii_case("snapshot") || !started_http {
+    return AuditResult::not_applicable(ID, TITLE, DESCRIPTION, None);
+  }
+
+  let final_displayed_url = clean_redirect_url(input.effective_url());
+  let final_url = parse_redirect_url(&final_displayed_url);
+  if final_url.as_ref().is_some_and(|url| is_redirect_localhost(url, &final_displayed_url)) {
+    return AuditResult::not_applicable(ID, TITLE, DESCRIPTION, None);
+  }
+
   AuditResult::binary(
-    "redirects-http",
-    "Redirects HTTP traffic to HTTPS",
+    ID,
+    TITLE,
     "Does not redirect HTTP traffic to HTTPS",
-    "Make sure that you redirect all HTTP traffic to HTTPS in order to enable secure web features for all your users.",
-    final_https,
-    if final_https { None } else { Some("Page did not redirect to HTTPS.".to_string()) },
+    DESCRIPTION,
+    final_url.is_some_and(|url| url.scheme == "https"),
+    None,
     None,
   )
+}
+
+fn clean_redirect_url(raw: &str) -> Cow<'_, str> {
+  let raw = raw.trim_matches(|c| c <= '\u{20}');
+  if raw.contains(['\t', '\r', '\n']) {
+    Cow::Owned(raw.replace(['\t', '\r', '\n'], ""))
+  } else {
+    Cow::Borrowed(raw)
+  }
+}
+
+fn parse_redirect_url(raw: &str) -> Option<ParsedUrl> {
+  // Canonical URLs can go straight through the existing parser.
+  if let Some(url) = ParsedUrl::parse(raw)
+    && !raw.contains('\\') {
+      return Some(url);
+    }
+
+  let (scheme, rest) = raw.split_once(':')?;
+  if matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https" | "ftp" | "ws" | "wss") {
+    // These schemes use an authority even with missing or extra slashes.
+    let rest = rest.replace('\\', "/");
+    return ParsedUrl::parse(&format!("{scheme}://{}", rest.trim_start_matches('/')));
+  }
+  ParsedUrl::parse(raw)
+}
+
+fn is_redirect_localhost(url: &ParsedUrl, raw: &str) -> bool {
+  if !matches!(url.scheme.as_str(), "http" | "https" | "ftp" | "ws" | "wss" | "file") {
+    // WHATWG keeps the original case and escapes for opaque hostnames.
+    let host = raw.split_once("://")
+      .and_then(|(_, rest)| rest.split(['/', '?', '#']).next())
+      .and_then(|authority| authority.rsplit('@').next())
+      .and_then(|host_port| host_port.split(':').next())
+      .unwrap_or_default();
+    return matches!(host, "localhost" | "127.0.0.1") || host.ends_with(".localhost");
+  }
+
+  let decoded;
+  let host = if url.host.contains('%') || !url.host.is_ascii() {
+    decoded = decode_redirect_hostname(&url.host);
+    decoded.as_deref().unwrap_or(&url.host)
+  } else {
+    &url.host
+  };
+
+  // Lighthouse matches exactly localhost, 127.0.0.1, and the .localhost suffix.
+  // WHATWG's file parser replaces a localhost authority with the empty hostname.
+  (host == "localhost" && url.scheme != "file") || host.ends_with(".localhost") || is_ipv4_localhost(host)
+}
+
+fn decode_redirect_hostname(host: &str) -> Option<String> {
+  let mut bytes = host.as_bytes();
+  let mut decoded = Vec::with_capacity(bytes.len());
+  while let Some((&byte, rest)) = bytes.split_first() {
+    if byte == b'%' {
+      let hex = std::str::from_utf8(rest.get(..2)?).ok()?;
+      if !hex.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+        return None;
+      }
+      decoded.push(u8::from_str_radix(hex, 16).ok()?);
+      bytes = &rest[2..];
+    } else {
+      decoded.push(byte);
+      bytes = rest;
+    }
+  }
+  let decoded = String::from_utf8(decoded).ok()?;
+  Some(decoded.chars().map(|c| match c {
+    '\u{3002}' | '\u{ff0e}' | '\u{ff61}' => '.',
+    '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap().to_ascii_lowercase(),
+    _ => c.to_ascii_lowercase(),
+  }).collect())
+}
+
+fn is_ipv4_localhost(host: &str) -> bool {
+  const LOCALHOST: u32 = u32::from_be_bytes([127, 0, 0, 1]);
+
+  // WHATWG accepts up to four IPv4 parts in decimal, octal or hexadecimal.
+  // The last part supplies all bytes left over after the preceding parts.
+  let mut parts = host.strip_suffix('.').unwrap_or(host).split('.').peekable();
+  let mut remaining = LOCALHOST;
+  for index in 0..4 {
+    let Some(part) = parts.next() else { return false };
+    let value = if let Some(hex) = part.strip_prefix("0x") {
+      if hex.is_empty() { Ok(0) } else { u32::from_str_radix(hex, 16) }
+    } else if part.len() > 1 && part.starts_with('0') {
+      u32::from_str_radix(part, 8)
+    } else {
+      part.parse::<u32>()
+    };
+    let Ok(value) = value else { return false };
+    if part.starts_with('+') || part.starts_with("0x+") {
+      return false;
+    }
+    if parts.peek().is_none() {
+      return value == remaining;
+    }
+
+    let shift = 8 * (3 - index);
+    if value != remaining >> shift {
+      return false;
+    }
+    remaining &= !(0xff << shift);
+  }
+  false
 }
 
 fn audit_doctype(doc: &Document) -> AuditResult {
@@ -596,4 +718,106 @@ fn audit_js_libraries(js: &JsAnalysis) -> AuditResult {
       items,
     )),
   )
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::run_audit;
+  use crate::site_cache::{FinalizePageInput, PageSnapshotInput, extract_page_snapshot, finalize_page_audit};
+
+  #[test]
+  fn redirects_http_scores_navigation_urls() {
+    const HTTP: &str = "http://example.com/page";
+    const HTTPS: &str = "https://example.com/page";
+    let cases = [
+      (HTTP, None, Some(0.0)),
+      (HTTP, Some(HTTP), Some(0.0)),
+      (HTTP, Some(HTTPS), Some(1.0)),
+      ("HTTP:\t/example.com", Some(" HTTPS:/other.example/page "), Some(1.0)),
+      (HTTPS, None, None),
+      (HTTPS, Some(HTTP), None),
+      ("ftp://example.com/page", Some(HTTPS), None),
+      ("data:text/html,hello", Some(HTTPS), None),
+      (HTTP, Some("wss://example.com"), Some(0.0)),
+      (HTTP, Some("data:text/html,hello"), Some(0.0)),
+      (HTTP, Some("custom://localhost"), None),
+      (HTTP, Some("custom://dev.LOCALHOST"), Some(0.0)),
+      (HTTP, Some("http://localhost:4100/path"), None),
+      (HTTP, Some("https://dev.LOCALHOST:4199/path"), None),
+      (HTTP, Some("http://user@dev.localhost"), None),
+      (HTTP, Some("http://foo%2elocalhost"), None),
+      (HTTP, Some("http://dev。localhost"), None),
+      (HTTP, Some("http://ＬＯＣＡＬＨＯＳＴ"), None),
+      (HTTP, Some("http://127.0.0.1"), None),
+      (HTTP, Some("http://127.1:4199"), None),
+      (HTTP, Some("http://0x7f.0.1"), None),
+      (HTTP, Some("http://017700000001"), None),
+      (HTTP, Some("http://2130706433"), None),
+      (HTTP, Some("http://127.0.0.1."), None),
+      (HTTP, Some("http://127.0.0.2"), Some(0.0)),
+      (HTTP, Some("http://127.256"), Some(0.0)),
+      (HTTP, Some("http://[::1]"), Some(0.0)),
+      (HTTP, Some("http://[::ffff:127.0.0.1]"), Some(0.0)),
+      (HTTP, Some("http://localhost."), Some(0.0)),
+      (HTTP, Some("http://dev.localhost."), Some(0.0)),
+      (HTTP, Some("http://localhost@example.com"), Some(0.0)),
+      (HTTP, Some("http://notlocalhost"), Some(0.0)),
+      (HTTP, Some("http://localhost.example"), Some(0.0)),
+      ("http://localhost", Some(HTTP), Some(0.0)),
+      ("http://localhost", Some(HTTPS), Some(1.0)),
+    ];
+
+    for (requested_url, final_url, score) in cases {
+      let mut input = AuditInput::minimal(requested_url, "");
+      input.final_url = final_url.map(str::to_string);
+      // The audit uses the requested and displayed URLs, independent of intermediate hops.
+      input.redirect_chain = vec!["http://localhost".to_string(), HTTPS.to_string()];
+      let result = audit_redirects_http(&input);
+      assert_eq!(result.score, score, "{requested_url} → {final_url:?}");
+      assert_eq!(result.score_display_mode, if score.is_some() { "binary" } else { "notApplicable" });
+      assert_eq!(result.title, if score == Some(0.0) {
+        "Does not redirect HTTP traffic to HTTPS"
+      } else {
+        "Redirects HTTP traffic to HTTPS"
+      });
+      assert!(result.explanation.is_none());
+      assert!(result.details.is_none());
+    }
+  }
+
+  #[test]
+  fn redirects_http_adheres_to_gather_mode_in_both_audit_paths() {
+    for (mode, score, score_display_mode) in [
+      ("navigation", Some(1.0), "binary"),
+      ("snapshot", None, "notApplicable"),
+    ] {
+      let page = json!({
+        "url": "http://example.com/page",
+        "finalUrl": "https://example.com/page",
+        "html": "<!doctype html><title>Example</title>",
+        "options": {"gatherMode": mode, "onlyCategories": ["best-practices"]},
+      });
+      let input: AuditInput = serde_json::from_value(page.clone()).unwrap();
+      let direct = run_audit(&input);
+      let direct_audit = &direct.lhr.audits["redirects-http"];
+      assert_eq!(direct_audit.score, score);
+      assert_eq!(direct_audit.score_display_mode, score_display_mode);
+
+      let input: PageSnapshotInput = serde_json::from_value(page).unwrap();
+      let snapshot = extract_page_snapshot(&input);
+      assert_eq!(snapshot.audits["redirects-http"].score, score);
+      assert_eq!(snapshot.audits["redirects-http"].score_display_mode, score_display_mode);
+
+      let mut stored = serde_json::to_value(snapshot).unwrap();
+      // Emulate an older deployment's binary score being preserved in storage.
+      stored["audits"]["redirects-http"]["score"] = json!(0);
+      stored["audits"]["redirects-http"]["scoreDisplayMode"] = json!("binary");
+      let input: FinalizePageInput = serde_json::from_value(json!({"snapshot": stored})).unwrap();
+      let finalized = finalize_page_audit(&input);
+      assert_eq!(finalized.lhr.audits["redirects-http"].score(), score);
+      assert_eq!(finalized.lhr.audits["redirects-http"].score_display_mode(), score_display_mode);
+      assert_eq!(finalized.lhr.categories["best-practices"].score, direct.lhr.categories["best-practices"].score);
+    }
+  }
 }

@@ -164,7 +164,7 @@ export function createEngineApi(bindings: EngineBindings) {
       res.headers.forEach((v, k) => {
         headers[k.toLowerCase()] = v
       })
-      const finalUrl = current
+      const finalUrl = res.url || current
       const origin = new URL(finalUrl).origin
       const mergedOptions: AuditOptions = { ...config.options, ...overrides.options }
 

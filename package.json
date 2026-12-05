@@ -10,11 +10,14 @@
   "scripts": {
     "build": "pnpm --filter riplh run build:native && pnpm --filter riplh run build:edge && pnpm run -r build",
     "build:ts": "pnpm --filter './packages/**' run build",
+    "schema:sync": "node scripts/sync-lighthouse-schema.mjs",
+    "schema:check": "node scripts/sync-lighthouse-schema.mjs --check",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
     "typecheck": "pnpm run -r typecheck",
     "test": "vitest run",
     "test:rust": "cargo test --manifest-path crates/Cargo.toml --workspace --exclude riplh-edge",
+    "test:redirects": "node scripts/chrome-oracle/redirects.mjs",
     "test:worker": "pnpm --dir crates/edge/test-worker test && pnpm --dir workers/api test",
     "test:api": "pnpm --dir workers/api test",
     "test:attw": "pnpm -r --parallel --filter './packages/**' run test:attw",
@@ -31,11 +34,14 @@
     "@types/node": "catalog:",
     "@typescript/native": "catalog:",
     "bumpp": "catalog:",
+    "chrome-launcher": "catalog:",
     "eslint": "catalog:",
     "knip": "catalog:",
+    "lighthouse": "catalog:",
     "obuild": "catalog:",
     "riplh": "workspace:*",
     "typescript": "catalog:",
+    "undici": "catalog:",
     "vitest": "catalog:"
   }
 }
