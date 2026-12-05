@@ -66,6 +66,7 @@
     "prepack": "pnpm run build"
   },
   "dependencies": {
+    "parse5-sax-parser": "catalog:",
     "saxes": "catalog:"
   },
   "optionalDependencies": {

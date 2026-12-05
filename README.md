@@ -34,14 +34,23 @@ const page2 = await auditor.auditUrl('https://example.com/about')
 ## Headless site scan
 
 ```bash
+riplh scan --crawl https://example.com/ --limit 50 > scan.jsonl
 riplh scan --sitemap https://example.com/sitemap.xml --limit 200 > scan.jsonl
 riplh scan --urls pages.txt --concurrency 1 --delay 500 > scan.jsonl
 cat pages.txt | riplh scan --urls - --desktop > scan.jsonl
 ```
 
-Provide a sitemap URL or a UTF-8 file with one absolute HTTP(S) URL per line. A
-path of `-` reads the list from stdin. Blank lines and lines starting with `#`
-are ignored. The sitemap URL or the first valid URL in the list sets the scan's
+Choose one source. `--crawl` starts at a page and follows links breadth-first,
+in document order, even when several audits run concurrently. It follows
+`a[href]` and `area[href]` in the audited HTML, resolves links against the
+final page URL and its first base href, and skips download and nofollow links.
+Non-HTML responses discovered during a crawl do not spend the page limit.
+The crawler keeps at most 10,000 eligible URLs per run. Sitemap and URL-list
+scans audit only pages supplied by that source.
+
+For a URL list, supply a UTF-8 file with one absolute HTTP(S) URL per line or
+use `-` for stdin. Blank lines and lines starting with `#` are ignored.
+The seed, sitemap URL, or first valid URL in the list sets the scan's
 origin (scheme, host, and port). The scan skips URLs on other origins and
 rejects cross-origin page and sitemap redirects. It removes URL fragments,
 preserves query strings, and selects each normalized URL once.
@@ -49,9 +58,16 @@ preserves query strings, and selects each normalized URL once.
 The scan accepts UTF-8 XML sitemap URL sets and indexes, including gzip files,
 and visits up to 32 sitemap documents. It avoids repeatedly visiting indexes
 that reference one another. The discovery input and each sitemap are limited to
-8 MiB after decompression, with up to 50,000 entries per sitemap. The scan only
-discovers pages from the supplied source. It does not follow HTML links or use
-`robots.txt` rules to decide which pages to request.
+8 MiB after decompression, with up to 50,000 entries per sitemap.
+
+All three modes identify as `riplh` and check each origin's `/robots.txt`
+before requesting pages, sitemaps, auditor resources, and redirect targets.
+Rules use the matching user-agent groups, falling back to `*`. The longest
+matching rule wins, with Allow winning ties. A disallowed page or redirect
+does not spend the page limit. A missing robots file permits crawling. HTTP
+429, server or network failures, cross-origin robots redirects, and robots files
+over 500 KiB block requests to that origin. A policy retrieval failure on the
+scan origin is reported as a discovery error.
 
 | Option | Effect |
 | --- | --- |
@@ -72,7 +88,7 @@ have `status: "ok"` and a full SDK `report`. Failed records have
 
 The last record has `type: "summary"` and reports the scan `origin`,
 `selected`, `succeeded`, `failed`, duplicate page URLs (`duplicates`),
-out-of-scope entries (`skipped`), and `discoveryErrors` with up to ten
+skipped entries (`skipped`, including `robotsSkipped`), and `discoveryErrors` with up to ten
 `discoveryIssues`. `limited` is true if an additional unique page was found
 beyond the page limit. That planned limit can still yield `complete: true`.
 Exit status is 0 for a complete scan, 1 for discovery, audit, or output

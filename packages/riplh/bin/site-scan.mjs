@@ -2,10 +2,12 @@ import process from 'node:process'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { setTimeout as delay } from 'node:timers/promises'
-import { createAuditor } from 'riplh'
-import { discover, httpUrl } from './scan-discovery.mjs'
+import { createDiscovery, discover, httpUrl, recordIssue } from './scan-discovery.mjs'
+import { ROBOTS_USER_AGENT } from './scan-robots.mjs'
+import { NonHtmlPage, RobotsBlocked, scanAuditor, scanRequests } from './scan-transport.mjs'
 
 const USAGE = `Usage:
+  riplh scan --crawl <url> [options]
   riplh scan --sitemap <url> [options]
   riplh scan --urls <path|-> [options]
 
@@ -17,9 +19,9 @@ Options:
   --same-origin-assets       Restrict auditor subrequests to the scan origin
 `
 
-const redirectStatuses = new Set([301, 302, 303, 307, 308])
+const MAX_DISCOVERED_PAGES = 10_000
 const optionFlags = new Set(['--desktop', '--same-origin-assets'])
-const valueFlags = new Set(['--sitemap', '--urls', '--limit', '--concurrency', '--delay'])
+const valueFlags = new Set(['--sitemap', '--urls', '--crawl', '--limit', '--concurrency', '--delay'])
 
 function parseArgs(args) {
   const values = new Map()
@@ -38,8 +40,8 @@ function parseArgs(args) {
       throw new Error(`Missing value for ${flag}`)
     values.set(flag, value)
   }
-  if (values.has('--sitemap') === values.has('--urls'))
-    throw new Error('Specify either --sitemap <url> or --urls <path|->')
+  if (['--sitemap', '--urls', '--crawl'].filter(flag => values.has(flag)).length !== 1)
+    throw new Error('Specify either --crawl <url>, --sitemap <url>, or --urls <path|->')
 
   function numberOption(flag, defaultValue, min, max) {
     if (!values.has(flag))
@@ -52,6 +54,7 @@ function parseArgs(args) {
   }
 
   return {
+    crawl: values.has('--crawl') ? httpUrl(values.get('--crawl')) : undefined,
     sitemap: values.has('--sitemap') ? httpUrl(values.get('--sitemap')) : undefined,
     urls: values.get('--urls'),
     desktop: values.has('--desktop'),
@@ -62,142 +65,160 @@ function parseArgs(args) {
   }
 }
 
-function checkOrigin(url, origin) {
-  if (origin && url.origin !== origin)
-    throw new Error(`Cross-origin request blocked for ${url.href}`)
-}
-
-async function fetchScoped(input, init, origin, signal) {
-  let url = httpUrl(input)
-  const signals = [signal, AbortSignal.timeout(10_000)]
-  if (init.signal)
-    signals.push(init.signal)
-  const requestSignal = AbortSignal.any(signals)
-  const seen = new Set()
-  for (let hop = 0; hop < 8; hop++) {
-    checkOrigin(url, origin)
-    if (seen.has(url.href))
-      throw new Error(`Redirect loop for ${input}`)
-    seen.add(url.href)
-    const response = await fetch(url, { ...init, redirect: 'manual', signal: requestSignal })
-    if (!redirectStatuses.has(response.status))
-      return response
-
-    await response.body?.cancel()
-    const location = response.headers.get('location')
-    if (!location)
-      throw new Error(`HTTP ${response.status} redirect without a Location`)
-    url = httpUrl(new URL(location, url))
-    checkOrigin(url, origin)
-    if (init.redirect === 'manual')
-      return response
-  }
-  throw new Error(`Too many redirects for ${input}`)
-}
-
-function limitBody(response, maxBytes) {
-  if (!response.body)
-    return response
-  let size = 0
-  const body = response.body.pipeThrough(new TransformStream({
-    transform(chunk, controller) {
-      size += chunk.byteLength
-      if (size > maxBytes)
-        throw new Error(`Response exceeds the ${maxBytes / (1024 * 1024)} MiB size limit`)
-      controller.enqueue(chunk)
-    },
-  }))
-  return new Response(body, response)
-}
-
-function boundedMap(maxEntries) {
-  const map = new Map()
-  return {
-    get: key => map.get(key),
-    set(key, value) {
-      map.delete(key)
-      map.set(key, value)
-      if (map.size > maxEntries)
-        map.delete(map.keys().next().value)
-    },
-    delete: key => map.delete(key),
-  }
-}
-
-function scanAuditor(options, origin, signal) {
-  const assets = boundedMap(256)
-  const stylesheets = boundedMap(16)
-  const siteFiles = boundedMap(2)
-  const cache = {
-    getAsset: assets.get,
-    setAsset: assets.set,
-    getStylesheet: stylesheets.get,
-    setStylesheet: stylesheets.set,
-    deleteStylesheet: stylesheets.delete,
-    getSiteFile: (_origin, path) => siteFiles.get(path),
-    setSiteFile: (_origin, path, value) => siteFiles.set(path, value),
-  }
-  return createAuditor({
-    cache,
-    options: { formFactor: options.desktop ? 'desktop' : 'mobile' },
-    async fetch(url, init) {
-      const page = init.redirect === 'manual'
-      const response = await fetchScoped(url, init, page || options.sameOriginAssets ? origin : null, signal)
-      if (page && redirectStatuses.has(response.status))
-        return response
-      if (!response.ok) {
-        await response.body?.cancel()
-        if (page)
-          throw new Error(`HTTP ${response.status}`)
-        return new Response(null, response)
-      }
-      return limitBody(response, (page ? 4 : 2) * 1024 * 1024)
-    },
-  })
-}
-
-async function auditPage(auditor, url) {
+async function auditPage(auditor, url, crawl) {
   try {
-    const report = await auditor.auditUrl(url)
-    return { type: 'page', status: 'ok', url, report }
+    let document
+    function captureDocument(html, finalUrl) {
+      document = { html, finalUrl }
+    }
+    const onDocument = crawl ? captureDocument : undefined
+    const report = await auditor.auditUrl(url, { onDocument })
+    return { record: { type: 'page', status: 'ok', url, report }, document }
   }
   catch (error) {
+    if (error instanceof RobotsBlocked)
+      return { blocked: error }
+    if (error instanceof NonHtmlPage)
+      return { nonHtml: true }
     const message = error instanceof Error ? error.message : String(error)
-    return { type: 'page', status: 'error', url, error: message }
+    return { record: { type: 'page', status: 'error', url, error: message } }
   }
 }
 
 async function* scanRecords(options, summary, signal) {
-  const { urls, ...discovery } = await discover(options, url => fetchScoped(url, {
-    headers: { 'accept': 'application/xml,text/xml,application/gzip,*/*;q=0.1', 'user-agent': 'riplh' },
-  }, options.sitemap.origin, signal))
-  const auditor = scanAuditor(options, discovery.origin, signal)
+  const discovery = createDiscovery(options)
+  const requests = scanRequests(discovery, signal)
+  const auditor = scanAuditor(options, requests)
+  const visitPageLinks = options.crawl && (await import('./scan-links.mjs')).visitPageLinks
+  const seen = new Set()
+  const finalUrls = new Set()
+  const links = []
+  let linkIndex = 0
+  let siteRules
+  let policyErrorReported = false
+  let overflow = false
   let succeeded = 0
   let failed = 0
-  for (let offset = 0; offset < urls.length; offset += options.concurrency) {
-    if (offset && options.delayMs)
-      await delay(options.delayMs, undefined, { signal })
-    const batch = urls.slice(offset, offset + options.concurrency)
-    const audits = batch.map(url => auditPage(auditor, url))
-    for (const audit of audits) {
-      const page = await audit
-      if (page.status === 'ok')
-        succeeded++
-      else
-        failed++
-      yield `${JSON.stringify(page)}\n`
+
+  function skipRobots(reason) {
+    discovery.skipped++
+    discovery.robotsSkipped++
+    if (reason !== 'robots-disallowed' && !policyErrorReported) {
+      policyErrorReported = true
+      recordIssue(discovery, `${discovery.origin}/robots.txt`, reason)
     }
   }
-  const complete = failed === 0 && discovery.discoveryErrors === 0
-  summary.complete = complete
-  yield `${JSON.stringify({
-    type: 'summary',
-    ...discovery,
-    selected: urls.length,
-    succeeded,
-    failed,
-    complete,
-  })}\n`
+
+  const seeds = discover(options, discovery, async (href) => {
+    try {
+      return await requests.fetch(href, {
+        headers: { 'accept': 'application/xml,text/xml,application/gzip,*/*;q=0.1', 'user-agent': ROBOTS_USER_AGENT },
+      }, discovery.origin)
+    }
+    catch (error) {
+      if (!(error instanceof RobotsBlocked))
+        throw error
+      skipRobots(error.reason)
+      return null
+    }
+  })
+
+  function admit(href) {
+    if (seen.has(href) || finalUrls.has(href)) {
+      discovery.duplicates++
+      return false
+    }
+    const decision = siteRules.check(href)
+    if (!decision.allowed) {
+      skipRobots(decision.reason)
+      return false
+    }
+    if (seen.size >= MAX_DISCOVERED_PAGES) {
+      overflow = true
+      return false
+    }
+    seen.add(href)
+    return true
+  }
+
+  let seedsDone = false
+  async function nextPage() {
+    while (!seedsDone && !overflow) {
+      const seed = await seeds.next()
+      if (seed.done) {
+        seedsDone = true
+        break
+      }
+      siteRules ??= await requests.rules(httpUrl(seed.value))
+      if (admit(seed.value))
+        return seed.value
+    }
+    while (linkIndex < links.length) {
+      const href = links[linkIndex++]
+      if (!finalUrls.has(href))
+        return href
+      discovery.duplicates++
+    }
+  }
+
+  let firstBatch = true
+  try {
+    while (succeeded + failed < options.limit) {
+      const batch = []
+      const capacity = Math.min(options.concurrency, options.limit - succeeded - failed)
+      while (batch.length < capacity) {
+        const url = await nextPage()
+        if (!url)
+          break
+        batch.push(url)
+      }
+      if (!batch.length)
+        break
+      if (!firstBatch && options.delayMs)
+        await delay(options.delayMs, undefined, { signal })
+      firstBatch = false
+      const audits = batch.map(url => auditPage(auditor, url, options.crawl))
+      // Consume in queue order so network timing cannot reorder siblings or their children.
+      for (const audit of audits) {
+        const { record, document, blocked, nonHtml } = await audit
+        if (blocked) {
+          skipRobots(blocked.reason)
+          continue
+        }
+        if (nonHtml) {
+          discovery.skipped++
+          continue
+        }
+        if (record.status === 'ok')
+          succeeded++
+        else
+          failed++
+        if (document) {
+          finalUrls.add(httpUrl(document.finalUrl).href)
+          if (!overflow) {
+            await visitPageLinks(document.html, document.finalUrl, (href) => {
+              if (admit(href)) {
+                links.push(href)
+                // A single extra candidate is enough to report a full budget.
+                return succeeded + failed === options.limit
+              }
+              return overflow
+            })
+          }
+        }
+        yield `${JSON.stringify(record)}\n`
+      }
+    }
+    if (succeeded + failed === options.limit)
+      discovery.limited = overflow || Boolean(await nextPage())
+    else if (overflow)
+      recordIssue(discovery, discovery.origin, `Reached the ${MAX_DISCOVERED_PAGES}-URL discovery limit`)
+  }
+  finally {
+    await seeds.return()
+  }
+  summary.complete = failed === 0 && discovery.discoveryErrors === 0
+  yield `${JSON.stringify({ type: 'summary', ...discovery, selected: succeeded + failed, succeeded, failed, complete: summary.complete })}\n`
 }
 
 export async function runScan(args) {

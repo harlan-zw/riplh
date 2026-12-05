@@ -318,6 +318,13 @@ export interface SiteAssetCache {
   setSiteFile?: (origin: string, path: string, resource: FetchedResource) => Promise<void> | void
 }
 
+export interface UrlAuditOptions {
+  options?: AuditOptions
+  crux?: CruxFieldData | null
+  /** Read the audited HTML and its final URL without another request. */
+  onDocument?: (html: string, finalUrl: string) => void
+}
+
 export interface AuditorOptions {
   /** Custom `fetch` implementation (defaults to global `fetch`). */
   fetch?: typeof globalThis.fetch

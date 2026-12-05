@@ -96,22 +96,31 @@ function errorMessage(error) {
   return error instanceof Error ? error.message : String(error)
 }
 
-export async function discover(options, fetchSitemap) {
-  const result = {
-    origin: options.sitemap?.origin ?? null,
-    urls: [],
+export function createDiscovery(options) {
+  return {
+    origin: (options.sitemap ?? options.crawl)?.origin ?? null,
     duplicates: 0,
     skipped: 0,
+    robotsSkipped: 0,
     limited: false,
     discoveryErrors: 0,
     discoveryIssues: [],
   }
-  const pages = new Set()
-  function issue(source, message) {
-    result.discoveryErrors++
-    if (result.discoveryIssues.length < 10)
-      result.discoveryIssues.push({ source, message })
+}
+
+export function recordIssue(state, source, message) {
+  state.discoveryErrors++
+  if (state.discoveryIssues.length < 10)
+    state.discoveryIssues.push({ source, message })
+}
+
+export async function* discover(options, state, fetchSitemap) {
+  if (options.crawl) {
+    yield options.crawl.href
+    return
   }
+
+  let foundPage = false
   function candidate(value, source) {
     let url
     try {
@@ -120,26 +129,15 @@ export async function discover(options, fetchSitemap) {
       url = httpUrl(value)
     }
     catch (error) {
-      issue(source, errorMessage(error))
+      recordIssue(state, source, errorMessage(error))
       return
     }
-    result.origin ??= url.origin
-    if (url.origin !== result.origin) {
-      result.skipped++
+    state.origin ??= url.origin
+    if (url.origin !== state.origin) {
+      state.skipped++
       return
     }
     return url.href
-  }
-  function addPage(url) {
-    if (pages.has(url)) {
-      result.duplicates++
-    }
-    else if (pages.size === options.limit) {
-      result.limited = true
-    }
-    else {
-      pages.add(url)
-    }
   }
 
   if (options.sitemap) {
@@ -149,6 +147,8 @@ export async function discover(options, fetchSitemap) {
     for (const url of pending) {
       try {
         const response = await fetchSitemap(url)
+        if (response === null)
+          continue
         if (!response.ok) {
           await response.body?.cancel()
           throw new Error(`HTTP ${response.status}`)
@@ -161,9 +161,8 @@ export async function discover(options, fetchSitemap) {
           if (!href)
             continue
           if (!isIndex) {
-            addPage(href)
-            if (result.limited)
-              break
+            foundPage = true
+            yield href
           }
           else if (!sitemaps.has(href)) {
             if (sitemaps.size < MAX_SITEMAPS) {
@@ -171,17 +170,15 @@ export async function discover(options, fetchSitemap) {
               pending.push(href)
             }
             else if (!sitemapLimitReached) {
-              issue(url, `Reached the ${MAX_SITEMAPS}-sitemap discovery limit`)
+              recordIssue(state, url, `Reached the ${MAX_SITEMAPS}-sitemap discovery limit`)
               sitemapLimitReached = true
             }
           }
         }
       }
       catch (error) {
-        issue(url, errorMessage(error))
+        recordIssue(state, url, errorMessage(error))
       }
-      if (result.limited)
-        break
     }
   }
   else {
@@ -193,18 +190,16 @@ export async function discover(options, fetchSitemap) {
         if (value === '' || value.startsWith('#'))
           continue
         const href = candidate(value, `line ${index + 1}`)
-        if (href)
-          addPage(href)
-        if (result.limited)
-          break
+        if (href) {
+          foundPage = true
+          yield href
+        }
       }
     }
     catch (error) {
-      issue(options.urls, errorMessage(error))
+      recordIssue(state, options.urls, errorMessage(error))
     }
   }
-  if (pages.size === 0 && result.discoveryErrors === 0)
-    issue(options.sitemap?.href ?? options.urls, 'No in-scope page URLs found')
-  result.urls = [...pages]
-  return result
+  if (!foundPage && state.skipped === 0 && state.robotsSkipped === 0 && state.discoveryErrors === 0)
+    recordIssue(state, options.sitemap?.href ?? options.urls, 'No in-scope page URLs found')
 }

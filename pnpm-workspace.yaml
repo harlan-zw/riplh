@@ -37,6 +37,7 @@ catalog:
   lighthouse: 13.7.0
   miniflare: 5.20261129.0-beta
   obuild: ^0.4.44
+  parse5-sax-parser: ^8.0.1
   saxes: ^6.0.0
   typescript: npm:@typescript/typescript6@^6.0.2
   undici: 7.30.2

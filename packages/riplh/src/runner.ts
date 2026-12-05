@@ -5,7 +5,6 @@ import type {
   AuditorOptions,
   CachedAssetSummary,
   CachedStylesheetEntry,
-  CruxFieldData,
   EngineBindings,
   FetchedResource,
   FinalizePageInput,
@@ -16,6 +15,7 @@ import type {
   SiteAssetCache,
   StylesheetInput,
   SubresourceManifest,
+  UrlAuditOptions,
 } from './types.js'
 import { readCachePolicy } from './cache-policy.js'
 
@@ -216,7 +216,7 @@ export function createEngineApi(bindings: EngineBindings & {
 
     async function auditUrl(
       url: string,
-      overrides: { options?: AuditOptions, crux?: CruxFieldData | null } = {},
+      overrides: UrlAuditOptions = {},
     ): Promise<FullAuditOutput> {
       const t0 = performance.now()
       const redirectChain: string[] = []
@@ -379,6 +379,7 @@ export function createEngineApi(bindings: EngineBindings & {
         options: mergedOptions,
       })
       out.lhr.timing.total = Math.round((performance.now() - t0) * 100) / 100
+      overrides.onDocument?.(html, finalUrl)
       return out
     }
 
@@ -401,7 +402,7 @@ export function createEngineApi(bindings: EngineBindings & {
     extractSubresourceManifest,
     finalizePageAudit,
     createAuditor,
-    auditUrl: (url: string, opts?: AuditorOptions & { crux?: CruxFieldData | null }) =>
-      createAuditor(opts).auditUrl(url, { options: opts?.options, crux: opts?.crux }),
+    auditUrl: (url: string, opts?: AuditorOptions & UrlAuditOptions) =>
+      createAuditor(opts).auditUrl(url, opts),
   }
 }
