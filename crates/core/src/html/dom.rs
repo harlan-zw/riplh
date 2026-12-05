@@ -215,6 +215,8 @@ pub struct Document {
   pub skipped_script_bytes: HashMap<NodeId, usize>,
   pub html_truncated: bool,
   pub dom_truncated: bool,
+  #[cfg(feature = "js-ast")]
+  pub(crate) has_ambiguous_script_end: bool,
   pub has_meta_charset_in_first_1024: bool,
   pub meta_charset: Option<String>,
 }
@@ -242,6 +244,8 @@ impl Document {
       skipped_script_bytes: HashMap::new(),
       html_truncated,
       dom_truncated: false,
+      #[cfg(feature = "js-ast")]
+      has_ambiguous_script_end: false,
       has_meta_charset_in_first_1024: false,
       meta_charset: None,
     };
@@ -502,6 +506,14 @@ impl Document {
           let content_start = pos;
           let (content_end, after_close) = scan_raw_text_end(bytes, pos, &tag_name);
           let raw = &html[content_start..content_end];
+          #[cfg(feature = "js-ast")]
+          if tag_name == "script" {
+            // The raw-text scanner also accepts EOF and malformed end tags.
+            doc.has_ambiguous_script_end |= !bytes[content_end..after_close]
+              .get(b"</script".len()..)
+              .and_then(|suffix| suffix.strip_suffix(b">"))
+              .is_some_and(|space| space.iter().copied().all(is_ws));
+          }
           if !raw.is_empty() {
             if tag_name == "style" {
               // Store inline CSS once in `inline_styles` (never read from child text nodes).

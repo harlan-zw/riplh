@@ -148,7 +148,11 @@ fn dom_ready_handlers(doc: &Document, input: &AuditInput) -> Vec<Vec<AttrEdit>> 
       ["default-src", "script-src", "script-src-elem", "sandbox"].iter().any(|dir| name.eq_ignore_ascii_case(dir))
     })
   }
-  if doc.dom_truncated || doc.html_truncated || input.header("content-security-policy").is_some_and(has_script_policy) {
+  if doc.dom_truncated
+    || doc.html_truncated
+    || doc.has_ambiguous_script_end
+    || input.header("content-security-policy").is_some_and(has_script_policy)
+  {
     return Vec::new();
   }
   let mut handlers = Vec::new();
@@ -158,6 +162,10 @@ fn dom_ready_handlers(doc: &Document, input: &AuditInput) -> Vec<Vec<AttrEdit>> 
     let el = doc.element(id).unwrap();
     if el.in_template {
       continue;
+    }
+    // The DOM parser can expose text inside these legacy elements as phantom nodes.
+    if matches!(el.tag.as_str(), "noembed" | "noframes" | "plaintext") {
+      return Vec::new();
     }
     if el.tag == "meta"
       && el.attr("http-equiv").is_some_and(|s| s.eq_ignore_ascii_case("content-security-policy"))
@@ -214,6 +222,7 @@ fn dom_ready_requires_an_executable_and_unambiguous_registration() {
     analyze_scripts(&Document::parse(html), &input).dom_ready_handlers.len()
   };
   assert_eq!(count(listener, None), 1);
+  assert_eq!(count(&listener.replace("</script>", "</SCRIPT \t>"), None), 1);
   assert_eq!(count(&format!("<script type='application/json'>{{}}</script>{listener}{listener}"), Some("img-src 'self'")), 2);
   assert_eq!(count(listener, Some("script-src 'none'")), 0);
   for surrounding in [
@@ -225,14 +234,20 @@ fn dom_ready_requires_an_executable_and_unambiguous_registration() {
   ] {
     assert_eq!(count(&format!("{listener}{surrounding}"), None), 0, "{surrounding}");
   }
-  for inert in [
+  for ineligible in [
     format!("<template>{listener}</template>"),
     format!("<noscript>{listener}</noscript>"),
+    format!("<noembed>{listener}</noembed>"),
+    format!("<noframes>{listener}</noframes>"),
+    format!("<plaintext>{listener}"),
+    listener.replace("</script>", ""),
+    listener.replace("</script>", "</script "),
+    listener.replace("</script>", "</script broken>"),
     listener.replace("<script>", "<script nomodule>"),
     listener.replace("<script>", "<script type='application/json'>"),
     listener.replace("<script>", "<script type='module'>"),
   ] {
-    assert_eq!(count(&inert, None), 0, "{inert}");
+    assert_eq!(count(&ineligible, None), 0, "{ineligible}");
   }
 }
 
