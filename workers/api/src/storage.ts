@@ -3,13 +3,19 @@ import type {
   D1DatabaseLike,
   PageAuditSummary,
   R2BucketLike,
+  SlicePageReuse,
 } from './types.js'
 
-interface ExistingPageState {
+export interface ExistingPageState {
   page_key: string
+  url: string
+  final_url: string
+  status_code: number
   etag: string | null
   content_hash: string
   audit_hash: string
+  lhr_r2_key: string | null
+  reuse: SlicePageReuse | null
 }
 
 interface PageAuditRow {
@@ -39,7 +45,7 @@ interface PageAuditRow {
 const MAX_CACHED_ASSETS_IN_BLOB = 64
 
 export function siteAssetCacheKey(tenantId: string, siteKey: string, buildKey: string): string {
-  return `assets/v1/${encodeURIComponent(tenantId)}/${encodeURIComponent(siteKey)}/${encodeURIComponent(buildKey)}.json`
+  return `assets/v2/${encodeURIComponent(tenantId)}/${encodeURIComponent(siteKey)}/${encodeURIComponent(buildKey)}.json`
 }
 
 export async function loadSiteAssetCache(
@@ -47,27 +53,16 @@ export async function loadSiteAssetCache(
   tenantId: string,
   siteKey: string,
   buildKey: string,
-): Promise<CachedSiteAssetBlob> {
+  context: string,
+): Promise<{ blob: CachedSiteAssetBlob, etag?: string }> {
   const key = siteAssetCacheKey(tenantId, siteKey, buildKey)
   const obj = await cache.get(key)
-  if (!obj) {
-    return {
-      version: 1,
-      siteKey,
-      buildKey,
-      updatedAt: Date.now(),
-      assets: {},
-    }
-  }
-  const parsed = await obj.json<Partial<CachedSiteAssetBlob>>()
+  const parsed = obj ? await obj.json<CachedSiteAssetBlob>().catch(() => null) : null
+  if (parsed?.version === 2 && parsed.context === context && parsed.assets)
+    return { blob: parsed, etag: obj?.etag }
   return {
-    version: 1,
-    siteKey,
-    buildKey,
-    updatedAt: parsed.updatedAt ?? Date.now(),
-    robotsTxt: parsed.robotsTxt,
-    llmsTxt: parsed.llmsTxt,
-    assets: parsed.assets ?? {},
+    blob: { version: 2, siteKey, buildKey, context, assets: {} },
+    etag: obj?.etag,
   }
 }
 
@@ -75,7 +70,8 @@ export async function saveSiteAssetCache(
   cache: R2BucketLike,
   tenantId: string,
   blob: CachedSiteAssetBlob,
-): Promise<void> {
+  etag?: string,
+): Promise<boolean> {
   // Keep blob compact (<~1.5 MiB) so single-GET R2 loads stay sub-10ms in Workers.
   const keys = Object.keys(blob.assets)
   if (keys.length > MAX_CACHED_ASSETS_IN_BLOB) {
@@ -84,12 +80,16 @@ export async function saveSiteAssetCache(
       trimmed[k] = blob.assets[k]!
     blob.assets = trimmed
   }
-  blob.updatedAt = Date.now()
-  await cache.put(
+  // A concurrent slice may have already refreshed the blob. Its successful write becomes the next slice's starting point.
+  const stored = await cache.put(
     siteAssetCacheKey(tenantId, blob.siteKey, blob.buildKey),
     JSON.stringify(blob),
-    { httpMetadata: { contentType: 'application/json' } },
+    {
+      httpMetadata: { contentType: 'application/json' },
+      onlyIf: new Headers(etag ? { 'if-match': `"${etag}"` } : { 'if-none-match': '*' }),
+    },
   )
+  return stored !== null
 }
 
 export async function loadExistingPageStates(
@@ -107,31 +107,45 @@ export async function loadExistingPageStates(
     const placeholders = chunk.map(() => '?').join(',')
     const { results } = await db
       .prepare(
-        `SELECT page_key, etag, content_hash, audit_hash
+        `SELECT page_key, url, final_url, status_code, etag, content_hash, audit_hash, lhr_r2_key, reuse_json
          FROM page_audits
          WHERE tenant_id = ? AND site_key = ? AND page_key IN (${placeholders})`,
       )
       .bind(tenantId, siteKey, ...chunk)
-      .all<ExistingPageState>()
-    for (const row of results)
-      map.set(row.page_key, row)
+      .all<Omit<ExistingPageState, 'reuse'> & { reuse_json: string | null }>()
+    for (const { reuse_json: reuseJson, ...row } of results) {
+      let reuse: SlicePageReuse | null = null
+      if (reuseJson) {
+        try {
+          reuse = JSON.parse(reuseJson) as SlicePageReuse
+        }
+        catch { /* A row without usable dependency evidence must be audited again. */ }
+      }
+      map.set(row.page_key, { ...row, reuse })
+    }
   }
   return map
 }
 
+export interface PageAuditWrite {
+  summary: PageAuditSummary
+  reuse: SlicePageReuse | null
+  startedAt: number
+}
+
 export async function upsertChangedPageAudits(
   db: D1DatabaseLike,
-  summaries: PageAuditSummary[],
-): Promise<number> {
-  if (summaries.length === 0)
-    return 0
+  writes: PageAuditWrite[],
+): Promise<boolean[]> {
+  if (writes.length === 0)
+    return []
   const stmt = db.prepare(
     `INSERT INTO page_audits (
       tenant_id, site_key, page_key, url, final_url, status_code,
       etag, content_hash, audit_hash, build_key,
       seo_score, a11y_score, bp_score, perf_score, agentic_score,
-      perf_source, failing_json, csr_shell, lhr_r2_key, wasm_ms, audited_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      perf_source, failing_json, csr_shell, lhr_r2_key, wasm_ms, audited_at, reuse_json, scan_started_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT (tenant_id, site_key, page_key) DO UPDATE SET
       url = excluded.url,
       final_url = excluded.final_url,
@@ -150,9 +164,12 @@ export async function upsertChangedPageAudits(
       csr_shell = excluded.csr_shell,
       lhr_r2_key = excluded.lhr_r2_key,
       wasm_ms = excluded.wasm_ms,
-      audited_at = excluded.audited_at`,
+      audited_at = excluded.audited_at,
+      reuse_json = excluded.reuse_json,
+      scan_started_at = excluded.scan_started_at
+    WHERE page_audits.scan_started_at IS NULL OR page_audits.scan_started_at <= excluded.scan_started_at`,
   )
-  const batch = summaries.map(s =>
+  const batch = writes.map(({ summary: s, reuse, startedAt }) =>
     stmt.bind(
       s.tenantId,
       s.siteKey,
@@ -175,10 +192,11 @@ export async function upsertChangedPageAudits(
       s.lhrR2Key,
       s.wasmMs,
       s.auditedAt,
+      reuse && JSON.stringify(reuse),
+      startedAt,
     ),
   )
-  await db.batch(batch)
-  return summaries.length
+  return (await db.batch(batch)).map(result => result.meta?.changes !== 0)
 }
 
 function rowToPageAuditSummary(r: PageAuditRow): PageAuditSummary {

@@ -22,7 +22,7 @@ use serde::Serialize;
 
 use audits::AuditResult;
 use axe::{AxeResults, build_axe_results};
-use css::{CssOptions, compute_styles};
+use css::{CssOptions, compute_page_styles};
 use html::url::ParsedUrl;
 use html::{Document, NodeId};
 use image_sniff::{ImageMeta, decode_base64, sniff_image_header};
@@ -102,18 +102,6 @@ pub fn run_audit(input: &AuditInput) -> FullAuditOutput {
     None
   };
 
-  let ext_css: Vec<(&str, &str, usize)> = input
-    .stylesheets
-    .iter()
-    .map(|s| {
-      (
-        s.href.as_deref().unwrap_or("external-stylesheet"),
-        s.content.as_str(),
-        s.transfer_bytes.unwrap_or(s.content.len()),
-      )
-    })
-    .collect();
-
   let html_wire_bytes = input.html_transfer_bytes.unwrap_or_else(|| {
     let ce = input.header("content-encoding").unwrap_or("").to_ascii_lowercase();
     if ce.contains("br") {
@@ -130,9 +118,10 @@ pub fn run_audit(input: &AuditInput) -> FullAuditOutput {
     (html_wire_bytes as f64 / input.html.len() as f64).clamp(0.10, 1.0)
   };
 
-  let styles = compute_styles(
+  let styles = compute_page_styles(
     &doc,
-    &ext_css,
+    &input.stylesheets,
+    input.effective_url(),
     &CssOptions {
       enabled: css_needed,
       viewport_width_px: vw as f64,
@@ -753,6 +742,65 @@ mod tests {
         only_categories: None,
       },
     }
+  }
+
+  #[cfg(feature = "css")]
+  #[test]
+  fn linked_and_inline_stylesheets_cascade_in_document_order() {
+    let url = "https://example.com/docs/page";
+    let external = |href: &str, color: &str| StylesheetInput {
+      href: Some(href.to_string()),
+      content: format!("p {{ color: {color}; }}"),
+      media: None,
+      transfer_bytes: None,
+    };
+    let dark = external("https://example.com/assets/dark.css", "#111");
+    let light = external("https://example.com/assets/light.css", "#eee");
+    let document = |sheets: &str| format!(
+      r#"<!doctype html><html lang="en"><head><base href="../assets/"><style>body {{ background: white; }}</style>{sheets}</head><body><p>Contrast fixture text</p></body></html>"#,
+    );
+    let links = r#"<link rel="preload" as="style" href="light.css"><link rel="stylesheet" href="dark.css"><link rel="stylesheet" href="light.css">"#;
+    let mut input = minimal_input(&document(links));
+    input.final_url = Some(url.to_string());
+    input.stylesheets = vec![light.clone(), dark.clone()];
+    assert_eq!(run_audit(&input).lhr.audits["color-contrast"].score, Some(0.0));
+
+    let sheets = format!(r#"{links}<style>p {{ color: #111; }}</style>"#);
+    input.html = document(&sheets);
+    assert_eq!(run_audit(&input).lhr.audits["color-contrast"].score, Some(1.0));
+
+    // A single fetched body also supplies the repeated link after the inline rule.
+    input.html = document(&format!(r#"{sheets}<link rel="stylesheet" href="./light.css">"#));
+    assert_eq!(run_audit(&input).lhr.audits["color-contrast"].score, Some(0.0));
+
+    // Snapshot extraction uses the same cascade and discovers unique fetch URLs.
+    let snapshot = site_cache::extract_page_snapshot(&serde_json::from_value(serde_json::json!({
+      "url": input.url,
+      "finalUrl": url,
+      "html": input.html,
+      "warmStylesheets": [
+        { "href": light.href, "content": light.content },
+        { "href": dark.href, "content": dark.content },
+      ],
+    })).unwrap());
+    assert_eq!(snapshot.audits["color-contrast"].score, Some(0.0));
+    assert_eq!(snapshot.manifest.stylesheet_urls, [
+      "https://example.com/assets/dark.css", "https://example.com/assets/light.css",
+    ]);
+
+    input.html = document(&format!(r#"{sheets}<link rel="stylesheet" href="light.css" media="print"><style media="(min-width: 900px)">p {{ color: #eee; }}</style>"#));
+    assert_eq!(run_audit(&input).lhr.audits["color-contrast"].score, Some(1.0));
+    input.options.form_factor = "desktop".to_string();
+    assert_eq!(run_audit(&input).lhr.audits["color-contrast"].score, Some(0.0));
+
+    // A caller can still provide a standalone stylesheet with no matching link.
+    input.html = document(&sheets);
+    let mut standalone = external("unlinked.css", "#eee");
+    standalone.media = Some("(max-width: 600px)".to_string());
+    input.stylesheets.push(standalone);
+    assert_eq!(run_audit(&input).lhr.audits["color-contrast"].score, Some(1.0));
+    input.options.form_factor = "mobile".to_string();
+    assert_eq!(run_audit(&input).lhr.audits["color-contrast"].score, Some(0.0));
   }
 
   #[test]

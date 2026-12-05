@@ -6,6 +6,9 @@ compatibility_flags = [ "nodejs_compat" ]
 [observability]
 enabled = true
 
+[version_metadata]
+binding = "RIPLH_WORKER_VERSION"
+
 [[d1_databases]]
 binding = "DB"
 database_name = "riplh-api"

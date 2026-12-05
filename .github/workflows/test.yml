@@ -92,4 +92,18 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm test
       - run: pnpm test:worker
+      - name: Check the API Worker stays under 1 MB gzipped
+        working-directory: workers/api
+        env:
+          WRANGLER_OUTPUT_FILE_PATH: ${{ runner.temp }}/riplh-upload.ndjson
+        run: |
+          pnpm exec wrangler deploy --dry-run
+          jq -es 'map(select(.type == "deploy")) | last.bundle_size.gzip_bytes | numbers | . < 1000000' "$WRANGLER_OUTPUT_FILE_PATH"
+      - name: Compare two-slice fixture with Chrome and Lighthouse
+        run: |
+          version=$(node scripts/chrome-oracle/verify.mjs --chrome-version)
+          archive="$RUNNER_TEMP/chrome-linux64.zip"
+          curl --fail --silent --show-error --retry 3 -o "$archive" "https://storage.googleapis.com/chrome-for-testing-public/$version/linux64/chrome-linux64.zip"
+          unzip -q "$archive" -d "$RUNNER_TEMP"
+          CHROME_PATH="$RUNNER_TEMP/chrome-linux64/chrome" pnpm test:chrome
       - run: pnpm test:attw

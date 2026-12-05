@@ -25,18 +25,19 @@ export interface D1PreparedStatementLike {
 
 export interface D1DatabaseLike {
   prepare: (query: string) => D1PreparedStatementLike
-  batch: <T = Record<string, unknown>>(statements: D1PreparedStatementLike[]) => Promise<Array<{ results?: T[] }>>
+  batch: <T = Record<string, unknown>>(statements: D1PreparedStatementLike[]) => Promise<Array<{ results?: T[], meta?: { changes?: number } }>>
   exec: (query: string) => Promise<unknown>
 }
 
 export interface R2ObjectBodyLike {
+  readonly etag: string
   text: () => Promise<string>
   json: <T = unknown>() => Promise<T>
 }
 
 export interface R2BucketLike {
   get: (key: string) => Promise<R2ObjectBodyLike | null>
-  put: (key: string, value: string | ArrayBuffer | Uint8Array, options?: { httpMetadata?: { contentType?: string } }) => Promise<unknown>
+  put: (key: string, value: string | ArrayBuffer | Uint8Array, options?: { httpMetadata?: { contentType?: string }, onlyIf?: Headers }) => Promise<unknown>
 }
 
 export interface QueueLike<T = unknown> {
@@ -63,6 +64,7 @@ export interface ExecutionContextLike {
 export interface WorkerEnv {
   DB: D1DatabaseLike
   CACHE: R2BucketLike
+  RIPLH_WORKER_VERSION?: { id: string }
   SLICE_QUEUE?: QueueLike<SliceQueueMessage>
   /** Comma-separated `tenantId:secret` pairs (e.g. `nuxtseo-pro:sk_...,acme:sk_...`) or a single secret (defaults tenant to `default`). */
   RIPLH_API_KEYS?: string
@@ -127,18 +129,39 @@ export interface PageAuditSummary {
   auditedAt: number
 }
 
+export interface SliceAssetReference {
+  kind: 'stylesheet' | 'script' | 'image'
+  url: string
+}
+
+export interface SlicePageReuse {
+  context: string
+  source: 'http' | 'supplied'
+  headerHashes: Record<string, string>
+  transferBytes: number
+  dependencies: Array<SliceAssetReference & { revision: string }>
+}
+
+export interface CachedSiteAsset {
+  asset: CachedAssetSummary
+  stylesheetContent?: string
+  finalUrl: string
+  bodyHash: string
+  revision: string
+  freshUntil: number
+  etag?: string
+  lastModified?: string
+  vary?: string
+}
+
 export interface CachedSiteAssetBlob {
-  version: 1
+  version: 2
   siteKey: string
   buildKey: string
-  updatedAt: number
+  context: string
   robotsTxt?: { status?: number, content?: string, errorMessage?: string }
   llmsTxt?: { status?: number, content?: string, errorMessage?: string }
-  assets: Record<string, {
-    asset: CachedAssetSummary
-    stylesheetContent?: string
-    transferBytes: number
-  } | null>
+  assets: Record<string, CachedSiteAsset>
 }
 
 // ── Crawl / fetch policy (mirrors nuxtseo.com sites.crawlConfig + crawl_host_rate) ──
@@ -197,7 +220,7 @@ export interface SlicePageTarget {
   url: string
   /** Optional caller-supplied HTML to skip re-fetching an already-crawled page. */
   html?: string
-  /** Optional caller-known ETag or content hash for zero-CPU unchanged skipping. */
+  /** Optional caller-known validators. Reuse also requires a compatible stored audit and current dependencies. */
   etag?: string | null
   contentHash?: string | null
 }

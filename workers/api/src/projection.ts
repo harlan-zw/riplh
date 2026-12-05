@@ -256,8 +256,7 @@ function scorePct(score: number | null | undefined): number | null {
 }
 
 /**
- * Pure projection from full Lighthouse 13.5 output into a ~400-byte D1 summary row
- * with deterministic `auditHash` so unchanged pages incur 0 D1 writes.
+ * Project full Lighthouse output into a compact summary. The audit hash identifies its scored findings.
  */
 export function projectAuditSummary(params: {
   tenantId: string

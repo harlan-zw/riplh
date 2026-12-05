@@ -12,6 +12,8 @@ packages:
 overrides:
   # fflate 0.8.3 emits a trailing empty Gunzip chunk that breaks @arethetypeswrong/cli tarball extraction.
   fflate: 0.8.2
+  # The Lighthouse comparison uses CDP, so omit Puppeteer's alternate BiDi transport.
+  puppeteer-core@26.0.0>chromium-bidi: '-'
 
 allowBuilds:
   esbuild: true
@@ -29,8 +31,10 @@ catalog:
   '@types/node': ^26.6.5
   '@typescript/native': npm:typescript@^7.0.2
   bumpp: ^12.3.0
+  chrome-launcher: 1.2.3
   eslint: ^10.12.0
   knip: ^6.41.0
+  lighthouse: 13.7.0
   obuild: ^0.4.44
   typescript: npm:@typescript/typescript6@^6.0.2
   vitest: ^5.0.3

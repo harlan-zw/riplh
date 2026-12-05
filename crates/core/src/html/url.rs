@@ -202,6 +202,16 @@ impl ParsedUrl {
   }
 }
 
+pub(crate) fn resolve_stylesheet_url(base: Option<&ParsedUrl>, href: &str) -> Option<String> {
+  let href = href.trim();
+  if href.is_empty() || href.starts_with("data:") {
+    return None;
+  }
+  Some(base.and_then(|url| url.resolve(href)).or_else(|| ParsedUrl::parse(href))
+    .map(|url| url.href())
+    .unwrap_or_else(|| href.to_string()))
+}
+
 pub fn is_valid_absolute_url(raw: &str) -> bool {
   let s = raw.trim();
   if ParsedUrl::parse(s).is_some() {

@@ -135,6 +135,7 @@ export interface CachedAssetSummary {
 }
 
 export interface SubresourceManifest {
+  /** Unique stylesheet URLs in first document occurrence order. */
   stylesheetUrls: string[]
   scriptUrls: string[]
   imageUrls: string[]
@@ -303,6 +304,8 @@ export interface CachedStylesheetEntry {
   content: string
   transferBytes: number
   summary: CachedAssetSummary
+  responseHeaders?: Record<string, string>
+  cachedAt?: number
 }
 
 export interface SiteAssetCache {
@@ -310,6 +313,7 @@ export interface SiteAssetCache {
   setAsset: (url: string, summary: CachedAssetSummary) => Promise<void> | void
   getStylesheet?: (url: string) => Promise<CachedStylesheetEntry | undefined> | CachedStylesheetEntry | undefined
   setStylesheet?: (url: string, entry: CachedStylesheetEntry) => Promise<void> | void
+  deleteStylesheet?: (url: string) => Promise<void> | void
   getSiteFile?: (origin: string, path: string) => Promise<FetchedResource | undefined> | FetchedResource | undefined
   setSiteFile?: (origin: string, path: string, resource: FetchedResource) => Promise<void> | void
 }

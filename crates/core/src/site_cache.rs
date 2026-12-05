@@ -18,7 +18,7 @@ use crate::audits::{AuditEntry, AuditResult, make_table_details};
 use crate::audits::legacy_js::LegacyJsFinding;
 use crate::audits::perf::{crux_cls_audit, crux_fcp_audit, crux_inp_audit, crux_lcp_audit, log_normal_score};
 use crate::axe::AxeResults;
-use crate::html::url::ParsedUrl;
+use crate::html::url::{ParsedUrl, resolve_stylesheet_url};
 use crate::image_sniff::{ImageMeta, decode_base64, sniff_image_header};
 use crate::input::{ArdResource, AuditInput, AuditOptions, CruxFieldData, FetchedResource, ResourceTimingInput, StylesheetInput};
 use crate::js_ast::{ImperativeWebMcpTool, analyze_single_script, compute_css_token_length};
@@ -361,7 +361,9 @@ pub struct FinalizedAuditOutput {
 /// return a compact `PageSnapshot`, and let the caller immediately discard raw HTML (ADR-0120 C10).
 pub fn extract_page_snapshot(input: &PageSnapshotInput) -> PageSnapshot {
   let doc = crate::html::Document::parse(&input.html);
-  let base = ParsedUrl::parse(input.final_url.as_deref().unwrap_or(&input.url));
+  let page_url = input.final_url.as_deref().unwrap_or(&input.url);
+  let base = ParsedUrl::parse(page_url);
+  let stylesheet_base = doc.stylesheet_base_url(page_url);
   let resolve_url = |raw: &str| -> Option<String> {
     let t = raw.trim();
     if t.is_empty() || t.starts_with("data:") {
@@ -381,16 +383,19 @@ pub fn extract_page_snapshot(input: &PageSnapshotInput) -> PageSnapshot {
   let mut script_urls = Vec::new();
   let mut image_urls = Vec::new();
   let mut seen = HashSet::new();
+  let mut seen_stylesheets = HashSet::new();
 
   for id in doc.elements_by_tag("link") {
     let Some(el) = doc.element(id) else { continue };
-    let rel = el.attr("rel").unwrap_or("").to_ascii_lowercase();
-    let Some(href) = el.attr("href").and_then(resolve_url) else { continue };
-    if rel.split_ascii_whitespace().any(|t| t == "stylesheet") {
-      if seen.insert(href.clone()) {
+    let Some(href) = el.attr("href") else { continue };
+    if el.has_link_rel("stylesheet") {
+      if let Some(href) = resolve_stylesheet_url(stylesheet_base.as_ref(), href)
+        && seen_stylesheets.insert(href.clone()) {
+        seen.insert(href.clone());
         stylesheet_urls.push(href);
       }
-    } else if rel.split_ascii_whitespace().any(|t| t == "preload" || t == "modulepreload")
+    } else if (el.has_link_rel("preload") || el.has_link_rel("modulepreload"))
+      && let Some(href) = resolve_url(href)
       && seen.insert(href.clone()) {
         preload_urls.push(href);
       }

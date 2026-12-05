@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use super::entities::{decode_html_attribute_entities, decode_html_entities};
+use super::url::ParsedUrl;
 
 pub type NodeId = usize;
 
@@ -113,6 +114,10 @@ impl ElementData {
     self.attr(name).is_some()
   }
 
+  pub(crate) fn has_link_rel(&self, relation: &str) -> bool {
+    self.attr("rel").is_some_and(|rel| rel.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case(relation)))
+  }
+
   #[inline]
   pub fn id(&self) -> Option<&str> {
     self.attr("id").filter(|s| !s.is_empty())
@@ -194,6 +199,8 @@ pub struct Document {
   pub element_count: usize,
   pub max_depth: usize,
   pub inline_styles: Vec<String>,
+  /// Source element for each inline stylesheet. Simulated insertions may omit the element.
+  pub(crate) inline_style_nodes: Vec<Option<NodeId>>,
   /// Byte lengths of non-executable `<script type="application/json">` blobs omitted from `nodes`.
   pub skipped_script_bytes: HashMap<NodeId, usize>,
   pub html_truncated: bool,
@@ -221,6 +228,7 @@ impl Document {
       element_count: 0,
       max_depth: 0,
       inline_styles: Vec::new(),
+      inline_style_nodes: Vec::new(),
       skipped_script_bytes: HashMap::new(),
       html_truncated,
       dom_truncated: false,
@@ -488,6 +496,7 @@ impl Document {
             if tag_name == "style" {
               // Store inline CSS once in `inline_styles` (never read from child text nodes).
               doc.inline_styles.push(raw.to_string());
+              doc.inline_style_nodes.push(Some(node_id));
             } else if skip_json_script_body {
               // Record exact byte length for hydration payload checks without allocating multi-MB JSON text.
               doc.skipped_script_bytes.insert(node_id, raw.len());
@@ -586,6 +595,25 @@ impl Document {
       NodeKind::Element(e) if e.tag == tag => Some(n.id),
       _ => None,
     })
+  }
+
+  #[cfg(feature = "css")]
+  pub(crate) fn stylesheet_links(&self) -> impl Iterator<Item = (NodeId, &ElementData, &str)> {
+    self.elements_by_tag("link").filter_map(|id| {
+      let el = self.element(id)?;
+      let href = el.attr("href")?;
+      el.has_link_rel("stylesheet").then_some((id, el, href))
+    })
+  }
+
+  pub(crate) fn stylesheet_base_url(&self, page_url: &str) -> Option<ParsedUrl> {
+    let page = ParsedUrl::parse(page_url);
+    self.elements_by_tag("base")
+      .filter(|&id| !self.has_ancestor_tag(id, "noscript"))
+      .filter_map(|id| self.element(id).filter(|el| !el.in_template))
+      .find_map(|el| el.attr("href"))
+      .and_then(|href| page.as_ref().and_then(|url| url.resolve(href)).or_else(|| ParsedUrl::parse(href)))
+      .or(page)
   }
 
   /// Collect raw text content of a subtree (ignoring script/style).
@@ -860,6 +888,7 @@ impl Document {
           let frag = Document::parse(html);
           for css in &frag.inline_styles {
             self.inline_styles.push(css.clone());
+            self.inline_style_nodes.push(None);
           }
           // Graft top-level children of fragment onto `parent_id` (always appending to `self.nodes`
           // so parent NodeId < child NodeId invariant is preserved for CSS traversal).

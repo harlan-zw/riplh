@@ -1,13 +1,17 @@
-import type { CachedAssetSummary, StylesheetInput } from 'riplh'
+import type { AuditOptions, CachedAssetSummary, PageSnapshotInput, StylesheetInput } from 'riplh'
+import type { ExistingPageState, PageAuditWrite } from './storage.js'
 import type {
   BotChallengeProvider,
-  PageAuditSummary,
+  CachedSiteAsset,
+  CachedSiteAssetBlob,
   PageSliceOutcome,
   SingleAuditRequest,
   SingleAuditResponse,
+  SliceAssetReference,
   SliceAuditRequest,
   SliceAuditResponse,
   SliceFetchPolicy,
+  SlicePageReuse,
   SlicePageTarget,
   WorkerEnv,
 } from './types.js'
@@ -17,6 +21,7 @@ import {
   extractPageSnapshot,
   finalizePageAudit,
   isHtmlContentType,
+  readCachePolicy,
 } from 'riplh'
 import {
   buildOriginRequestHeaders,
@@ -38,10 +43,26 @@ import {
 const MAX_HTML_BYTES = 2 * 1024 * 1024
 const MAX_ASSET_BYTES = 1024 * 1024
 const MAX_SITE_FILE_BYTES = 65_536
-const MAX_NEW_ASSETS_PER_SLICE = 24
+const MAX_ASSET_FETCHES_PER_SLICE = 24
 const MAX_INTERVAL_MS = 5_000
 const FETCH_TIMEOUT_MS = 10_000
+const SLICE_REUSE_VERSION = 1
 const decoder = new TextDecoder('utf-8', { fatal: false })
+const encoder = new TextEncoder()
+const AUDIT_HEADERS = [
+  'alt-svc',
+  'cache-control',
+  'content-encoding',
+  'content-security-policy',
+  'content-type',
+  'cross-origin-opener-policy',
+  'link',
+  'strict-transport-security',
+  'x-content-encoding-over-network',
+  'x-frame-options',
+  'x-original-content-encoding',
+  'x-robots-tag',
+]
 
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = ''
@@ -55,14 +76,16 @@ interface LimitedFetchOk {
   readonly status: number
   readonly finalUrl: string
   readonly headers: Record<string, string>
-  readonly bytes: Uint8Array
+  readonly bytes: Uint8Array<ArrayBuffer>
+  readonly truncated: boolean
   readonly transferBytes: number
   readonly ttfbMs: number
 }
 
 interface LimitedFetchNotModified {
   readonly _tag: 'NotModified'
-  readonly ttfbMs: number
+  readonly finalUrl: string
+  readonly headers: Record<string, string>
 }
 
 interface LimitedFetchNonHtml {
@@ -85,6 +108,8 @@ async function fetchLimited(
     maxBytes: number
     requireHtml?: boolean
     etag?: string | null
+    lastModified?: string
+    revalidate?: boolean
     range?: string
     policy?: SliceFetchPolicy
   },
@@ -96,6 +121,10 @@ async function fetchLimited(
     const extra: Record<string, string> = { accept: opts.accept }
     if (opts.etag)
       extra['if-none-match'] = opts.etag
+    else if (opts.lastModified)
+      extra['if-modified-since'] = opts.lastModified
+    if (opts.revalidate)
+      extra['cache-control'] = 'no-cache'
     if (opts.range)
       extra.range = opts.range
     const reqHeaders = buildOriginRequestHeaders(url, opts.policy, extra)
@@ -106,15 +135,14 @@ async function fetchLimited(
       signal: controller.signal,
     })
     const ttfbMs = performance.now() - t0
-    if (res.status === 304) {
-      await res.body?.cancel().catch(() => {})
-      return { _tag: 'NotModified', ttfbMs }
-    }
-
     const headers: Record<string, string> = {}
     res.headers.forEach((v, k) => {
       headers[k.toLowerCase()] = v
     })
+    if (res.status === 304) {
+      await res.body?.cancel().catch(() => {})
+      return { _tag: 'NotModified', finalUrl: res.url || url, headers }
+    }
 
     if (opts.requireHtml && !isHtmlContentType(headers['content-type'])) {
       await res.body?.cancel().catch(() => {})
@@ -134,7 +162,7 @@ async function fetchLimited(
           if (take > 0)
             chunks.push(value.subarray(0, take))
           total += value.byteLength
-          if (total >= opts.maxBytes) {
+          if (total > opts.maxBytes) {
             await reader.cancel().catch(() => {})
             break
           }
@@ -154,6 +182,7 @@ async function fetchLimited(
       finalUrl: res.url || url,
       headers,
       bytes: merged,
+      truncated: total > opts.maxBytes,
       transferBytes: cl > 0 ? cl : merged.byteLength,
       ttfbMs,
     }
@@ -181,6 +210,159 @@ function parseRetryAfterSeconds(value: string | undefined): number | null {
   return Number.isFinite(secs) && secs >= 0 ? secs : null
 }
 
+async function sha256(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
+  const hash = await crypto.subtle.digest('SHA-256', bytes)
+  return bytesToBase64(new Uint8Array(hash))
+}
+
+function effectiveOptions(options?: AuditOptions): AuditOptions {
+  return {
+    includeCss: options?.includeCss ?? true,
+    includeLayout: options?.includeLayout ?? true,
+    includeAgentic: options?.includeAgentic ?? true,
+    includeSemantic: options?.includeSemantic ?? false,
+    experimentalTbt: options?.experimentalTbt ?? false,
+    formFactor: options?.formFactor ?? 'mobile',
+    gatherMode: options?.gatherMode ?? 'navigation',
+    onlyCategories: options?.onlyCategories == null
+      ? null
+      : [...new Set(options.onlyCategories.map(category => category.toLowerCase()))].sort(),
+  }
+}
+
+function assetKey(ref: SliceAssetReference): string {
+  return `${ref.kind}:${ref.url}`
+}
+
+function collectAssets({ stylesheetUrls, scriptUrls, imageUrls }: ReturnType<typeof extractPageSnapshot>['manifest']): SliceAssetReference[] {
+  return [
+    ...stylesheetUrls.slice(0, 6).map(url => ({ url, kind: 'stylesheet' as const })),
+    ...scriptUrls.slice(0, 10).map(url => ({ url, kind: 'script' as const })),
+    ...imageUrls.slice(0, 10).map(url => ({ url, kind: 'image' as const })),
+  ]
+}
+
+type SiteFile = NonNullable<CachedSiteAssetBlob['robotsTxt']>
+
+function reusableSiteFile(file?: SiteFile): boolean {
+  const status = file?.status ?? 0
+  return !file?.errorMessage && ((status >= 200 && status < 300 && status !== 206) || status === 404 || status === 410)
+}
+
+function auditHeaderHashes(headers: Record<string, string>): Record<string, string> {
+  const hashes: Record<string, string> = {}
+  for (const name of AUDIT_HEADERS) {
+    const value = headers[name]
+    if (value !== undefined)
+      hashes[name] = fnv1aHex(value)
+  }
+  return hashes
+}
+
+function assetRevision(bodyHash: string, asset: CachedAssetSummary): string {
+  return fnv1aHex(JSON.stringify([
+    bodyHash,
+    asset.transferBytes,
+    asset.statusCode,
+    asset.cacheControl,
+    asset.expires,
+    asset.pragma,
+    asset.contentType,
+  ]))
+}
+
+async function fetchSliceAsset(
+  fetcher: typeof globalThis.fetch,
+  { url, kind }: SliceAssetReference,
+  prior: CachedSiteAsset | undefined,
+  origin: string,
+  now: () => number,
+  policy?: SliceFetchPolicy,
+): Promise<{ entry: CachedSiteAsset, cacheable: boolean } | null> {
+  const image = kind === 'image'
+  const result = await fetchLimited(fetcher, url, {
+    accept: image ? 'image/*,*/*;q=0.5' : '*/*',
+    maxBytes: image ? 4096 : MAX_ASSET_BYTES,
+    range: image ? 'bytes=0-4095' : undefined,
+    etag: prior?.etag,
+    lastModified: prior?.lastModified,
+    revalidate: true,
+    policy,
+  })
+
+  let asset: CachedAssetSummary
+  let stylesheetContent: string | undefined
+  let bodyHash: string
+  let headers: Record<string, string>
+  if (result._tag === 'NotModified' && prior && (prior.etag || prior.lastModified)) {
+    if (prior.finalUrl !== result.finalUrl || (prior.etag && result.headers.etag && prior.etag !== result.headers.etag))
+      return fetchSliceAsset(fetcher, { url, kind }, undefined, origin, now, policy)
+    headers = {
+      ...Object.fromEntries(Object.entries({
+        'cache-control': prior.asset.cacheControl,
+        'expires': prior.asset.expires,
+        'pragma': prior.asset.pragma,
+        'content-type': prior.asset.contentType,
+        'etag': prior.etag,
+        'last-modified': prior.lastModified,
+        'vary': prior.vary,
+      }).filter((pair): pair is [string, string] => pair[1] !== undefined)),
+      ...result.headers,
+    }
+    asset = {
+      ...prior.asset,
+      cacheControl: headers['cache-control'],
+      expires: headers.expires,
+      pragma: headers.pragma,
+      contentType: headers['content-type'],
+    }
+    stylesheetContent = prior.stylesheetContent
+    bodyHash = prior.bodyHash
+  }
+  else if (result._tag === 'Ok' && result.status >= 200 && result.status < 300 && (image || (result.status !== 206 && !result.truncated))) {
+    headers = result.headers
+    const content = image ? undefined : decoder.decode(result.bytes)
+    if (detectBotChallenge(result.status, content ?? '', headers))
+      return null
+    asset = analyzeAsset({
+      url,
+      kind,
+      transferBytes: result.transferBytes,
+      statusCode: result.status,
+      cacheControl: headers['cache-control'],
+      expires: headers.expires,
+      pragma: headers.pragma,
+      contentType: headers['content-type'],
+      isFirstParty: new URL(url).origin === origin,
+      ...(image
+        ? { headerBytesB64: bytesToBase64(result.bytes) }
+        : { content, decodedBytes: result.bytes.byteLength }),
+    })
+    stylesheetContent = kind === 'stylesheet' ? content : undefined
+    bodyHash = await sha256(result.bytes)
+  }
+  else {
+    return null
+  }
+
+  const observedAt = now()
+  const { cacheable, freshUntil } = readCachePolicy(headers, observedAt)
+  return {
+    cacheable,
+    entry: {
+      asset,
+      stylesheetContent,
+      finalUrl: result.finalUrl,
+      bodyHash,
+      revision: assetRevision(bodyHash, asset),
+      freshUntil: freshUntil > observedAt ? freshUntil : 0,
+      etag: headers.etag,
+      lastModified: headers['last-modified'],
+      vary: headers.vary,
+    },
+  }
+}
+
 export async function runSingleAudit(
   env: WorkerEnv,
   tenantId: string,
@@ -189,6 +371,7 @@ export async function runSingleAudit(
 ): Promise<SingleAuditResponse> {
   const fetcher = deps.fetcher ?? globalThis.fetch
   const now = deps.now ?? Date.now
+  const startedAt = now()
   const buildKey = req.buildKey || 'live'
   const parsedUrl = new URL(req.url)
   const siteKey = req.siteKey || parsedUrl.host
@@ -249,7 +432,7 @@ export async function runSingleAudit(
 
   let lhrR2Key: string | null = null
   if (req.storeLhr) {
-    lhrR2Key = `lhr/v1/${encodeURIComponent(tenantId)}/${encodeURIComponent(siteKey)}/${fnv1aHex(finalUrl)}-${now()}.json`
+    lhrR2Key = `lhr/v1/${encodeURIComponent(tenantId)}/${encodeURIComponent(siteKey)}/${fnv1aHex(finalUrl)}-${crypto.randomUUID()}.json`
     await env.CACHE.put(lhrR2Key, JSON.stringify(output.lhr), {
       httpMetadata: { contentType: 'application/json' },
     })
@@ -272,7 +455,7 @@ export async function runSingleAudit(
   })
 
   if (req.store)
-    await upsertChangedPageAudits(env.DB, [summary])
+    await upsertChangedPageAudits(env.DB, [{ summary, reuse: null, startedAt }])
 
   return {
     summary,
@@ -293,8 +476,10 @@ export async function runSliceAudit(
   const now = deps.now ?? Date.now
   const wait = deps.wait ?? defaultWait
   const tStart = performance.now()
+  const startedAt = now()
 
   const buildKey = req.buildKey || 'default'
+  const options = effectiveOptions(req.options)
   const targets: SlicePageTarget[] = req.pages
     .slice(0, 25)
     .map(p => (typeof p === 'string' ? { url: p } : p))
@@ -304,7 +489,6 @@ export async function runSliceAudit(
     ? { ...req.fetchPolicy, ...(explicitOrigin ? { origin: explicitOrigin } : {}) }
     : undefined
   const intervalMs = Math.min(MAX_INTERVAL_MS, Math.max(0, Math.round(resolvedPolicy?.intervalMs ?? 0)))
-
   const outcomes: PageSliceOutcome[] = []
   const validTargets: Array<{ target: SlicePageTarget, pageKey: string }> = []
 
@@ -323,107 +507,126 @@ export async function runSliceAudit(
   }
 
   const origin = explicitOrigin || (validTargets[0] ? new URL(validTargets[0].target.url).origin : '')
-
-  // Load existing page states (1 batched D1 read) + single site asset blob (1 R2 GET) in parallel!
-  const [existingStates, siteCache] = await Promise.all([
+  const assetContext = await sha256(encoder.encode(JSON.stringify([
+    SLICE_REUSE_VERSION,
+    env.RIPLH_WORKER_VERSION?.id,
+    origin,
+    resolvedPolicy?.origin,
+    Object.entries(buildOriginRequestHeaders(resolvedPolicy?.origin || origin, resolvedPolicy))
+      .sort(([a], [b]) => a.localeCompare(b)),
+  ])))
+  const [existingStates, { blob: siteCache, etag: siteCacheEtag }] = await Promise.all([
     loadExistingPageStates(env.DB, tenantId, req.siteKey, validTargets.map(v => v.pageKey)),
-    loadSiteAssetCache(env.CACHE, tenantId, req.siteKey, buildKey),
+    loadSiteAssetCache(env.CACHE, tenantId, req.siteKey, buildKey, assetContext),
   ])
 
   let siteCacheDirty = false
-  let assetRefsTotal = 0
-  let assetCacheHits = 0
   let assetFetches = 0
   let r2Writes = 0
 
-  // Ensure robots.txt + llms.txt are fetched at most ONCE per site build
-  if (origin && (!siteCache.robotsTxt || !siteCache.llmsTxt)) {
-    const fetchSiteFile = async (path: string) => {
-      const r = await fetchLimited(fetcher, `${origin}${path}`, {
-        accept: 'text/plain,*/*;q=0.5',
-        maxBytes: MAX_SITE_FILE_BYTES,
-        policy: resolvedPolicy,
-      })
-      if (r._tag !== 'Ok')
-        return { status: 0, errorMessage: r._tag === 'Err' ? r.message : r._tag }
-      return { status: r.status, content: decoder.decode(r.bytes) }
+  const getSiteFile = async (path: string, cached?: SiteFile): Promise<SiteFile | undefined> => {
+    if (!origin || cached)
+      return cached
+    const result = await fetchLimited(fetcher, `${origin}${path}`, {
+      accept: 'text/plain,*/*;q=0.5',
+      maxBytes: MAX_SITE_FILE_BYTES,
+      policy: resolvedPolicy,
+    })
+    if (result._tag !== 'Ok')
+      return { status: 0, errorMessage: result._tag === 'Err' ? result.message : result._tag }
+    const content = decoder.decode(result.bytes)
+    return {
+      status: result.status,
+      content,
+      errorMessage: result.truncated ? 'Response exceeded size limit' : detectBotChallenge(result.status, content, result.headers) ?? undefined,
     }
-    const [robots, llms] = await Promise.all([
-      siteCache.robotsTxt ? Promise.resolve(siteCache.robotsTxt) : fetchSiteFile('/robots.txt'),
-      siteCache.llmsTxt ? Promise.resolve(siteCache.llmsTxt) : fetchSiteFile('/llms.txt'),
-    ])
-    siteCache.robotsTxt = robots
-    siteCache.llmsTxt = llms
+  }
+  const [robotsTxt, llmsTxt] = await Promise.all([
+    getSiteFile('/robots.txt', siteCache.robotsTxt),
+    getSiteFile('/llms.txt', siteCache.llmsTxt),
+  ])
+  if (!siteCache.robotsTxt && robotsTxt && reusableSiteFile(robotsTxt)) {
+    siteCache.robotsTxt = robotsTxt
+    siteCacheDirty = true
+  }
+  if (!siteCache.llmsTxt && llmsTxt && reusableSiteFile(llmsTxt)) {
+    siteCache.llmsTxt = llmsTxt
     siteCacheDirty = true
   }
 
-  interface FetchedPageItem {
+  const siteFilesComplete = reusableSiteFile(robotsTxt) && reusableSiteFile(llmsTxt)
+  const context = fnv1aHex(JSON.stringify([
+    buildKey,
+    assetContext,
+    options,
+    [req.crux?.lcpMs, req.crux?.fcpMs, req.crux?.cls, req.crux?.inpMs],
+    robotsTxt,
+    llmsTxt,
+  ]))
+
+  type HtmlInput = PageSnapshotInput & { finalUrl: string, statusCode: number, headers: Record<string, string>, htmlTransferBytes: number }
+  interface PageCandidate {
     target: SlicePageTarget
     pageKey: string
-    html: string
+    prior?: ExistingPageState
+    input?: HtmlInput
     contentHash: string
-    finalUrl: string
-    status: number
-    headers: Record<string, string>
-    transferBytes: number
-    ttfbMs: number
-    manifest: { stylesheetUrls: string[], scriptUrls: string[], imageUrls: string[] }
+    source: SlicePageReuse['source']
+    complete: boolean
+    assets: SliceAssetReference[]
+    unchanged?: 'http-304' | 'content-hash'
   }
 
-  const fetchedPages: FetchedPageItem[] = []
+  const fetchedPages: PageCandidate[] = []
   const originStatuses: number[] = []
   let detectedChallenge: BotChallengeProvider | undefined
   let consecutiveRateLimits = 0
   let abortReason: string | null = null
   let abortedRemaining = 0
 
-  // Phase 1: Fetch HTML (paced when intervalMs > 0, else concurrency 3) with challenge fast-abort
-  const fetchOne = async ({ target, pageKey }: { target: SlicePageTarget, pageKey: string }): Promise<boolean> => {
+  function recordPage(
+    target: SlicePageTarget,
+    pageKey: string,
+    prior: ExistingPageState | undefined,
+    input: HtmlInput,
+    source: SlicePageReuse['source'],
+    complete: boolean,
+  ): PageCandidate {
+    const contentHash = fnv1aHex(input.html)
+    const reuse = prior?.reuse
+    const sameHtml = complete && reuse && prior.content_hash === contentHash
+      && reuse.source === source
+      && prior.final_url === input.finalUrl
+      && prior.status_code === input.statusCode
+      && reuse.transferBytes === input.htmlTransferBytes
+      && JSON.stringify(reuse.headerHashes) === JSON.stringify(auditHeaderHashes(input.headers))
+    const assets = sameHtml
+      ? reuse.dependencies
+      : collectAssets(extractPageSnapshot({
+          ...input,
+          options: { ...options, includeCss: false, includeLayout: false },
+        }).manifest)
+    return {
+      target,
+      pageKey,
+      prior,
+      input,
+      contentHash,
+      source,
+      complete,
+      assets,
+      unchanged: sameHtml && prior.etag === (input.headers.etag ?? null) ? 'content-hash' : undefined,
+    }
+  }
+
+  async function fetchPage(target: SlicePageTarget, pageKey: string, prior?: ExistingPageState, etag?: string | null): Promise<PageCandidate | undefined> {
     if (abortReason) {
       abortedRemaining++
       outcomes.push({ _tag: 'Skipped', url: target.url, reason: abortReason })
-      return false
+      return
     }
 
-    const prior = existingStates.get(pageKey)
-
-    if (target.html != null) {
-      const html = target.html
-      const contentHash = fnv1aHex(html)
-      const knownContentHash = target.contentHash ?? prior?.content_hash
-      if (knownContentHash && knownContentHash === contentHash && prior) {
-        outcomes.push({ _tag: 'Unchanged', url: target.url, pageKey, reason: 'content-hash' })
-        return false
-      }
-      const headers: Record<string, string> = { 'content-type': 'text/html; charset=utf-8' }
-      const probe = extractPageSnapshot({
-        url: target.url,
-        finalUrl: target.url,
-        html,
-        statusCode: 200,
-        headers,
-        ttfbMs: 0,
-        serverResponseMs: 0,
-        htmlTransferBytes: html.length,
-        options: { ...req.options, includeCss: false, includeLayout: false },
-      })
-      fetchedPages.push({
-        target,
-        pageKey,
-        html,
-        contentHash,
-        finalUrl: target.url,
-        status: 200,
-        headers,
-        transferBytes: html.length,
-        ttfbMs: 0,
-        manifest: probe.manifest,
-      })
-      return false
-    }
-
-    const etag = target.etag ?? prior?.etag ?? null
-    const r = await fetchLimited(fetcher, target.url, {
+    const result = await fetchLimited(fetcher, target.url, {
       accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
       maxBytes: MAX_HTML_BYTES,
       requireHtml: true,
@@ -431,74 +634,111 @@ export async function runSliceAudit(
       policy: resolvedPolicy,
     })
 
-    if (r._tag === 'NotModified') {
+    if (result._tag === 'NotModified') {
       originStatuses.push(304)
       consecutiveRateLimits = 0
-      outcomes.push({ _tag: 'Unchanged', url: target.url, pageKey, reason: 'http-304' })
-      return true
-    }
-    if (r._tag === 'NonHtml') {
-      outcomes.push({ _tag: 'Skipped', url: target.url, reason: `non-html-content-type:${r.contentType}` })
-      return true
-    }
-    if (r._tag === 'Err') {
-      outcomes.push({ _tag: 'Failed', url: target.url, error: r.message })
-      return true
+      const reuse = prior?.reuse
+      if (!etag || !reuse) {
+        outcomes.push({ _tag: 'Failed', url: target.url, error: 'Origin returned HTTP 304 without a stored page validator' })
+        return
+      }
+      if (
+        result.finalUrl !== prior.final_url
+        || (result.headers.etag && result.headers.etag !== etag)
+        || Object.entries(auditHeaderHashes(result.headers)).some(([name, hash]) => reuse.headerHashes[name] !== hash)
+      ) {
+        if (intervalMs > 0)
+          await wait(intervalMs)
+        return fetchPage(target, pageKey, prior)
+      }
+      return {
+        target,
+        pageKey,
+        prior,
+        contentHash: prior.content_hash,
+        source: 'http',
+        complete: true,
+        assets: reuse.dependencies,
+        unchanged: 'http-304',
+      }
     }
 
-    originStatuses.push(r.status)
-    const html = decoder.decode(r.bytes)
-    const challenge = detectBotChallenge(r.status, html, r.headers)
+    if (result._tag === 'NonHtml') {
+      outcomes.push({ _tag: 'Skipped', url: target.url, reason: `non-html-content-type:${result.contentType}` })
+      return
+    }
+    if (result._tag === 'Err') {
+      outcomes.push({ _tag: 'Failed', url: target.url, error: result.message })
+      return
+    }
+
+    originStatuses.push(result.status)
+    const html = decoder.decode(result.bytes)
+    const challenge = detectBotChallenge(result.status, html, result.headers)
     if (challenge) {
       detectedChallenge ??= challenge
       abortReason = `aborted:bot-challenge:${challenge}`
       outcomes.push({ _tag: 'Skipped', url: target.url, reason: `bot-challenge:${challenge}` })
-      return true
+      return
     }
-    if (r.status === 429) {
+    if (result.status === 429) {
       consecutiveRateLimits++
-      const retryAfter = parseRetryAfterSeconds(r.headers['retry-after'])
+      const retryAfter = parseRetryAfterSeconds(result.headers['retry-after'])
       if (consecutiveRateLimits >= 2 || (retryAfter != null && retryAfter >= 30))
         abortReason = 'aborted:rate-limited:429'
       outcomes.push({ _tag: 'Skipped', url: target.url, reason: 'http-429' })
-      return true
+      return
     }
     consecutiveRateLimits = 0
-    if (r.status >= 400) {
-      outcomes.push({ _tag: 'Skipped', url: target.url, reason: `http-${r.status}` })
-      return true
+    if (result.status >= 400) {
+      outcomes.push({ _tag: 'Skipped', url: target.url, reason: `http-${result.status}` })
+      return
     }
 
-    const contentHash = fnv1aHex(html)
-    const knownContentHash = target.contentHash ?? prior?.content_hash
-    if (knownContentHash && knownContentHash === contentHash && prior) {
-      outcomes.push({ _tag: 'Unchanged', url: target.url, pageKey, reason: 'content-hash' })
-      return true
-    }
-
-    const probe = extractPageSnapshot({
+    return recordPage(target, pageKey, prior, {
       url: target.url,
-      finalUrl: r.finalUrl,
+      finalUrl: result.finalUrl,
       html,
-      statusCode: r.status,
-      headers: r.headers,
-      ttfbMs: r.ttfbMs,
-      serverResponseMs: r.ttfbMs,
-      htmlTransferBytes: r.transferBytes,
-      options: { ...req.options, includeCss: false, includeLayout: false },
-    })
-    fetchedPages.push({
-      target,
-      pageKey,
-      html,
-      contentHash,
-      finalUrl: r.finalUrl,
-      status: r.status,
-      headers: r.headers,
-      transferBytes: r.transferBytes,
-      ttfbMs: r.ttfbMs,
-      manifest: probe.manifest,
-    })
+      statusCode: result.status,
+      headers: result.headers,
+      htmlTransferBytes: result.transferBytes,
+      ttfbMs: result.ttfbMs,
+      serverResponseMs: result.ttfbMs,
+    }, 'http', !result.truncated && result.status !== 206)
+  }
+
+  async function fetchOne({ target, pageKey }: typeof validTargets[number]): Promise<boolean> {
+    const prior = existingStates.get(pageKey)
+    const compatible = siteFilesComplete && prior?.url === target.url && prior.reuse?.context === context
+      && (!req.storeLhr || prior.lhr_r2_key)
+      ? prior
+      : undefined
+    if (target.html != null) {
+      if (abortReason) {
+        abortedRemaining++
+        outcomes.push({ _tag: 'Skipped', url: target.url, reason: abortReason })
+        return false
+      }
+      fetchedPages.push(recordPage(target, pageKey, compatible, {
+        url: target.url,
+        finalUrl: target.url,
+        html: target.html,
+        statusCode: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+        htmlTransferBytes: target.html.length,
+        ttfbMs: 0,
+        serverResponseMs: 0,
+      }, 'supplied', true))
+      return false
+    }
+    const etag = compatible?.reuse?.source === 'http'
+      && (target.etag == null || target.etag === compatible.etag)
+      && (target.contentHash == null || target.contentHash === compatible.content_hash)
+      ? compatible.etag
+      : null
+    const page = await fetchPage(target, pageKey, compatible, etag)
+    if (page)
+      fetchedPages.push(page)
     return true
   }
 
@@ -507,8 +747,7 @@ export async function runSliceAudit(
     for (const item of validTargets) {
       if (fetchedAny && !abortReason && item.target.html == null)
         await wait(intervalMs)
-      const didFetch = await fetchOne(item)
-      if (didFetch)
+      if (await fetchOne(item))
         fetchedAny = true
     }
   }
@@ -517,119 +756,143 @@ export async function runSliceAudit(
       await Promise.all(validTargets.slice(i, i + 3).map(fetchOne))
   }
 
-  // Phase 2: Deduplicate CSS, JS, and image assets across the entire slice + R2 site cache
-  const missing: Array<{ url: string, kind: 'stylesheet' | 'script' | 'image' }> = []
-  const seenMissing = new Set<string>()
-  for (const fp of fetchedPages) {
-    const lists: Array<readonly ['stylesheet' | 'script' | 'image', string[]]> = [
-      ['stylesheet', fp.manifest.stylesheetUrls.slice(0, 6)],
-      ['script', fp.manifest.scriptUrls.slice(0, 10)],
-      ['image', fp.manifest.imageUrls.slice(0, 10)],
-    ]
-    for (const [kind, urls] of lists) {
-      for (const u of urls) {
-        assetRefsTotal++
-        if (Object.hasOwn(siteCache.assets, u)) {
-          assetCacheHits++
+  // A cached asset value only counts as evidence if it was fresh or validated in this slice.
+  const resolvedAssets = new Map<string, CachedSiteAsset | null>()
+  const warmAssets = new Set<string>()
+  const fetchAsset: typeof fetch = (input, init) => {
+    if (assetFetches >= MAX_ASSET_FETCHES_PER_SLICE)
+      throw new Error('Asset fetch limit reached')
+    assetFetches++
+    return fetcher(input, init)
+  }
+  async function resolveAssets(pages: PageCandidate[]): Promise<void> {
+    const missing = new Map<string, SliceAssetReference>()
+    const stale = new Map<string, SliceAssetReference>()
+    for (const { assets } of pages) {
+      for (const ref of assets) {
+        const key = assetKey(ref)
+        if (resolvedAssets.has(key))
+          continue
+        const entry = siteCache.assets[key]
+        if (entry && entry.freshUntil > now()) {
+          resolvedAssets.set(key, entry)
+          warmAssets.add(key)
         }
-        else if (!seenMissing.has(u)) {
-          seenMissing.add(u)
-          missing.push({ url: u, kind })
+        else {
+          const pending = entry ? stale : missing
+          pending.set(key, ref)
         }
       }
     }
+
+    const requests = [...missing, ...stale].slice(0, MAX_ASSET_FETCHES_PER_SLICE - assetFetches)
+    for (let i = 0; i < requests.length; i += 6) {
+      await Promise.all(requests.slice(i, i + 6).map(async ([key, ref]) => {
+        const prior = siteCache.assets[key]
+        const result = await fetchSliceAsset(fetchAsset, ref, prior, origin, now, resolvedPolicy)
+        resolvedAssets.set(key, result?.entry ?? null)
+        if (!result)
+          return
+        const { entry } = result
+        if (!result.cacheable) {
+          if (prior) {
+            delete siteCache.assets[key]
+            siteCacheDirty = true
+          }
+        }
+        else if (
+          !prior
+          || prior.revision !== entry.revision
+          || prior.freshUntil !== entry.freshUntil
+          || prior.etag !== entry.etag
+          || prior.lastModified !== entry.lastModified
+          || prior.vary !== entry.vary
+          || prior.finalUrl !== entry.finalUrl
+        ) {
+          delete siteCache.assets[key]
+          siteCache.assets[key] = entry
+          siteCacheDirty = true
+        }
+      }))
+    }
   }
 
-  const toFetch = missing.slice(0, MAX_NEW_ASSETS_PER_SLICE)
-  for (let i = 0; i < toFetch.length; i += 6) {
-    await Promise.all(toFetch.slice(i, i + 6).map(async ({ url, kind }) => {
-      assetFetches++
-      siteCacheDirty = true
-      const r = kind === 'image'
-        ? await fetchLimited(fetcher, url, { accept: 'image/*,*/*;q=0.5', maxBytes: 4096, range: 'bytes=0-4095', policy: resolvedPolicy })
-        : await fetchLimited(fetcher, url, { accept: '*/*', maxBytes: MAX_ASSET_BYTES, policy: resolvedPolicy })
-      if (r._tag !== 'Ok' || r.status >= 400) {
-        siteCache.assets[url] = null
-        return
-      }
-      const isFirstParty = origin ? new URL(url).origin === origin : false
-      let stylesheetContent: string | undefined
-      const baseInput = {
-        url,
-        kind,
-        transferBytes: r.transferBytes,
-        statusCode: r.status,
-        cacheControl: r.headers['cache-control'],
-        expires: r.headers.expires,
-        pragma: r.headers.pragma,
-        contentType: r.headers['content-type'],
-        isFirstParty,
-      }
-      const asset = kind === 'image'
-        ? analyzeAsset({ ...baseInput, headerBytesB64: bytesToBase64(r.bytes) })
-        : (() => {
-            const text = decoder.decode(r.bytes)
-            if (kind === 'stylesheet')
-              stylesheetContent = text
-            return analyzeAsset({ ...baseInput, content: text, decodedBytes: r.bytes.byteLength })
-          })()
-      siteCache.assets[url] = { asset, stylesheetContent, transferBytes: r.transferBytes }
-    }))
+  function dependenciesMatch(page: PageCandidate): boolean {
+    return page.prior?.reuse?.dependencies.every(ref => resolvedAssets.get(assetKey(ref))?.revision === ref.revision) ?? false
   }
 
-  // Phase 3: Full CSS + layout snapshot + finalize per page, skipping D1 writes when auditHash matches!
-  const toPersist: PageAuditSummary[] = []
-  for (const fp of fetchedPages) {
+  await resolveAssets(fetchedPages)
+  const pages: PageCandidate[] = []
+  const refetched: PageCandidate[] = []
+  for (const page of fetchedPages) {
+    if (page.input || dependenciesMatch(page)) {
+      pages.push(page)
+      continue
+    }
+    // A 304 proves nothing about referenced assets. Fetch the body only if a dependency changed or could not be verified.
+    if (intervalMs > 0 && !abortReason)
+      await wait(intervalMs)
+    const full = await fetchPage(page.target, page.pageKey, page.prior)
+    if (full) {
+      refetched.push(full)
+      pages.push(full)
+    }
+  }
+  await resolveAssets(refetched)
+
+  let assetRefsTotal = 0
+  let assetCacheHits = 0
+  const toPersist: PageAuditWrite[] = []
+  const auditedOutcomes: number[] = []
+  for (const page of pages) {
+    assetRefsTotal += page.assets.length
+    assetCacheHits += page.assets.filter(ref => warmAssets.has(assetKey(ref))).length
+
+    const validDependencies = dependenciesMatch(page)
+    if (page.unchanged && validDependencies) {
+      outcomes.push({ _tag: 'Unchanged', url: page.target.url, pageKey: page.pageKey, reason: page.unchanged })
+      continue
+    }
+    const input = page.input
+    if (!input) {
+      outcomes.push({ _tag: 'Failed', url: page.target.url, error: 'No HTML available for invalidated audit' })
+      continue
+    }
+
     const warmStylesheets: StylesheetInput[] = []
     const cachedAssets: CachedAssetSummary[] = []
-
-    for (const u of fp.manifest.stylesheetUrls.slice(0, 6)) {
-      const entry = siteCache.assets[u]
+    const dependencies: SlicePageReuse['dependencies'] = []
+    for (const { kind, url } of page.assets) {
+      const entry = resolvedAssets.get(assetKey({ kind, url }))
       if (entry) {
+        dependencies.push({ kind, url, revision: entry.revision })
         cachedAssets.push(entry.asset)
-        if (entry.stylesheetContent)
-          warmStylesheets.push({ href: u, content: entry.stylesheetContent, transferBytes: entry.transferBytes })
+        if (kind === 'stylesheet' && entry.stylesheetContent !== undefined)
+          warmStylesheets.push({ href: url, content: entry.stylesheetContent, transferBytes: entry.asset.transferBytes })
       }
-    }
-    for (const u of fp.manifest.scriptUrls.slice(0, 10)) {
-      const entry = siteCache.assets[u]
-      if (entry)
-        cachedAssets.push(entry.asset)
-    }
-    for (const u of fp.manifest.imageUrls.slice(0, 10)) {
-      const entry = siteCache.assets[u]
-      if (entry)
-        cachedAssets.push(entry.asset)
     }
 
     const t0 = performance.now()
     const snap = extractPageSnapshot({
-      url: fp.target.url,
-      finalUrl: fp.finalUrl,
-      html: fp.html,
-      statusCode: fp.status,
-      headers: fp.headers,
-      ttfbMs: fp.ttfbMs,
-      serverResponseMs: fp.ttfbMs,
-      htmlTransferBytes: fp.transferBytes,
+      ...input,
       fetchTime: new Date(now()).toISOString(),
       warmStylesheets,
       cachedAssets,
       crux: req.crux,
-      options: req.options,
+      options,
     })
     const full = finalizePageAudit({
       snapshot: snap,
       cachedAssets,
-      robotsTxt: siteCache.robotsTxt,
-      llmsTxt: siteCache.llmsTxt,
+      robotsTxt,
+      llmsTxt,
       crux: req.crux,
     })
     const wasmMs = performance.now() - t0
 
     let lhrR2Key: string | null = null
     if (req.storeLhr) {
-      lhrR2Key = `lhr/v1/${encodeURIComponent(tenantId)}/${encodeURIComponent(req.siteKey)}/${fnv1aHex(fp.finalUrl)}-${now()}.json`
+      lhrR2Key = `lhr/v1/${encodeURIComponent(tenantId)}/${encodeURIComponent(req.siteKey)}/${fnv1aHex(input.finalUrl)}-${crypto.randomUUID()}.json`
       await env.CACHE.put(lhrR2Key, JSON.stringify(full.lhr), {
         httpMetadata: { contentType: 'application/json' },
       })
@@ -639,11 +902,11 @@ export async function runSliceAudit(
     const summary = projectAuditSummary({
       tenantId,
       siteKey: req.siteKey,
-      url: fp.target.url,
-      finalUrl: fp.finalUrl,
-      statusCode: fp.status,
-      etag: fp.headers.etag ?? null,
-      contentHash: fp.contentHash,
+      url: page.target.url,
+      finalUrl: input.finalUrl,
+      statusCode: input.statusCode,
+      etag: input.headers.etag ?? null,
+      contentHash: page.contentHash,
       buildKey,
       output: full,
       crux: req.crux,
@@ -651,24 +914,41 @@ export async function runSliceAudit(
       wasmMs,
       nowMs: now(),
     })
-
-    const prior = existingStates.get(summary.pageKey)
-    if (prior && prior.audit_hash === summary.auditHash) {
-      outcomes.push({ _tag: 'Unchanged', url: fp.target.url, pageKey: summary.pageKey, reason: 'audit-hash' })
+    const reuse: SlicePageReuse | null = page.complete && siteFilesComplete && dependencies.length === page.assets.length
+      ? {
+          context,
+          source: page.source,
+          headerHashes: auditHeaderHashes(input.headers),
+          transferBytes: input.htmlTransferBytes,
+          dependencies,
+        }
+      : null
+    const sameAudit = reuse && page.prior?.audit_hash === summary.auditHash
+      && JSON.stringify(page.prior.reuse?.dependencies) === JSON.stringify(dependencies)
+    toPersist.push({ summary, reuse, startedAt })
+    if (sameAudit) {
+      outcomes.push({ _tag: 'Unchanged', url: page.target.url, pageKey: summary.pageKey, reason: 'audit-hash' })
     }
     else {
-      toPersist.push(summary)
+      auditedOutcomes[toPersist.length - 1] = outcomes.length
       outcomes.push({ _tag: 'Audited', summary, written: true })
     }
   }
 
-  // Persist changed rows in 1 batched D1 write + save single R2 site cache blob only if dirty!
-  const [d1Writes] = await Promise.all([
+  const [written] = await Promise.all([
     upsertChangedPageAudits(env.DB, toPersist),
     siteCacheDirty
-      ? saveSiteAssetCache(env.CACHE, tenantId, siteCache).then(() => { r2Writes++ })
+      ? saveSiteAssetCache(env.CACHE, tenantId, siteCache, siteCacheEtag).then((stored) => { r2Writes += Number(stored) })
       : Promise.resolve(),
   ])
+  for (const [writeIndex, outcomeIndex] of auditedOutcomes.entries()) {
+    if (outcomeIndex !== undefined && !written[writeIndex]) {
+      const outcome = outcomes[outcomeIndex]!
+      if (outcome._tag === 'Audited')
+        outcomes[outcomeIndex] = { ...outcome, written: false }
+    }
+  }
+  const d1Writes = written.filter(Boolean).length
 
   const pagesAudited = outcomes.filter(o => o._tag === 'Audited').length
   const pagesUnchanged = outcomes.filter(o => o._tag === 'Unchanged').length
