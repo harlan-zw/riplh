@@ -36,3 +36,10 @@ discrepancy, unexpected browser result, or missing evidence fails CI.
 If a known difference shrinks, the report marks the improvement. Remove its
 resolved outcome or IDs from [the baseline](./a11y-baseline.json) when landing
 the fix so subsequent runs guard the improvement.
+
+The hydrated fixture's `label` and `button-name` rows require exact matches.
+The engine recognizes unconditional inline `DOMContentLoaded` listeners that
+set or remove literal `for` and `aria-label` attributes on existing IDs. It
+keeps source order and falls back to the original markup when competing scripts,
+script policies, ambiguous IDs, or the analysis budget make the edits uncertain.
+The Node and workerd tests both check the failing IDs on this fixture.

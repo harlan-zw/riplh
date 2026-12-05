@@ -1,5 +1,7 @@
+import type { FullAuditOutput } from 'riplh'
 import { SELF } from 'cloudflare:test'
 import { describe, expect, it } from 'vitest'
+import { expectHydratedSettingsFailures, hydratedSettingsHtml } from '../../../../packages/riplh/test/fixtures/hydrated-settings.js'
 import { expectedManifest, manifestInput } from '../../../../packages/riplh/test/fixtures/manifest.js'
 
 const HTML = '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Worker Test</title><meta name="description" content="Edge audit test."></head><body><main><h1>Hello Workers</h1></main></body></html>'
@@ -45,5 +47,15 @@ describe('riplh package in Cloudflare Workers (workerd)', () => {
     expect(data.lhr.audits['robots-txt']?.score).toBe(1)
     expect(data.lhr.audits['cumulative-layout-shift']?.score).toBe(1)
     expect(data.lhr.audits['interaction-to-next-paint']?.score).toBeGreaterThanOrEqual(0.95)
+  })
+
+  it('reports the exact failing controls after DOMContentLoaded through snapshot and finalization', async () => {
+    const res = await SELF.fetch('http://localhost/two-phase', {
+      method: 'POST',
+      body: hydratedSettingsHtml,
+    })
+    expect(res.status).toBe(200)
+    const { lhr } = await res.json() as FullAuditOutput
+    expectHydratedSettingsFailures(lhr.audits)
   })
 })

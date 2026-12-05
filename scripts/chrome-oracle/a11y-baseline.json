@@ -1,15 +1,5 @@
 {
   "hydrated-settings": {
-    "button-name": {
-      "riplhOutcome": "fail",
-      "missingNodes": ["action-secondary"],
-      "unexpectedNodes": ["action-primary"]
-    },
-    "label": {
-      "riplhOutcome": "pass",
-      "missingNodes": ["email-input"],
-      "unexpectedNodes": []
-    },
     "color-contrast": {
       "riplhOutcome": "fail",
       "missingNodes": [],

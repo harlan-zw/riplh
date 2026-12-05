@@ -114,6 +114,16 @@ impl ElementData {
     self.attr(name).is_some()
   }
 
+  fn set_attr(&mut self, key: &str, value: String) {
+    for (name, current) in &mut self.attrs {
+      if name.eq_ignore_ascii_case(key) {
+        *current = value;
+        return;
+      }
+    }
+    self.attrs.push((key.to_ascii_lowercase(), value));
+  }
+
   pub(crate) fn has_link_rel(&self, relation: &str) -> bool {
     self.attr("rel").is_some_and(|rel| rel.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case(relation)))
   }
@@ -824,16 +834,6 @@ impl Document {
       }
     }
 
-    fn set_attr_mut(el: &mut ElementData, key: &str, val: String) {
-      for (k, v) in &mut el.attrs {
-        if k.eq_ignore_ascii_case(key) {
-          *v = val;
-          return;
-        }
-      }
-      el.attrs.push((key.to_ascii_lowercase(), val));
-    }
-
     for m in mutations {
       match m {
         DomMutation::AddClass(target, cls) => {
@@ -847,7 +847,7 @@ impl Document {
                 .collect();
               if !classes.iter().any(|c| c == cls) {
                 classes.push(cls.clone());
-                set_attr_mut(el, "class", classes.join(" "));
+                el.set_attr("class", classes.join(" "));
               }
             }
         }
@@ -861,19 +861,19 @@ impl Document {
                 .filter(|&c| c != cls)
                 .map(|s| s.to_string())
                 .collect();
-              set_attr_mut(el, "class", classes.join(" "));
+              el.set_attr("class", classes.join(" "));
             }
         }
         DomMutation::SetClassName(target, cls) => {
           if let Some(nid) = resolve(self, target)
             && let NodeKind::Element(el) = &mut self.nodes[nid].kind {
-              set_attr_mut(el, "class", cls.clone());
+              el.set_attr("class", cls.clone());
             }
         }
         DomMutation::SetAttr(target, k, v) => {
           if let Some(nid) = resolve(self, target)
             && let NodeKind::Element(el) = &mut self.nodes[nid].kind {
-              set_attr_mut(el, k, v.clone());
+              el.set_attr(k, v.clone());
             }
         }
         DomMutation::InsertHtml { target, position, html } => {
@@ -896,6 +896,62 @@ impl Document {
           for fr in frag_roots {
             self.graft_subtree(&frag, fr, parent_id);
           }
+        }
+      }
+    }
+  }
+
+  /// Apply supported accessibility attribute edits in callback order.
+  #[cfg(feature = "js-ast")]
+  pub(crate) fn apply_dom_ready_edits(
+    &mut self,
+    handlers: &[Vec<crate::js_eval::dom_ready::AttrEdit>],
+  ) {
+    if handlers.is_empty() || self.html_truncated || self.dom_truncated {
+      return;
+    }
+
+    // Resolve every reachable edit first so ambiguous targets leave the DOM untouched.
+    let mut resolved = Vec::new();
+    for handler in handlers {
+      for edit in handler {
+        if !matches!(edit.name, "aria-label" | "for") {
+          return;
+        }
+        let mut target = None;
+        for &node_id in self.id_map.get(&edit.id).into_iter().flatten() {
+          let Some(el) = self.element(node_id) else {
+            return;
+          };
+          if el.id() != Some(edit.id.as_str()) {
+            return;
+          }
+          // Document-level lookups cannot reach template contents or shadow trees.
+          if el.is_declarative_shadow_template()
+            || self
+              .ancestors(node_id)
+              .any(|id| self.element(id).is_some_and(|el| matches!(el.tag.as_str(), "template" | "noscript")))
+          {
+            continue;
+          }
+          if target.replace(node_id).is_some() {
+            return;
+          }
+        }
+        let Some(node_id) = target else {
+          break;
+        };
+        resolved.push((node_id, edit));
+      }
+    }
+
+    for (node_id, edit) in resolved {
+      if let NodeKind::Element(el) = &mut self.nodes[node_id].kind {
+        if let Some(value) = &edit.value {
+          el.set_attr(edit.name, value.clone());
+        } else {
+          el.attrs
+            .retain(|(name, _)| !name.eq_ignore_ascii_case(edit.name));
         }
       }
     }
@@ -1382,4 +1438,53 @@ pub fn collapse_whitespace(s: &str) -> String {
     out.pop();
   }
   out
+}
+
+#[cfg(all(test, feature = "js-ast"))]
+mod tests {
+  use super::Document;
+  use crate::js_eval::dom_ready::AttrEdit;
+
+  fn label(id: &str, value: &str) -> AttrEdit {
+    AttrEdit {
+      id: id.to_owned(),
+      name: "aria-label",
+      value: Some(value.to_owned()),
+    }
+  }
+
+  #[test]
+  fn dom_ready_duplicate_id_discards_projection() {
+    let mut doc = Document::parse(
+      r#"<button id="unique"></button><span id="duplicate"></span><span id="duplicate"></span>"#,
+    );
+
+    doc.apply_dom_ready_edits(&[
+      vec![label("unique", "first")],
+      vec![label("duplicate", "ambiguous")],
+      vec![label("unique", "last")],
+    ]);
+
+    let button = doc.element(doc.id_map["unique"][0]).unwrap();
+    assert_eq!(button.attr("aria-label"), None);
+  }
+
+  #[test]
+  fn dom_ready_missing_id_stops_only_current_callback() {
+    let mut doc = Document::parse(r#"<button id="first"></button><button id="second"></button>"#);
+
+    doc.apply_dom_ready_edits(&[
+      vec![
+        label("first", "prefix"),
+        label("missing", "absent"),
+        label("first", "skipped"),
+      ],
+      vec![label("second", "next callback")],
+    ]);
+
+    let first = doc.element(doc.id_map["first"][0]).unwrap();
+    let second = doc.element(doc.id_map["second"][0]).unwrap();
+    assert_eq!(first.attr("aria-label"), Some("prefix"));
+    assert_eq!(second.attr("aria-label"), Some("next callback"));
+  }
 }
