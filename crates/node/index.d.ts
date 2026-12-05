@@ -17,4 +17,6 @@ export declare function auditJson(inputJson: string): string
 
 export declare function extractPageSnapshotJson(inputJson: string): string
 
+export declare function extractSubresourceManifestJson(url: string, html: string): string
+
 export declare function finalizePageAuditJson(inputJson: string): string

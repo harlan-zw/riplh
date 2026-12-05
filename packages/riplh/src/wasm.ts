@@ -4,6 +4,7 @@ import {
   auditHtml as _auditHtml,
   auditJson as _auditJson,
   extractPageSnapshotJson as _extractPageSnapshotJson,
+  extractSubresourceManifestJson as _extractSubresourceManifestJson,
   finalizePageAuditJson as _finalizePageAuditJson,
 } from '../wasm/riplh_edge.js'
 import { createEngineApi, createMemoryCache, isHtmlContentType } from './runner.js'
@@ -31,6 +32,7 @@ const api = createEngineApi({
   auditHtml: wrap(_auditHtml),
   analyzeAssetJson: wrap(_analyzeAssetJson),
   extractPageSnapshotJson: wrap(_extractPageSnapshotJson),
+  extractSubresourceManifestJson: wrap(_extractSubresourceManifestJson),
   finalizePageAuditJson: wrap(_finalizePageAuditJson),
 })
 
@@ -40,6 +42,7 @@ export const {
   auditUrl,
   analyzeAsset,
   extractPageSnapshot,
+  extractSubresourceManifest,
   finalizePageAudit,
   createAuditor,
 } = api

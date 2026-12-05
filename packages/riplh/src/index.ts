@@ -3,6 +3,7 @@ import {
   analyzeAssetJson,
   auditJson,
   extractPageSnapshotJson,
+  extractSubresourceManifestJson,
   finalizePageAuditJson,
 } from '../napi/index.mjs'
 import { createEngineApi, createMemoryCache, isHtmlContentType } from './runner.js'
@@ -16,6 +17,7 @@ const api = createEngineApi({
   auditHtml: _auditHtml,
   analyzeAssetJson,
   extractPageSnapshotJson,
+  extractSubresourceManifestJson,
   finalizePageAuditJson,
 })
 
@@ -25,6 +27,7 @@ export const {
   auditUrl,
   analyzeAsset,
   extractPageSnapshot,
+  extractSubresourceManifest,
   finalizePageAudit,
   createAuditor,
 } = api

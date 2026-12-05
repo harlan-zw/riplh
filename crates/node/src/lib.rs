@@ -8,7 +8,7 @@ use riplh::input::AuditInput;
 use riplh::run_audit;
 use riplh::site_cache::{
   AssetAnalyzeInput, FinalizePageInput, PageSnapshotInput, analyze_asset, extract_page_snapshot,
-  finalize_page_audit,
+  extract_subresource_manifest, finalize_page_audit,
 };
 
 fn catch_panic<F: FnOnce() -> Result<T> + std::panic::UnwindSafe, T>(f: F) -> Result<T> {
@@ -54,6 +54,15 @@ pub fn analyze_asset_json(input_json: String) -> Result<String> {
     let input: AssetAnalyzeInput = serde_json::from_str(&input_json)
       .map_err(|e| napi::Error::new(napi::Status::InvalidArg, format!("Invalid AssetAnalyzeInput JSON: {e}")))?;
     let result = analyze_asset(&input);
+    serde_json::to_string(&result)
+      .map_err(|e| napi::Error::new(napi::Status::GenericFailure, format!("Serialization error: {e}")))
+  })
+}
+
+#[napi(js_name = "extractSubresourceManifestJson")]
+pub fn extract_subresource_manifest_json(url: String, html: String) -> Result<String> {
+  catch_panic(move || {
+    let result = extract_subresource_manifest(&url, &html);
     serde_json::to_string(&result)
       .map_err(|e| napi::Error::new(napi::Status::GenericFailure, format!("Serialization error: {e}")))
   })

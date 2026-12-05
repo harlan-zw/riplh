@@ -1,23 +1,22 @@
-import type { AuditInput, EngineBindings } from '../../src/types.js'
+import type { AuditInput } from '../../src/types.js'
 import { describe, expect, it } from 'vitest'
 import { readCachePolicy } from '../../src/cache-policy.js'
 import { createEngineApi } from '../../src/runner.js'
 
 function captureAudits(stylesheetUrls: string[]) {
   const inputs: AuditInput[] = []
-  const bindings: EngineBindings = {
+  const api = createEngineApi({
     auditJson(json) {
       inputs.push(JSON.parse(json) as AuditInput)
       return JSON.stringify({ lhr: { timing: {} } })
     },
     auditHtml: () => '',
     analyzeAssetJson: json => json,
-    extractPageSnapshotJson: () => JSON.stringify({
-      manifest: { stylesheetUrls, scriptUrls: [], imageUrls: [] },
-    }),
+    extractPageSnapshotJson: () => { throw new Error('The URL auditor should only extract a manifest before fetching') },
+    extractSubresourceManifestJson: () => JSON.stringify({ stylesheetUrls, scriptUrls: [], imageUrls: [], preloadUrls: [] }),
     finalizePageAuditJson: () => '',
-  }
-  return { inputs, api: createEngineApi(bindings) }
+  })
+  return { inputs, api }
 }
 
 describe('stylesheet collection', () => {

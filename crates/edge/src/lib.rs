@@ -4,7 +4,7 @@ use riplh::input::AuditInput;
 use riplh::run_audit;
 use riplh::site_cache::{
   AssetAnalyzeInput, FinalizePageInput, PageSnapshotInput, analyze_asset, extract_page_snapshot,
-  finalize_page_audit,
+  extract_subresource_manifest, finalize_page_audit,
 };
 use wasm_bindgen::prelude::*;
 
@@ -49,6 +49,14 @@ pub fn analyze_asset_json(input_json: &str) -> Result<String, JsValue> {
   let input: AssetAnalyzeInput = serde_json::from_str(input_json)
     .map_err(|e| JsValue::from_str(&format!("Invalid AssetAnalyzeInput JSON: {e}")))?;
   let result = analyze_asset(&input);
+  serde_json::to_string(&result)
+    .map_err(|e| JsValue::from_str(&format!("Serialization error: {e}")))
+}
+
+/// Discover subresource URLs using the effective document URL and raw HTML.
+#[wasm_bindgen(js_name = "extractSubresourceManifestJson")]
+pub fn extract_subresource_manifest_json(url: &str, html: &str) -> Result<String, JsValue> {
+  let result = extract_subresource_manifest(url, html);
   serde_json::to_string(&result)
     .map_err(|e| JsValue::from_str(&format!("Serialization error: {e}")))
 }

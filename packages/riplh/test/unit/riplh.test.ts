@@ -5,8 +5,10 @@ import {
   auditHtml,
   createAuditor,
   extractPageSnapshot,
+  extractSubresourceManifest,
   finalizePageAudit,
 } from '../../src/index.js'
+import { expectedManifest, manifestInput } from '../fixtures/manifest.js'
 
 const CLEAN_HTML = `<!DOCTYPE html>
 <html lang="en">
@@ -45,6 +47,12 @@ describe('riplh native NAPI engine', () => {
     expect(blocked.lhr.audits['largest-contentful-paint']?.numericValue).toBe(1400)
     expect(blocked.lhr.audits['cumulative-layout-shift']?.score).toBeGreaterThanOrEqual(0.99)
     expect(blocked.lhr.audits['interaction-to-next-paint']?.score).toBeGreaterThanOrEqual(0.95)
+  })
+
+  it('discovers the same ordered subresources as a full page snapshot', () => {
+    const manifest = extractSubresourceManifest(manifestInput)
+    expect(manifest).toEqual(expectedManifest)
+    expect(manifest).toEqual(extractPageSnapshot(manifestInput).manifest)
   })
 
   it('supports two-phase snapshot and zero-HTML site-cached finalization', () => {
