@@ -196,7 +196,7 @@ pub fn run_audit(input: &AuditInput) -> FullAuditOutput {
     }
   }
 
-  // 7. Enforce the compile-time 162-rule registry: populate every OptedOut audit honestly with `score: None`
+  // 7. Emit every audit in the Lighthouse registry, including opted-out audits with `score: None`.
   for &audit_id in ALL_AUDITS {
     let key = audit_id.as_str();
     if !audit_map.contains_key(key) {
@@ -407,13 +407,13 @@ mod tests {
   use std::collections::HashMap;
 
   #[test]
-  fn registry_162_audits_are_complete_and_honest() {
+  fn registry_audits_are_complete_and_honest() {
     let html = r#"<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <title>Registry Contract Test</title>
-  <meta name="description" content="Verifies all 162 Lighthouse 13.5.0 audits are mapped and emitted.">
+  <meta name="description" content="Verifies all Lighthouse audits in the schema are mapped and emitted.">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="canonical" href="https://example.com/demo">
   <style>
@@ -528,7 +528,7 @@ mod tests {
     };
 
     let out = run_audit(&input);
-    // 1. Every single one of the 162 Lighthouse 13.5.0 audits MUST be present in LHR!
+    // Every audit in the Lighthouse schema must be present in the LHR.
     for &id in ALL_AUDITS {
       let key = id.as_str();
       let res = out.lhr.audits.get(key).unwrap_or_else(|| panic!("Missing audit {key} in LHR"));
@@ -550,7 +550,7 @@ mod tests {
       }
     }
 
-    assert_eq!(out.coverage.total_audits, 162);
+    assert_eq!(out.coverage.total_audits, lh_schema::TOTAL_LIGHTHOUSE_AUDITS);
     assert_eq!(out.coverage.opted_out_by_reason.get("notYetImplemented").copied().unwrap_or(0), 0);
     assert_eq!(out.coverage.implemented_high_fidelity + out.coverage.implemented_emulated, 121);
     assert_eq!(out.lhr.categories["seo"].score, Some(1.0));

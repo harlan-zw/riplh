@@ -2,6 +2,7 @@ import type {
   ApiErrorEnvelope,
   ExecutionContextLike,
   MessageBatchLike,
+  ScheduledEventLike,
   SingleAuditRequest,
   SliceAuditRequest,
   SliceQueueMessage,
@@ -9,7 +10,15 @@ import type {
 } from './types.js'
 import { authenticateRequest } from './auth.js'
 import { runSingleAudit, runSliceAudit } from './slice-engine.js'
-import { completeSliceJobRow, createSliceJobRow, getSitePageAudit, listSitePageAudits, reconcileStaleSliceJobs } from './storage.js'
+import {
+  completeSliceJobRow,
+  createSliceJobRow,
+  deleteSiteRecords,
+  getSitePageAudit,
+  listSitePageAudits,
+  pruneExpiredRecords,
+  reconcileStaleSliceJobs,
+} from './storage.js'
 
 export const RIPLH_PRIORITY_HEADER = 'x-riplh-priority'
 export const RIPLH_SIGNATURE_HEADER = 'x-riplh-signature'
@@ -154,6 +163,13 @@ export async function handleFetch(
     return jsonResponse({ siteKey, count: audits.length, audits }, 200, requestId)
   }
 
+  // DELETE /v1/sites/:siteKey/audits — purge all retained audits, slice jobs, and R2 blobs for one Site
+  if (request.method === 'DELETE' && siteMatch) {
+    const siteKey = decodeURIComponent(siteMatch[1]!)
+    const deleted = await deleteSiteRecords(env.DB, tenantId, siteKey, env.CACHE)
+    return jsonResponse({ ok: true, siteKey, ...deleted }, 200, requestId)
+  }
+
   // GET /v1/jobs/:jobId — inspect async slice job status & telemetry
   const jobMatch = /^\/v1\/jobs\/([^/]+)$/.exec(url.pathname)
   if (request.method === 'GET' && jobMatch) {
@@ -219,7 +235,18 @@ export async function handleQueue(
   }
 }
 
+export async function handleScheduled(
+  _event: ScheduledEventLike,
+  env: WorkerEnv,
+  nowMs?: number,
+) {
+  return pruneExpiredRecords(env.DB, { nowMs })
+}
+
 export default {
   fetch: (request: Request, env: WorkerEnv, ctx: ExecutionContextLike) => handleFetch(request, env, ctx),
   queue: (batch: MessageBatchLike<SliceQueueMessage>, env: WorkerEnv) => handleQueue(batch, env),
+  scheduled: (event: ScheduledEventLike, env: WorkerEnv, ctx: ExecutionContextLike) => {
+    ctx.waitUntil(handleScheduled(event, env))
+  },
 }

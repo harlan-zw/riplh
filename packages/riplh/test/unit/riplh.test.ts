@@ -119,4 +119,18 @@ describe('riplh native NAPI engine', () => {
     const auditor = createAuditor({ fetch: mockFetch })
     await expect(auditor.auditUrl('https://example.com/checklist.docx')).rejects.toThrow('non-HTML')
   })
+
+  it('uses the fetched document URL for the HTTP redirect audit', async () => {
+    const url = 'http://ℓocalhost/page'
+    const mockFetch: typeof fetch = async input => Object.defineProperty(
+      new Response(CLEAN_HTML, { headers: { 'content-type': 'text/html' } }),
+      'url',
+      { value: new URL(String(input)).href },
+    )
+    const result = await createAuditor({ fetch: mockFetch }).auditUrl(url)
+
+    expect(result.lhr.requestedUrl).toBe(url)
+    expect(result.lhr.finalDisplayedUrl).toBe('http://localhost/page')
+    expect(result.lhr.audits['redirects-http']).toMatchObject({ score: null, scoreDisplayMode: 'notApplicable' })
+  })
 })

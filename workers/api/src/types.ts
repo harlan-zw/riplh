@@ -35,9 +35,17 @@ export interface R2ObjectBodyLike {
   json: <T = unknown>() => Promise<T>
 }
 
+export interface R2ListResultLike {
+  objects: ReadonlyArray<{ key: string }>
+  truncated: boolean
+  cursor?: string
+}
+
 export interface R2BucketLike {
   get: (key: string) => Promise<R2ObjectBodyLike | null>
   put: (key: string, value: string | ArrayBuffer | Uint8Array, options?: { httpMetadata?: { contentType?: string }, onlyIf?: Headers }) => Promise<unknown>
+  list?: (options?: { prefix?: string, cursor?: string, limit?: number }) => Promise<R2ListResultLike>
+  delete?: (keys: string | string[]) => Promise<void>
 }
 
 export interface QueueLike<T = unknown> {
@@ -59,6 +67,11 @@ export interface MessageBatchLike<T = unknown> {
 export interface ExecutionContextLike {
   waitUntil: (promise: Promise<unknown>) => void
   passThroughOnException?: () => void
+}
+
+export interface ScheduledEventLike {
+  readonly cron: string
+  readonly scheduledTime: number
 }
 
 export interface WorkerEnv {

@@ -2,8 +2,17 @@ import type { SliceQueueMessage, WorkerEnv } from '../src/types.js'
 import { env } from 'cloudflare:workers'
 import { beforeAll, describe, expect, it } from 'vitest'
 import { createRiplhClient } from '../src/client.js'
-import { handleFetch, handleQueue } from '../src/index.js'
-import { createSliceJobRow, DEFAULT_STALE_SLICE_JOB_MS, loadSiteAssetCache, saveSiteAssetCache } from '../src/storage.js'
+import { handleFetch, handleQueue, handleScheduled } from '../src/index.js'
+import {
+  completeSliceJobRow,
+  createSliceJobRow,
+  DEFAULT_PAGE_AUDIT_RETENTION_MS,
+  DEFAULT_SLICE_JOB_RETENTION_MS,
+  DEFAULT_STALE_SLICE_JOB_MS,
+  loadSiteAssetCache,
+  saveSiteAssetCache,
+  upsertChangedPageAudits,
+} from '../src/storage.js'
 
 import { applyMigrations } from './apply-migrations.js'
 
@@ -650,5 +659,135 @@ describe('riplh-api Cloudflare Worker (live workerd + D1 + R2 + Queue)', () => {
       testEnv,
     )
     expect(badReq.status).toBe(400)
+  })
+
+  it('prunes expired slice_jobs and page_audits on scheduled cron and purges one Site on DELETE', async () => {
+    const db = (env as unknown as WorkerEnv).DB
+    const nowMs = Date.parse('2026-12-09T04:00:00.000Z')
+    const testEnv = makeEnv()
+
+    // Seed 1 expired completed job, 1 fresh completed job, 1 stale queued job.
+    await createSliceJobRow(db, {
+      jobId: 'prune-old-job',
+      tenantId: 'nuxtseo-pro',
+      siteKey: 'prune.example',
+      buildKey: 'b1',
+      pagesTotal: 5,
+      nowMs: nowMs - DEFAULT_SLICE_JOB_RETENTION_MS - 86_400_000,
+    })
+    await completeSliceJobRow(db, 'prune-old-job', 'completed')
+    await createSliceJobRow(db, {
+      jobId: 'prune-fresh-job',
+      tenantId: 'nuxtseo-pro',
+      siteKey: 'prune.example',
+      buildKey: 'b1',
+      pagesTotal: 5,
+      nowMs: nowMs - 86_400_000,
+    })
+    await completeSliceJobRow(db, 'prune-fresh-job', 'completed')
+    await createSliceJobRow(db, {
+      jobId: 'prune-stale-queued',
+      tenantId: 'nuxtseo-pro',
+      siteKey: 'prune.example',
+      buildKey: 'b1',
+      pagesTotal: 5,
+      nowMs: nowMs - DEFAULT_STALE_SLICE_JOB_MS - 60_000,
+    })
+
+    // Seed 1 expired page_audit (>90d) and 1 fresh page_audit.
+    const baseAudit = {
+      tenantId: 'nuxtseo-pro',
+      siteKey: 'prune.example',
+      statusCode: 200,
+      etag: null,
+      contentHash: 'ch',
+      auditHash: 'ah',
+      buildKey: 'b1',
+      scores: { seo: 95, accessibility: 92, bestPractices: 96, performance: 88, agentic: 90 },
+      perfSource: 'static' as const,
+      failingAudits: [],
+      csrShell: false,
+      lhrR2Key: null,
+      wasmMs: 12,
+    }
+    await upsertChangedPageAudits(db, [
+      {
+        summary: {
+          ...baseAudit,
+          pageKey: '/expired',
+          url: 'https://prune.example/expired',
+          finalUrl: 'https://prune.example/expired',
+          auditedAt: nowMs - DEFAULT_PAGE_AUDIT_RETENTION_MS - 86_400_000,
+        },
+        reuse: null,
+        startedAt: nowMs - DEFAULT_PAGE_AUDIT_RETENTION_MS - 86_400_000,
+      },
+      {
+        summary: {
+          ...baseAudit,
+          pageKey: '/fresh',
+          url: 'https://prune.example/fresh',
+          finalUrl: 'https://prune.example/fresh',
+          auditedAt: nowMs - 86_400_000,
+        },
+        reuse: null,
+        startedAt: nowMs - 86_400_000,
+      },
+    ])
+
+    const summary = await handleScheduled({ cron: '0 4 * * *', scheduledTime: nowMs }, testEnv, nowMs)
+    expect(summary.staleJobsReconciled).toBeGreaterThanOrEqual(1)
+    expect(summary.sliceJobsDeleted).toBeGreaterThanOrEqual(1)
+    expect(summary.pageAuditsDeleted).toBeGreaterThanOrEqual(1)
+
+    const oldJob = await db.prepare('SELECT job_id FROM slice_jobs WHERE job_id = ?').bind('prune-old-job').first()
+    const freshJob = await db.prepare('SELECT status FROM slice_jobs WHERE job_id = ?').bind('prune-fresh-job').first<{ status: string }>()
+    const staleJob = await db.prepare('SELECT status FROM slice_jobs WHERE job_id = ?').bind('prune-stale-queued').first<{ status: string }>()
+    expect(oldJob).toBeNull()
+    expect(freshJob?.status).toBe('completed')
+    expect(staleJob?.status).toBe('failed')
+
+    const remainingAudits = await db
+      .prepare('SELECT page_key FROM page_audits WHERE tenant_id = ? AND site_key = ?')
+      .bind('nuxtseo-pro', 'prune.example')
+      .all<{ page_key: string }>()
+    expect(remainingAudits.results.map(r => r.page_key)).toEqual(['/fresh'])
+
+    // Seed R2 asset cache (v2 + legacy v1) + LHR blobs for `prune.example` and a sibling Site to verify scoped deletion.
+    await testEnv.CACHE.put('assets/v2/nuxtseo-pro/prune.example/b1.json', JSON.stringify({ version: 2 }))
+    await testEnv.CACHE.put('assets/v1/nuxtseo-pro/prune.example/b1.json', JSON.stringify({ version: 1 }))
+    await testEnv.CACHE.put('lhr/v1/nuxtseo-pro/prune.example/abc-1.json', JSON.stringify({ lhr: true }))
+    await testEnv.CACHE.put('assets/v2/nuxtseo-pro/keep.example/b1.json', JSON.stringify({ version: 2 }))
+
+    // DELETE /v1/sites/:siteKey/audits purges only the authenticated tenant's Site (D1 + R2).
+    const delRes = await handleFetch(
+      new Request('https://api.riplh.test/v1/sites/prune.example/audits', {
+        method: 'DELETE',
+        headers: { authorization: 'Bearer sk_nuxtseo' },
+      }),
+      testEnv,
+    )
+    expect(delRes.status).toBe(200)
+    const delBody = await delRes.json() as {
+      ok: boolean
+      pageAuditsDeleted: number
+      sliceJobsDeleted: number
+      cacheObjectsDeleted: number
+    }
+    expect(delBody.ok).toBe(true)
+    expect(delBody.pageAuditsDeleted).toBe(1)
+    expect(delBody.sliceJobsDeleted).toBeGreaterThanOrEqual(1)
+    expect(delBody.cacheObjectsDeleted).toBe(3)
+
+    expect(await testEnv.CACHE.get('assets/v2/nuxtseo-pro/prune.example/b1.json')).toBeNull()
+    expect(await testEnv.CACHE.get('assets/v1/nuxtseo-pro/prune.example/b1.json')).toBeNull()
+    expect(await testEnv.CACHE.get('lhr/v1/nuxtseo-pro/prune.example/abc-1.json')).toBeNull()
+    expect(await testEnv.CACHE.get('assets/v2/nuxtseo-pro/keep.example/b1.json')).not.toBeNull()
+
+    const afterDelete = await db
+      .prepare('SELECT COUNT(*) as c FROM page_audits WHERE tenant_id = ? AND site_key = ?')
+      .bind('nuxtseo-pro', 'prune.example')
+      .first<{ c: number }>()
+    expect(afterDelete?.c).toBe(0)
   })
 })
