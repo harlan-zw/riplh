@@ -18,6 +18,7 @@ use crate::audits::{AuditEntry, AuditResult, make_table_details};
 use crate::audits::legacy_js::LegacyJsFinding;
 use crate::audits::perf::{crux_cls_audit, crux_fcp_audit, crux_inp_audit, crux_lcp_audit, log_normal_score};
 use crate::axe::AxeResults;
+use crate::html::Document;
 use crate::html::url::{ParsedUrl, resolve_stylesheet_url};
 use crate::image_sniff::{ImageMeta, decode_base64, sniff_image_header};
 use crate::input::{ArdResource, AuditInput, AuditOptions, CruxFieldData, FetchedResource, ResourceTimingInput, StylesheetInput};
@@ -26,7 +27,7 @@ use crate::lhr::{LighthouseResult, build_lhr};
 use crate::registry::{RegistryCoverage, coverage_summary};
 use crate::sourcemaps::SourceMapReport;
 use crate::third_party::lookup_entity;
-use crate::{AuditStats, EscalationSignals, run_audit};
+use crate::{AuditStats, EscalationSignals, run_audit_with_document};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -357,11 +358,12 @@ pub struct FinalizedAuditOutput {
   pub coverage: RegistryCoverage,
 }
 
-/// Phase 1 (`pro:crawl-slice`): run full in-memory HTML/DOM/CSS/Taffy pass while `ev.html` is in RAM,
-/// return a compact `PageSnapshot`, and let the caller immediately discard raw HTML (ADR-0120 C10).
-pub fn extract_page_snapshot(input: &PageSnapshotInput) -> PageSnapshot {
-  let doc = crate::html::Document::parse(&input.html);
-  let page_url = input.final_url.as_deref().unwrap_or(&input.url);
+/// Discover the subresource URLs in the original HTML at the document's effective URL.
+pub fn extract_subresource_manifest(page_url: &str, html: &str) -> SubresourceManifest {
+  collect_subresource_manifest(&Document::parse(html), page_url)
+}
+
+fn collect_subresource_manifest(doc: &Document, page_url: &str) -> SubresourceManifest {
   let base = ParsedUrl::parse(page_url);
   let stylesheet_base = doc.stylesheet_base_url(page_url);
   let resolve_url = |raw: &str| -> Option<String> {
@@ -415,6 +417,21 @@ pub fn extract_page_snapshot(input: &PageSnapshotInput) -> PageSnapshot {
       }
   }
 
+  SubresourceManifest {
+    stylesheet_urls,
+    script_urls,
+    image_urls,
+    preload_urls,
+  }
+}
+
+/// Phase 1 (`pro:crawl-slice`): run full in-memory HTML/DOM/CSS/Taffy pass while `ev.html` is in RAM,
+/// return a compact `PageSnapshot`, and let the caller immediately discard raw HTML (ADR-0120 C10).
+pub fn extract_page_snapshot(input: &PageSnapshotInput) -> PageSnapshot {
+  let doc = Document::parse(&input.html);
+  let page_url = input.final_url.as_deref().unwrap_or(&input.url);
+  let manifest = collect_subresource_manifest(&doc, page_url);
+
   let audit_input = AuditInput {
     url: input.url.clone(),
     html: input.html.clone(),
@@ -438,7 +455,7 @@ pub fn extract_page_snapshot(input: &PageSnapshotInput) -> PageSnapshot {
     options: input.options.clone(),
   };
 
-  let out = run_audit(&audit_input);
+  let out = run_audit_with_document(&audit_input, doc);
 
   PageSnapshot {
     url: input.url.clone(),
@@ -457,12 +474,7 @@ pub fn extract_page_snapshot(input: &PageSnapshotInput) -> PageSnapshot {
     run_warnings: out.lhr.run_warnings,
     audits: out.lhr.audits,
     axe: out.axe,
-    manifest: SubresourceManifest {
-      stylesheet_urls,
-      script_urls,
-      image_urls,
-      preload_urls,
-    },
+    manifest,
   }
 }
 

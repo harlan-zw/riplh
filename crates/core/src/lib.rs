@@ -73,7 +73,10 @@ pub struct EscalationSignals {
 }
 
 pub fn run_audit(input: &AuditInput) -> FullAuditOutput {
-  let mut doc = Document::parse(&input.html);
+  run_audit_with_document(input, Document::parse(&input.html))
+}
+
+fn run_audit_with_document(input: &AuditInput, mut doc: Document) -> FullAuditOutput {
   let js = analyze_scripts(&doc, input);
   if !js.prepaint.mutations.is_empty() {
     doc.apply_mutations(&js.prepaint.mutations);

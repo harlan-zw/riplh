@@ -1,4 +1,4 @@
-import type { AuditOptions, CachedAssetSummary, PageSnapshotInput, StylesheetInput } from 'riplh'
+import type { AuditOptions, CachedAssetSummary, PageSnapshotInput, StylesheetInput, SubresourceManifest } from 'riplh'
 import type { ExistingPageState, PageAuditWrite } from './storage.js'
 import type {
   BotChallengeProvider,
@@ -19,6 +19,7 @@ import {
   analyzeAsset,
   audit,
   extractPageSnapshot,
+  extractSubresourceManifest,
   finalizePageAudit,
   isHtmlContentType,
   readCachePolicy,
@@ -234,7 +235,7 @@ function assetKey(ref: SliceAssetReference): string {
   return `${ref.kind}:${ref.url}`
 }
 
-function collectAssets({ stylesheetUrls, scriptUrls, imageUrls }: ReturnType<typeof extractPageSnapshot>['manifest']): SliceAssetReference[] {
+function collectAssets({ stylesheetUrls, scriptUrls, imageUrls }: SubresourceManifest): SliceAssetReference[] {
   return [
     ...stylesheetUrls.slice(0, 6).map(url => ({ url, kind: 'stylesheet' as const })),
     ...scriptUrls.slice(0, 10).map(url => ({ url, kind: 'script' as const })),
@@ -602,10 +603,7 @@ export async function runSliceAudit(
       && JSON.stringify(reuse.headerHashes) === JSON.stringify(auditHeaderHashes(input.headers))
     const assets = sameHtml
       ? reuse.dependencies
-      : collectAssets(extractPageSnapshot({
-          ...input,
-          options: { ...options, includeCss: false, includeLayout: false },
-        }).manifest)
+      : collectAssets(extractSubresourceManifest(input))
     return {
       target,
       pageKey,

@@ -3,6 +3,7 @@ import {
   audit,
   auditHtml,
   extractPageSnapshot,
+  extractSubresourceManifest,
   finalizePageAudit,
 } from 'riplh'
 
@@ -19,6 +20,14 @@ export default {
     if (url.pathname === '/audit' && request.method === 'POST') {
       const body = await request.json() as Parameters<typeof audit>[0]
       return Response.json(audit(body))
+    }
+
+    if (url.pathname === '/manifest' && request.method === 'POST') {
+      const input = await request.json() as Parameters<typeof extractSubresourceManifest>[0]
+      return Response.json({
+        manifest: extractSubresourceManifest(input),
+        snapshotManifest: extractPageSnapshot(input).manifest,
+      })
     }
 
     if (url.pathname === '/two-phase' && request.method === 'POST') {

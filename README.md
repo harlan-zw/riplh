@@ -54,6 +54,8 @@ const finalReport = finalizePageAudit({
 })
 ```
 
+Use `extractSubresourceManifest({ url, html, finalUrl })` to discover the same URLs as `snapshot.manifest` before running an audit. Pass `finalUrl` when the HTML came from a redirected URL.
+
 ## Cloudflare Workers
 
 `riplh` ships a `workerd` export condition. Import directly with no manual WASM init:

@@ -773,10 +773,11 @@ if (
   }
 }
 
-const { analyzeAssetJson, auditHtml, auditJson, extractPageSnapshotJson, finalizePageAuditJson } = nativeBinding
+const { analyzeAssetJson, auditHtml, auditJson, extractPageSnapshotJson, extractSubresourceManifestJson, finalizePageAuditJson } = nativeBinding
 export { analyzeAssetJson }
 export { auditHtml }
 export { auditJson }
 export { extractPageSnapshotJson }
+export { extractSubresourceManifestJson }
 export { finalizePageAuditJson }
 export const __napiBindingTarget = __napiLoadedBindingTarget

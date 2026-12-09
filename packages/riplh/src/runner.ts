@@ -15,6 +15,7 @@ import type {
   ResourceTimingInput,
   SiteAssetCache,
   StylesheetInput,
+  SubresourceManifest,
 } from './types.js'
 import { readCachePolicy } from './cache-policy.js'
 
@@ -73,7 +74,9 @@ async function fetchWithTimeout(
   }
 }
 
-export function createEngineApi(bindings: EngineBindings) {
+export function createEngineApi(bindings: EngineBindings & {
+  extractSubresourceManifestJson: (url: string, html: string) => string
+}) {
   function audit(input: AuditInput): FullAuditOutput {
     return JSON.parse(bindings.auditJson(JSON.stringify(input))) as FullAuditOutput
   }
@@ -88,6 +91,10 @@ export function createEngineApi(bindings: EngineBindings) {
 
   function extractPageSnapshot(input: PageSnapshotInput): PageSnapshot {
     return JSON.parse(bindings.extractPageSnapshotJson(JSON.stringify(input))) as PageSnapshot
+  }
+
+  function extractSubresourceManifest({ url, html, finalUrl }: Pick<PageSnapshotInput, 'url' | 'html' | 'finalUrl'>): SubresourceManifest {
+    return JSON.parse(bindings.extractSubresourceManifestJson(finalUrl ?? url, html)) as SubresourceManifest
   }
 
   function finalizePageAudit(input: FinalizePageInput): FullAuditOutput {
@@ -256,18 +263,7 @@ export function createEngineApi(bindings: EngineBindings) {
       const origin = new URL(finalUrl).origin
       const mergedOptions: AuditOptions = { ...config.options, ...overrides.options }
 
-      // Phase 1 discovery via Rust parser (no fragile regex HTML scanning)
-      const probe = extractPageSnapshot({
-        url,
-        html,
-        finalUrl,
-        statusCode: res.status,
-        headers,
-        redirectChain,
-        ttfbMs,
-        fetchTime: new Date().toISOString(),
-        options: { ...mergedOptions, includeCss: false, includeLayout: false },
-      })
+      const manifest = extractSubresourceManifest({ url, html, finalUrl })
 
       const [robotsTxt, llmsTxt, cruxResolved] = await Promise.all([
         fetchSiteFile(origin, '/robots.txt'),
@@ -280,8 +276,8 @@ export function createEngineApi(bindings: EngineBindings) {
       const resources: ResourceTimingInput[] = []
 
       const [stylesheetEntries] = await Promise.all([
-        Promise.all(probe.manifest.stylesheetUrls.slice(0, maxStylesheets).map(async href => ({ href, entry: await fetchStylesheet(href) }))),
-        ...probe.manifest.scriptUrls.slice(0, maxScripts).map(async (src) => {
+        Promise.all(manifest.stylesheetUrls.slice(0, maxStylesheets).map(async href => ({ href, entry: await fetchStylesheet(href) }))),
+        ...manifest.scriptUrls.slice(0, maxScripts).map(async (src) => {
           const hit = await cache.getAsset(src)
           if (hit) {
             cachedAssets.push(hit)
@@ -315,7 +311,7 @@ export function createEngineApi(bindings: EngineBindings) {
             // Subresource fetch failure is non-fatal; continue auditing remaining page assets.
           }
         }),
-        ...probe.manifest.imageUrls.slice(0, maxImages).map(async (src) => {
+        ...manifest.imageUrls.slice(0, maxImages).map(async (src) => {
           const hit = await cache.getAsset(src)
           if (hit) {
             cachedAssets.push(hit)
@@ -399,6 +395,7 @@ export function createEngineApi(bindings: EngineBindings) {
     auditHtml,
     analyzeAsset,
     extractPageSnapshot,
+    extractSubresourceManifest,
     finalizePageAudit,
     createAuditor,
     auditUrl: (url: string, opts?: AuditorOptions & { crux?: CruxFieldData | null }) =>
