@@ -9,55 +9,12 @@ import {
   DEFAULT_PAGE_AUDIT_RETENTION_MS,
   DEFAULT_SLICE_JOB_RETENTION_MS,
   DEFAULT_STALE_SLICE_JOB_MS,
+  loadSiteAssetCache,
+  saveSiteAssetCache,
   upsertChangedPageAudits,
 } from '../src/storage.js'
 
-const INIT_SQL = `
-CREATE TABLE IF NOT EXISTS page_audits (
-  tenant_id TEXT NOT NULL,
-  site_key TEXT NOT NULL,
-  page_key TEXT NOT NULL,
-  url TEXT NOT NULL,
-  final_url TEXT NOT NULL,
-  status_code INTEGER NOT NULL,
-  etag TEXT,
-  content_hash TEXT NOT NULL,
-  audit_hash TEXT NOT NULL,
-  build_key TEXT NOT NULL,
-  seo_score INTEGER,
-  a11y_score INTEGER,
-  bp_score INTEGER,
-  perf_score INTEGER,
-  agentic_score INTEGER,
-  perf_source TEXT NOT NULL DEFAULT 'static',
-  failing_json TEXT NOT NULL,
-  csr_shell INTEGER NOT NULL DEFAULT 0,
-  lhr_r2_key TEXT,
-  wasm_ms REAL NOT NULL DEFAULT 0,
-  audited_at INTEGER NOT NULL,
-  PRIMARY KEY (tenant_id, site_key, page_key)
-) WITHOUT ROWID;
-
-CREATE TABLE IF NOT EXISTS slice_jobs (
-  job_id TEXT PRIMARY KEY NOT NULL,
-  tenant_id TEXT NOT NULL,
-  site_key TEXT NOT NULL,
-  build_key TEXT NOT NULL,
-  status TEXT NOT NULL,
-  pages_total INTEGER NOT NULL,
-  pages_audited INTEGER NOT NULL DEFAULT 0,
-  pages_unchanged INTEGER NOT NULL DEFAULT 0,
-  pages_skipped INTEGER NOT NULL DEFAULT 0,
-  pages_failed INTEGER NOT NULL DEFAULT 0,
-  asset_cache_hits INTEGER NOT NULL DEFAULT 0,
-  asset_fetches INTEGER NOT NULL DEFAULT 0,
-  d1_writes INTEGER NOT NULL DEFAULT 0,
-  r2_writes INTEGER NOT NULL DEFAULT 0,
-  error TEXT,
-  created_at INTEGER NOT NULL,
-  completed_at INTEGER
-) WITHOUT ROWID;
-`
+import { applyMigrations } from './apply-migrations.js'
 
 function makeEnv(extra: Partial<WorkerEnv> = {}): WorkerEnv {
   return {
@@ -80,9 +37,7 @@ function sampleHtml(title: string, extraComment = ''): string {
 
 describe('riplh-api Cloudflare Worker (live workerd + D1 + R2 + Queue)', () => {
   beforeAll(async () => {
-    const db = (env as unknown as WorkerEnv).DB
-    for (const stmt of INIT_SQL.split(';').map(s => s.trim()).filter(Boolean))
-      await db.prepare(stmt).run()
+    await applyMigrations((env as unknown as WorkerEnv).DB)
   })
 
   it('serves /health and enforces multi-tenant Bearer auth', async () => {
@@ -128,7 +83,7 @@ describe('riplh-api Cloudflare Worker (live workerd + D1 + R2 + Queue)', () => {
     expect(res.lhr?.audits['largest-contentful-paint']?.numericValue).toBe(1350)
   })
 
-  it('deduplicates assets across slices, skips .docx, and writes 0 D1/R2 on unchanged re-runs', async () => {
+  it('deduplicates assets across slices, skips .docx, and refreshes validators when the audit is unchanged', async () => {
     const testEnv = makeEnv()
     const calls = new Map<string, number>()
     let commentNonce = ''
@@ -151,8 +106,12 @@ describe('riplh-api Cloudflare Worker (live workerd + D1 + R2 + Queue)', () => {
         return new Response('export const ok = 1;', { status: 200, headers: { 'content-type': 'application/javascript', 'cache-control': 'public, max-age=31536000' } })
       if (url.endsWith('/page-1'))
         return new Response(sampleHtml('Page 1'), { status: 200, headers: { 'content-type': 'text/html', 'etag': '"etag-p1"' } })
-      if (url.endsWith('/page-2'))
-        return new Response(sampleHtml('Page 2', commentNonce), { status: 200, headers: { 'content-type': 'text/html' } })
+      if (url.endsWith('/page-2')) {
+        const etag = commentNonce ? '"etag-p2-new"' : '"etag-p2"'
+        if (headers.get('if-none-match') === etag)
+          return new Response(null, { status: 304 })
+        return new Response(sampleHtml('Page 2', commentNonce), { headers: { 'content-type': 'text/html', etag } })
+      }
       return new Response('Not found', { status: 404 })
     }
 
@@ -182,7 +141,7 @@ describe('riplh-api Cloudflare Worker (live workerd + D1 + R2 + Queue)', () => {
     expect(calls.get('https://demo.example/app.css')).toBe(1)
     expect(calls.get('https://demo.example/app.js')).toBe(1)
 
-    // Run 2: page-1 gets HTTP 304 (0 WASM CPU!), page-2 changes only an HTML comment (auditHash matches -> 0 D1 writes!)
+    // Page 1 uses HTTP 304. The comment on page 2 changes the stored content hash while retaining the audit score.
     commentNonce = '<!-- nonce-2 -->'
     const run2 = await client.runSlice({
       siteKey: 'demo.example',
@@ -195,7 +154,7 @@ describe('riplh-api Cloudflare Worker (live workerd + D1 + R2 + Queue)', () => {
     })
 
     expect(run2.stats?.pagesUnchanged).toBe(2)
-    expect(run2.stats?.d1Writes).toBe(0)
+    expect(run2.stats?.d1Writes).toBe(1)
     expect(run2.stats?.r2Writes).toBe(0)
     expect(run2.stats?.assetFetches).toBe(0)
     expect(calls.get('https://demo.example/app.css')).toBe(1) // still 1 total!
@@ -204,6 +163,16 @@ describe('riplh-api Cloudflare Worker (live workerd + D1 + R2 + Queue)', () => {
     const listed = await client.listSiteAudits('demo.example')
     expect(listed.count).toBe(2)
     expect(listed.audits[0]?.perfSource).toBe('crux')
+    expect(listed.audits.find(audit => audit.pageKey === '/page-2')?.etag).toBe('"etag-p2-new"')
+
+    const run3 = await client.runSlice({
+      siteKey: 'demo.example',
+      buildKey: 'build-abc',
+      pages: ['https://demo.example/page-1', 'https://demo.example/page-2'],
+      crux: { lcpMs: 1400, cls: 0.02, inpMs: 120 },
+    })
+    expect(run3.stats).toMatchObject({ pagesUnchanged: 2, d1Writes: 0, r2Writes: 0 })
+    expect(run3.hostOutcome?.statuses).toEqual([304, 304])
 
     const acmeClient = createRiplhClient({
       baseUrl: 'https://api.riplh.test',
@@ -212,6 +181,127 @@ describe('riplh-api Cloudflare Worker (live workerd + D1 + R2 + Queue)', () => {
     })
     const acmeListed = await acmeClient.listSiteAudits('demo.example')
     expect(acmeListed.count).toBe(0)
+  })
+
+  it('validates reusable evidence across legacy rows, builds, effective options, and CrUX inputs', async () => {
+    const siteKey = 'reuse-context.example'
+    const url = `https://${siteKey}/page`
+    const html = '<!doctype html><html lang="en"><title>Page</title><main><h1>Page</h1></main></html>'
+    const testEnv = makeEnv({ RIPLH_WORKER_VERSION: { id: 'engine-a' } })
+    const validators: Array<string | null> = []
+    const fetcher: typeof fetch = async (input, init) => {
+      if (String(input) !== url)
+        return new Response('', { status: 404 })
+      const validator = new Headers(init?.headers).get('if-none-match')
+      validators.push(validator)
+      if (validator === '"page"')
+        return new Response(null, { status: 304 })
+      return new Response(html, { headers: { 'content-type': 'text/html', 'etag': '"page"' } })
+    }
+    const client = createRiplhClient({
+      baseUrl: 'https://api.riplh.test',
+      apiKey: 'sk_nuxtseo',
+      fetch: (input, init) => handleFetch(new Request(input, init), testEnv, undefined, fetcher),
+    })
+    const single = await client.audit({ url, siteKey, buildKey: 'build-a', store: true })
+    const request = {
+      siteKey,
+      buildKey: 'build-a',
+      pages: [{ url, etag: single.summary.etag, contentHash: single.summary.contentHash }],
+    }
+
+    const fromLegacy = await client.runSlice(request)
+    expect(fromLegacy.outcomes?.[0]?._tag).toBe('Audited')
+    expect(validators.at(-1)).toBeNull()
+
+    const defaults = await client.runSlice({
+      ...request,
+      options: { includeCss: true, includeLayout: true, formFactor: 'mobile', onlyCategories: null },
+      crux: { lcpMs: null },
+    })
+    expect(defaults.outcomes?.[0]).toMatchObject({ _tag: 'Unchanged', reason: 'http-304' })
+    expect(validators.at(-1)).toBe('"page"')
+
+    const performanceOnly = { ...request, options: { onlyCategories: ['performance'] } }
+    const optionsChanged = await client.runSlice(performanceOnly)
+    expect(optionsChanged.outcomes?.[0]).toMatchObject({ _tag: 'Audited', summary: { scores: { seo: null } } })
+    expect(validators.at(-1)).toBeNull()
+
+    const withCrux = { ...performanceOnly, crux: { lcpMs: 4400 } }
+    const cruxChanged = await client.runSlice(withCrux)
+    expect(cruxChanged.outcomes?.[0]).toMatchObject({ _tag: 'Audited', summary: { perfSource: 'crux' } })
+    expect(validators.at(-1)).toBeNull()
+
+    const buildChanged = await client.runSlice({ ...withCrux, buildKey: 'build-b', pages: [{ url, html }] })
+    expect(buildChanged.outcomes?.[0]).toMatchObject({ _tag: 'Audited', summary: { buildKey: 'build-b' } })
+    const secondBuild = { ...withCrux, buildKey: 'build-b' }
+    await client.runSlice(secondBuild)
+    testEnv.RIPLH_WORKER_VERSION = { id: 'engine-b' }
+    const engineChanged = await client.runSlice(secondBuild)
+    expect(engineChanged.outcomes?.[0]?._tag).toBe('Audited')
+    expect(validators.at(-1)).toBeNull()
+  })
+
+  it('keeps a fresh site asset blob when a concurrent slice tries to overwrite it', async () => {
+    const { CACHE } = makeEnv()
+    const key = ['tenant', 'concurrent.example'] as const
+    const load = () => loadSiteAssetCache(CACHE, ...key, 'build', 'context')
+    const [initial, competing] = await Promise.all([load(), load()])
+    initial.blob.robotsTxt = { status: 200, content: 'Initial' }
+    expect(await saveSiteAssetCache(CACHE, key[0], initial.blob, initial.etag)).toBe(true)
+    expect(await saveSiteAssetCache(CACHE, key[0], competing.blob, competing.etag)).toBe(false)
+
+    const [fresh, stale] = await Promise.all([load(), load()])
+    fresh.blob.robotsTxt = { status: 200, content: 'Fresh' }
+    stale.blob.robotsTxt = { status: 200, content: 'Stale' }
+    expect(await saveSiteAssetCache(CACHE, key[0], fresh.blob, fresh.etag)).toBe(true)
+    expect(await saveSiteAssetCache(CACHE, key[0], stale.blob, stale.etag)).toBe(false)
+    expect((await load()).blob.robotsTxt?.content).toBe('Fresh')
+  })
+
+  it('re-audits when asset validation fails and retries the incomplete page after recovery', async () => {
+    const siteKey = 'reuse-retry.example'
+    const url = `https://${siteKey}/page`
+    const pageValidators: Array<string | null> = []
+    let cssUnavailable = false
+    const fetcher: typeof fetch = async (input, init) => {
+      const target = String(input)
+      const validator = new Headers(init?.headers).get('if-none-match')
+      if (target.endsWith('/shared.css')) {
+        if (cssUnavailable)
+          return new Response(null, { status: 503 })
+        if (validator === '"css"')
+          return new Response(null, { status: 304 })
+        return new Response('p { color: #111; background: #fff }', {
+          headers: { 'cache-control': 'no-cache', 'content-type': 'text/css', 'etag': '"css"' },
+        })
+      }
+      if (target !== url)
+        return new Response('', { status: 404 })
+      pageValidators.push(validator)
+      if (validator === '"page"')
+        return new Response(null, { status: 304 })
+      return new Response('<link rel="stylesheet" href="/shared.css"><p>Page</p>', {
+        headers: { 'content-type': 'text/html', 'etag': '"page"' },
+      })
+    }
+    const testEnv = makeEnv()
+    const client = createRiplhClient({
+      baseUrl: 'https://api.riplh.test',
+      apiKey: 'sk_nuxtseo',
+      fetch: (input, init) => handleFetch(new Request(input, init), testEnv, undefined, fetcher),
+    })
+    const scan = () => client.runSlice({ siteKey, pages: [url] })
+    expect((await scan()).outcomes?.[0]?._tag).toBe('Audited')
+
+    cssUnavailable = true
+    expect((await scan()).outcomes?.[0]?._tag).toBe('Audited')
+    expect(pageValidators.slice(-2)).toEqual(['"page"', null])
+
+    cssUnavailable = false
+    expect((await scan()).outcomes?.[0]?._tag).toBe('Audited')
+    expect(pageValidators.at(-1)).toBeNull()
+    expect((await scan()).outcomes?.[0]).toMatchObject({ _tag: 'Unchanged', reason: 'http-304' })
   })
 
   it('queues async slices and completes them via the Queue consumer with signed webhook callback', async () => {
@@ -622,18 +712,26 @@ describe('riplh-api Cloudflare Worker (live workerd + D1 + R2 + Queue)', () => {
     }
     await upsertChangedPageAudits(db, [
       {
-        ...baseAudit,
-        pageKey: '/expired',
-        url: 'https://prune.example/expired',
-        finalUrl: 'https://prune.example/expired',
-        auditedAt: nowMs - DEFAULT_PAGE_AUDIT_RETENTION_MS - 86_400_000,
+        summary: {
+          ...baseAudit,
+          pageKey: '/expired',
+          url: 'https://prune.example/expired',
+          finalUrl: 'https://prune.example/expired',
+          auditedAt: nowMs - DEFAULT_PAGE_AUDIT_RETENTION_MS - 86_400_000,
+        },
+        reuse: null,
+        startedAt: nowMs - DEFAULT_PAGE_AUDIT_RETENTION_MS - 86_400_000,
       },
       {
-        ...baseAudit,
-        pageKey: '/fresh',
-        url: 'https://prune.example/fresh',
-        finalUrl: 'https://prune.example/fresh',
-        auditedAt: nowMs - 86_400_000,
+        summary: {
+          ...baseAudit,
+          pageKey: '/fresh',
+          url: 'https://prune.example/fresh',
+          finalUrl: 'https://prune.example/fresh',
+          auditedAt: nowMs - 86_400_000,
+        },
+        reuse: null,
+        startedAt: nowMs - 86_400_000,
       },
     ])
 
@@ -655,10 +753,11 @@ describe('riplh-api Cloudflare Worker (live workerd + D1 + R2 + Queue)', () => {
       .all<{ page_key: string }>()
     expect(remainingAudits.results.map(r => r.page_key)).toEqual(['/fresh'])
 
-    // Seed R2 asset cache + LHR blobs for `prune.example` and a sibling Site to verify scoped deletion.
+    // Seed R2 asset cache (v2 + legacy v1) + LHR blobs for `prune.example` and a sibling Site to verify scoped deletion.
+    await testEnv.CACHE.put('assets/v2/nuxtseo-pro/prune.example/b1.json', JSON.stringify({ version: 2 }))
     await testEnv.CACHE.put('assets/v1/nuxtseo-pro/prune.example/b1.json', JSON.stringify({ version: 1 }))
     await testEnv.CACHE.put('lhr/v1/nuxtseo-pro/prune.example/abc-1.json', JSON.stringify({ lhr: true }))
-    await testEnv.CACHE.put('assets/v1/nuxtseo-pro/keep.example/b1.json', JSON.stringify({ version: 1 }))
+    await testEnv.CACHE.put('assets/v2/nuxtseo-pro/keep.example/b1.json', JSON.stringify({ version: 2 }))
 
     // DELETE /v1/sites/:siteKey/audits purges only the authenticated tenant's Site (D1 + R2).
     const delRes = await handleFetch(
@@ -678,11 +777,12 @@ describe('riplh-api Cloudflare Worker (live workerd + D1 + R2 + Queue)', () => {
     expect(delBody.ok).toBe(true)
     expect(delBody.pageAuditsDeleted).toBe(1)
     expect(delBody.sliceJobsDeleted).toBeGreaterThanOrEqual(1)
-    expect(delBody.cacheObjectsDeleted).toBe(2)
+    expect(delBody.cacheObjectsDeleted).toBe(3)
 
+    expect(await testEnv.CACHE.get('assets/v2/nuxtseo-pro/prune.example/b1.json')).toBeNull()
     expect(await testEnv.CACHE.get('assets/v1/nuxtseo-pro/prune.example/b1.json')).toBeNull()
     expect(await testEnv.CACHE.get('lhr/v1/nuxtseo-pro/prune.example/abc-1.json')).toBeNull()
-    expect(await testEnv.CACHE.get('assets/v1/nuxtseo-pro/keep.example/b1.json')).not.toBeNull()
+    expect(await testEnv.CACHE.get('assets/v2/nuxtseo-pro/keep.example/b1.json')).not.toBeNull()
 
     const afterDelete = await db
       .prepare('SELECT COUNT(*) as c FROM page_audits WHERE tenant_id = ? AND site_key = ?')

@@ -16,8 +16,10 @@ import type {
   SiteAssetCache,
   StylesheetInput,
 } from './types.js'
+import { readCachePolicy } from './cache-policy.js'
 
 const MOBILE_UA = 'Mozilla/5.0 (Linux; Android 11; moto g power (2022)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36'
+const stylesheetCacheHeaders = ['cache-control', 'date', 'age', 'expires', 'etag', 'last-modified', 'vary', 'pragma', 'content-type']
 
 /**
  * Returns true when an HTTP `Content-Type` header represents an HTML document.
@@ -40,6 +42,7 @@ export function createMemoryCache(): SiteAssetCache {
     setAsset: (url, summary) => { assets.set(url, summary) },
     getStylesheet: url => sheets.get(url),
     setStylesheet: (url, entry) => { sheets.set(url, entry) },
+    deleteStylesheet: (url) => { sheets.delete(url) },
     getSiteFile: (origin, path) => siteFiles.get(`${origin}${path}`),
     setSiteFile: (origin, path, resource) => { siteFiles.set(`${origin}${path}`, resource) },
   }
@@ -98,6 +101,7 @@ export function createEngineApi(bindings: EngineBindings) {
     const maxStylesheets = config.maxStylesheets ?? 8
     const maxScripts = config.maxScripts ?? 12
     const maxImages = config.maxImages ?? 12
+    const stylesheetRequests = new Map<string, Promise<CachedStylesheetEntry | undefined>>()
 
     async function fetchSiteFile(origin: string, path: string): Promise<FetchedResource> {
       const cached = await cache.getSiteFile?.(origin, path)
@@ -117,6 +121,90 @@ export function createEngineApi(bindings: EngineBindings) {
         await cache.setSiteFile?.(origin, path, out)
         return out
       }
+    }
+
+    async function loadStylesheet(href: string): Promise<CachedStylesheetEntry | undefined> {
+      try {
+        const hit = await cache.getStylesheet?.(href)
+        const headers: Record<string, string> = { 'user-agent': MOBILE_UA }
+        if (hit?.responseHeaders && hit.cachedAt !== undefined) {
+          const policy = readCachePolicy(hit.responseHeaders, hit.cachedAt)
+          if (policy.cacheable && Date.now() < policy.freshUntil)
+            return hit
+          if (policy.cacheable && hit.responseHeaders.etag)
+            headers['if-none-match'] = hit.responseHeaders.etag
+          if (policy.cacheable && hit.responseHeaders['last-modified'])
+            headers['if-modified-since'] = hit.responseHeaders['last-modified']
+        }
+
+        const response = await fetchWithTimeout(fetcher, href, { headers }, 6000)
+        const cachedAt = Date.now()
+        let responseHeaders: Record<string, string> = {}
+        for (const name of stylesheetCacheHeaders) {
+          const value = response.headers.get(name)
+          if (value !== null)
+            responseHeaders[name] = value
+        }
+        let entry: CachedStylesheetEntry
+        if (response.status === 304 && hit && (headers['if-none-match'] || headers['if-modified-since'])) {
+          const previousHeaders = { ...hit.responseHeaders }
+          delete previousHeaders.date
+          delete previousHeaders.age
+          responseHeaders = { ...previousHeaders, ...responseHeaders }
+          const summary = {
+            ...hit.summary,
+            cacheControl: responseHeaders['cache-control'],
+            expires: responseHeaders.expires,
+            pragma: responseHeaders.pragma,
+            contentType: responseHeaders['content-type'],
+          }
+          entry = { ...hit, summary, responseHeaders, cachedAt }
+        }
+        else if (response.ok) {
+          const content = await response.text()
+          const transferBytes = Number(response.headers.get('content-length')) || content.length
+          const summary = analyzeAsset({
+            url: href,
+            kind: 'stylesheet',
+            content,
+            transferBytes,
+            decodedBytes: content.length,
+            statusCode: response.status,
+            cacheControl: responseHeaders['cache-control'],
+            expires: responseHeaders.expires,
+            pragma: responseHeaders.pragma,
+            contentType: responseHeaders['content-type'],
+          })
+          entry = { content, transferBytes, summary, responseHeaders, cachedAt }
+        }
+        else {
+          return undefined
+        }
+
+        if (readCachePolicy(responseHeaders, cachedAt).cacheable) {
+          await cache.setAsset(href, entry.summary)
+          await cache.setStylesheet?.(href, entry)
+        }
+        else if (hit) {
+          await cache.deleteStylesheet?.(href)
+        }
+        return entry
+      }
+      catch {
+        // Subresource fetch failure is non-fatal; continue auditing remaining page assets.
+        return undefined
+      }
+    }
+
+    function fetchStylesheet(href: string): Promise<CachedStylesheetEntry | undefined> {
+      const pending = stylesheetRequests.get(href)
+      if (pending)
+        return pending
+      const request = loadStylesheet(href).finally(() => {
+        stylesheetRequests.delete(href)
+      })
+      stylesheetRequests.set(href, request)
+      return request
     }
 
     async function auditUrl(
@@ -191,43 +279,8 @@ export function createEngineApi(bindings: EngineBindings) {
       const cachedAssets: CachedAssetSummary[] = []
       const resources: ResourceTimingInput[] = []
 
-      await Promise.all([
-        ...probe.manifest.stylesheetUrls.slice(0, maxStylesheets).map(async (href) => {
-          const hit = await cache.getStylesheet?.(href)
-          if (hit) {
-            stylesheets.push({ href, content: hit.content, transferBytes: hit.transferBytes })
-            cachedAssets.push(hit.summary)
-            resources.push({ url: href, resourceType: 'stylesheet', transferBytes: hit.transferBytes, renderBlocking: true, statusCode: hit.summary.statusCode, cacheControl: hit.summary.cacheControl })
-            return
-          }
-          try {
-            const r = await fetchWithTimeout(fetcher, href, { headers: { 'user-agent': MOBILE_UA } }, 6000)
-            if (!r.ok)
-              return
-            const content = await r.text()
-            const transferBytes = Number(r.headers.get('content-length')) || content.length
-            const summary = analyzeAsset({
-              url: href,
-              kind: 'stylesheet',
-              content,
-              transferBytes,
-              decodedBytes: content.length,
-              statusCode: r.status,
-              cacheControl: r.headers.get('cache-control'),
-              expires: r.headers.get('expires'),
-              pragma: r.headers.get('pragma'),
-              contentType: r.headers.get('content-type'),
-            })
-            await cache.setAsset(href, summary)
-            await cache.setStylesheet?.(href, { content, transferBytes, summary })
-            stylesheets.push({ href, content, transferBytes })
-            cachedAssets.push(summary)
-            resources.push({ url: href, resourceType: 'stylesheet', transferBytes, decodedBytes: content.length, renderBlocking: true, statusCode: r.status, cacheControl: r.headers.get('cache-control') })
-          }
-          catch {
-            // Subresource fetch failure is non-fatal; continue auditing remaining page assets.
-          }
-        }),
+      const [stylesheetEntries] = await Promise.all([
+        Promise.all(probe.manifest.stylesheetUrls.slice(0, maxStylesheets).map(async href => ({ href, entry: await fetchStylesheet(href) }))),
         ...probe.manifest.scriptUrls.slice(0, maxScripts).map(async (src) => {
           const hit = await cache.getAsset(src)
           if (hit) {
@@ -299,6 +352,15 @@ export function createEngineApi(bindings: EngineBindings) {
           }
         }),
       ])
+
+      for (const { href, entry } of stylesheetEntries) {
+        if (!entry)
+          continue
+        const { content, transferBytes, summary } = entry
+        stylesheets.push({ href, content, transferBytes })
+        cachedAssets.push(summary)
+        resources.push({ url: href, resourceType: 'stylesheet', transferBytes, decodedBytes: summary.decodedBytes, renderBlocking: true, statusCode: summary.statusCode, cacheControl: summary.cacheControl })
+      }
 
       const out = audit({
         url,

@@ -10,6 +10,7 @@ import { createEngineApi, createMemoryCache, isHtmlContentType } from './runner.
 import { wasmPanicError } from './wasm-panic.js'
 
 export { createMemoryCache, isHtmlContentType }
+export { readCachePolicy } from './cache-policy.js'
 export type * from './types.js'
 
 function wrap<T extends (...args: any[]) => string>(fn: T): T {

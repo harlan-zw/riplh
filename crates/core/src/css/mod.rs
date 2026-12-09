@@ -11,6 +11,7 @@ pub mod color;
 use std::collections::{HashMap, HashSet};
 
 use crate::html::{Document, NodeId};
+use crate::input::StylesheetInput;
 use crate::js_ast::compute_css_token_length;
 use color::{Rgba, parse_color};
 
@@ -421,12 +422,36 @@ pub fn compute_styles(
   if !opts.enabled {
     return StyleEngine::empty(doc.nodes.len());
   }
-  engine::compute_styles_impl(doc, external_css, opts)
+  engine::compute_styles_from_inputs(doc, external_css, opts)
+}
+
+#[cfg(not(feature = "css"))]
+pub(crate) fn compute_page_styles(
+  doc: &Document,
+  _external_css: &[StylesheetInput],
+  _page_url: &str,
+  _opts: &CssOptions<'_>,
+) -> StyleEngine {
+  StyleEngine::empty(doc.nodes.len())
+}
+
+#[cfg(feature = "css")]
+pub(crate) fn compute_page_styles(
+  doc: &Document,
+  external_css: &[StylesheetInput],
+  page_url: &str,
+  opts: &CssOptions<'_>,
+) -> StyleEngine {
+  if !opts.enabled {
+    return StyleEngine::empty(doc.nodes.len());
+  }
+  engine::compute_page_styles_impl(doc, external_css, page_url, opts)
 }
 
 #[cfg(feature = "css")]
 mod engine {
   use super::*;
+  use crate::html::url::resolve_stylesheet_url;
   use cssparser::{
     AtRuleParser, CowRcStr, DeclarationParser, ParseError, Parser, ParserInput,
     QualifiedRuleParser, RuleBodyItemParser, RuleBodyParser, StyleSheetParser, ToCss,
@@ -444,6 +469,7 @@ mod engine {
   };
   use selectors::{Element, OpaqueElement};
   use std::borrow::{Borrow, Cow};
+  use std::collections::VecDeque;
   use std::fmt;
 
   #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
@@ -1627,9 +1653,121 @@ mod engine {
     }
   }
 
-  pub fn compute_styles_impl(
+  struct StylesheetSource<'a> {
+    label: Cow<'a, str>,
+    css: &'a str,
+    transfer_bytes: usize,
+    active: bool,
+  }
+
+  fn inline_stylesheet<'a>(index: usize, css: &'a str, opts: &CssOptions<'_>) -> StylesheetSource<'a> {
+    let ratio = if opts.html_compression_ratio > 0.0 { opts.html_compression_ratio } else { 1.0 };
+    StylesheetSource {
+      label: Cow::Owned(format!("inline-style#{index}")),
+      css,
+      transfer_bytes: (css.len() as f64 * ratio).round() as usize,
+      active: true,
+    }
+  }
+
+  pub fn compute_styles_from_inputs(
     doc: &Document,
     external_css: &[(&str, &str, usize)],
+    opts: &CssOptions<'_>,
+  ) -> StyleEngine {
+    let inline = doc.inline_styles.iter().enumerate()
+      .map(|(index, css)| inline_stylesheet(index, css, opts));
+    let external = external_css.iter().map(|&(label, css, transfer_bytes)| StylesheetSource {
+      label: Cow::Borrowed(label), css, transfer_bytes, active: true,
+    });
+    compute_styles_impl(doc, &mut inline.chain(external), opts)
+  }
+
+  pub fn compute_page_styles_impl(
+    doc: &Document,
+    external_css: &[StylesheetInput],
+    page_url: &str,
+    opts: &CssOptions<'_>,
+  ) -> StyleEngine {
+    let matches_media = |media: Option<&str>| {
+      media.is_none_or(|query| eval_media_query(query, opts.viewport_width_px, opts.dark_mode_emulated))
+    };
+    let active_element = |id: NodeId, el: &crate::html::ElementData| {
+      !el.in_template && !doc.has_ancestor_tag(id, "noscript") && !el.has_attr("disabled")
+        && !el.has_link_rel("alternate") && matches_media(el.attr("media"))
+    };
+    let mut inline = doc.inline_styles.iter().enumerate().map(|(index, css)| {
+      let node = doc.inline_style_nodes.get(index).copied().flatten();
+      let mut source = inline_stylesheet(index, css, opts);
+      if let Some(id) = node
+        && let Some(el) = doc.element(id) {
+        source.active = active_element(id, el);
+      }
+      (node, source)
+    }).peekable();
+    if external_css.is_empty() {
+      return compute_styles_impl(doc, &mut inline.map(|(_, sheet)| sheet), opts);
+    }
+
+    let external = |sheet: &StylesheetInput| matches_media(sheet.media.as_deref());
+    let base = doc.stylesheet_base_url(page_url);
+    let mut by_url = HashMap::<String, VecDeque<usize>>::new();
+    for (index, sheet) in external_css.iter().enumerate() {
+      if let Some(href) = sheet.href.as_deref().and_then(|href| resolve_stylesheet_url(base.as_ref(), href)) {
+        by_url.entry(href).or_default().push_back(index);
+      }
+    }
+
+    let mut sources: Vec<StylesheetSource<'_>> = Vec::with_capacity(doc.inline_styles.len() + external_css.len());
+    let mut reported = vec![None::<usize>; external_css.len()];
+    for (id, el, raw_href) in doc.stylesheet_links() {
+      let Some(href) = resolve_stylesheet_url(base.as_ref(), raw_href) else { continue };
+      let Some(indices) = by_url.get_mut(&href) else { continue };
+      let Some(&index) = indices.front() else { continue };
+      // One fetched body can supply every occurrence of a linked URL.
+      if indices.len() > 1 {
+        indices.pop_front();
+      }
+      while inline.peek().is_some_and(|(node, _)| node.is_some_and(|node| node < id)) {
+        sources.extend(inline.next().map(|(_, sheet)| sheet));
+      }
+      let sheet = &external_css[index];
+      let active = active_element(id, el) && external(sheet);
+      let mut transfer_bytes = sheet.transfer_bytes.unwrap_or(sheet.content.len());
+      if let Some(previous) = reported[index] {
+        // Count transferred bytes once, attributing them to an active occurrence when possible.
+        if !active {
+          continue;
+        }
+        if sources[previous].active {
+          transfer_bytes = 0;
+        } else {
+          sources[previous].transfer_bytes = 0;
+          reported[index] = Some(sources.len());
+        }
+      } else {
+        reported[index] = Some(sources.len());
+      }
+      sources.push(StylesheetSource { label: Cow::Owned(href), css: &sheet.content, transfer_bytes, active });
+    }
+    sources.extend(inline.map(|(_, sheet)| sheet));
+    for (sheet, occurrence) in external_css.iter().zip(reported) {
+      if occurrence.is_none() {
+        sources.push(StylesheetSource {
+          label: Cow::Borrowed(sheet.href.as_deref().unwrap_or("external-stylesheet")),
+          css: &sheet.content,
+          transfer_bytes: sheet.transfer_bytes.unwrap_or(sheet.content.len()),
+          active: external(sheet),
+        });
+      }
+    }
+    compute_styles_impl(doc, &mut sources.into_iter(), opts)
+  }
+
+  fn compute_styles_impl<'a>(
+    doc: &Document,
+    // Keep one copy of the cascade engine in WASM for both inline and linked sheets.
+    stylesheets: &mut dyn Iterator<Item = StylesheetSource<'a>>,
     opts: &CssOptions<'_>,
   ) -> StyleEngine {
     // 1) Collect DOM classes, tags, ids, attrs (~0.1ms) to skip 81-85% of unused Tailwind rules & score unused CSS accurately!
@@ -1671,24 +1809,7 @@ mod engine {
 
     // Parse inline <style> + external stylesheets under bounded per-sheet and total budgets.
     let mut budget = MAX_TOTAL_CSS_BYTES;
-    let html_ratio = if opts.html_compression_ratio > 0.0 {
-      opts.html_compression_ratio
-    } else {
-      1.0
-    };
-    let inline_iter = doc
-      .inline_styles
-      .iter()
-      .enumerate()
-      .map(|(i, s)| {
-        let wire = ((s.len() as f64) * html_ratio).round() as usize;
-        (format!("inline-style#{}", i), s.as_str(), wire)
-      });
-    let ext_iter = external_css
-      .iter()
-      .map(|&(label, css, xfer)| (label.to_string(), css, xfer));
-
-    for (label, css, transfer_bytes) in inline_iter.chain(ext_iter) {
+    for StylesheetSource { label, css, transfer_bytes, active } in stylesheets {
       if budget == 0 {
         continue;
       }
@@ -1711,9 +1832,14 @@ mod engine {
           let ratio = (slice.len() - tok_len) as f64 / slice.len() as f64;
           let wasted = (transfer_bytes as f64 * ratio).round() as usize;
           if ratio >= 0.05 && wasted >= 2048 {
-            unminified_css.push((label.clone(), transfer_bytes, wasted, ratio * 100.0));
+            unminified_css.push((label.to_string(), transfer_bytes, wasted, ratio * 100.0));
           }
         }
+      }
+
+      if !active {
+        sheet_stats.push((label.into_owned(), transfer_bytes, slice.len(), 0));
+        continue;
       }
 
       let sheet_idx = sheet_stats.len().min(u16::MAX as usize) as u16;
@@ -1748,7 +1874,7 @@ mod engine {
       }
       flatten_rules(parsed, &mut rules, &mut simple_classes, &mut font_faces);
       // Exact LH `unused-css.js` denominator: full `slice.len()` (includes @keyframes, comments, etc.)
-      sheet_stats.push((label, transfer_bytes, slice.len(), sheet_used_bytes));
+      sheet_stats.push((label.into_owned(), transfer_bytes, slice.len(), sheet_used_bytes));
     }
 
     // 2) Bucket complex selectors by id / class / tag / attr / root_only (eliminating universal explosion!)
