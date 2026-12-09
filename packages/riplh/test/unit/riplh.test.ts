@@ -49,29 +49,12 @@ describe('riplh native NAPI engine', () => {
     expect(blocked.lhr.audits['interaction-to-next-paint']?.score).toBeGreaterThanOrEqual(0.95)
   })
 
-<<<<<<< HEAD
-<<<<<<< HEAD
   it('discovers the same ordered subresources as a full page snapshot', () => {
     const manifest = extractSubresourceManifest(manifestInput)
     expect(manifest).toEqual(expectedManifest)
     expect(manifest).toEqual(extractPageSnapshot(manifestInput).manifest)
-=======
-  it('reports the exact failing controls after DOMContentLoaded in auditUrl', async () => {
-    const url = 'https://example.com/settings'
-    const { lhr } = await auditUrl(url, {
-      fetch: async (input) => {
-        if (input === url)
-          return new Response(hydratedSettingsHtml, { headers: { 'content-type': 'text/html' } })
-        return new Response(null, { status: 404 })
-      },
-    })
-
-    expectHydratedSettingsFailures(lhr.audits)
->>>>>>> 557fb15 (fix(a11y): replay bounded DOMContentLoaded label and button edits)
   })
 
-=======
->>>>>>> aa593b3 (test: isolate DOM-ready regressions on both runtimes)
   it('supports two-phase snapshot and zero-HTML site-cached finalization', () => {
     const htmlWithAssets = `<!DOCTYPE html>
 <html lang="en">
