@@ -118,11 +118,36 @@ jobs:
         run: |
           pnpm exec wrangler deploy --dry-run
           jq -es 'map(select(.type == "deploy")) | last.bundle_size.gzip_bytes | numbers | . < 1000000' "$WRANGLER_OUTPUT_FILE_PATH"
-      - name: Compare two-slice fixture with Chrome and Lighthouse
+      - name: Download pinned Chrome
+        id: chrome
         run: |
           version=$(node scripts/chrome-oracle/verify.mjs --chrome-version)
           archive="$RUNNER_TEMP/chrome-linux64.zip"
           curl --fail --silent --show-error --retry 3 -o "$archive" "https://storage.googleapis.com/chrome-for-testing-public/$version/linux64/chrome-linux64.zip"
           unzip -q "$archive" -d "$RUNNER_TEMP"
+      - name: Compare two-slice fixture with Chrome and Lighthouse
+        run: |
           CHROME_PATH="$RUNNER_TEMP/chrome-linux64/chrome" pnpm test:chrome
       - run: pnpm test:attw
+      - name: Test accessibility comparison rules
+        if: ${{ !cancelled() && steps.chrome.outcome == 'success' }}
+        run: node --test scripts/chrome-oracle/a11y-diff.test.mjs
+      - name: Compare accessibility audits with Chrome and Lighthouse
+        id: a11y
+        if: ${{ !cancelled() && steps.chrome.outcome == 'success' }}
+        run: |
+          CHROME_PATH="$RUNNER_TEMP/chrome-linux64/chrome" pnpm test:chrome:a11y --output .tmp/a11y-comparison
+      - name: Add accessibility comparison to the job summary
+        if: ${{ !cancelled() && (steps.a11y.outcome == 'success' || steps.a11y.outcome == 'failure') }}
+        run: |
+          if [ -f .tmp/a11y-comparison/summary.md ]; then
+            cat .tmp/a11y-comparison/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload accessibility comparison artifacts
+        if: ${{ !cancelled() && (steps.a11y.outcome == 'success' || steps.a11y.outcome == 'failure') }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: chrome-a11y-comparison
+          path: .tmp/a11y-comparison/
+          include-hidden-files: true
+          if-no-files-found: error

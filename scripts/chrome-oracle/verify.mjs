@@ -6,9 +6,7 @@ import { launch } from 'chrome-launcher'
 import lighthouse from 'lighthouse'
 import { createAuditor } from 'riplh'
 import { comparableAudits, createTwoSliceFixture, expectedAudits, fixtureAuditIds, fixtureVersions, slices } from '../../workers/api/test/fixtures/two-slice.ts'
-
-const chromeVersion = '161.0.8200.0'
-const lighthouseVersion = '13.7.0'
+import { chromeVersion, lighthouseVersion } from './versions.mjs'
 
 if (process.argv.includes('--chrome-version')) {
   process.stdout.write(`${chromeVersion}\n`)

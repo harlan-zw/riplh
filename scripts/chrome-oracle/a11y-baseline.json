@@ -1,0 +1,25 @@
+{
+  "hydrated-settings": {
+    "button-name": {
+      "riplhOutcome": "fail",
+      "missingNodes": ["action-secondary"],
+      "unexpectedNodes": ["action-primary"]
+    },
+    "label": {
+      "riplhOutcome": "pass",
+      "missingNodes": ["email-input"],
+      "unexpectedNodes": []
+    },
+    "color-contrast": {
+      "riplhOutcome": "fail",
+      "missingNodes": [],
+      "unexpectedNodes": ["instructions"]
+    }
+  },
+  "client-rendered-controls": {
+    "button-name": { "riplhOutcome": "notApplicable", "missingNodes": [], "unexpectedNodes": [] },
+    "label": { "riplhOutcome": "notApplicable", "missingNodes": [], "unexpectedNodes": [] },
+    "target-size": { "riplhOutcome": "notApplicable", "missingNodes": [], "unexpectedNodes": [] },
+    "color-contrast": { "riplhOutcome": "notApplicable", "missingNodes": [], "unexpectedNodes": [] }
+  }
+}
