@@ -38,8 +38,16 @@ interface PageAuditRow {
 
 const MAX_CACHED_ASSETS_IN_BLOB = 64
 
+export function siteAssetCachePrefix(tenantId: string, siteKey: string): string {
+  return `assets/v1/${encodeURIComponent(tenantId)}/${encodeURIComponent(siteKey)}/`
+}
+
+export function siteLhrPrefix(tenantId: string, siteKey: string): string {
+  return `lhr/v1/${encodeURIComponent(tenantId)}/${encodeURIComponent(siteKey)}/`
+}
+
 export function siteAssetCacheKey(tenantId: string, siteKey: string, buildKey: string): string {
-  return `assets/v1/${encodeURIComponent(tenantId)}/${encodeURIComponent(siteKey)}/${encodeURIComponent(buildKey)}.json`
+  return `${siteAssetCachePrefix(tenantId, siteKey)}${encodeURIComponent(buildKey)}.json`
 }
 
 export async function loadSiteAssetCache(
@@ -331,13 +339,37 @@ export async function pruneExpiredRecords(
   }
 }
 
-/** Delete all stored `page_audits` and `slice_jobs` for one tenant-scoped Site. */
+async function deleteR2Prefix(
+  cache: R2BucketLike | undefined,
+  prefix: string,
+  maxPages = 20,
+): Promise<number> {
+  if (!cache?.list || !cache?.delete)
+    return 0
+  let deleted = 0
+  let cursor: string | undefined
+  for (let page = 0; page < maxPages; page++) {
+    const listed = await cache.list({ prefix, cursor, limit: 500 })
+    const keys = listed.objects.map(obj => obj.key)
+    if (keys.length > 0) {
+      await cache.delete(keys)
+      deleted += keys.length
+    }
+    if (!listed.truncated || !listed.cursor)
+      break
+    cursor = listed.cursor
+  }
+  return deleted
+}
+
+/** Delete all stored D1 `page_audits`, `slice_jobs`, and R2 `assets/v1/` + `lhr/v1/` blobs for one tenant-scoped Site. */
 export async function deleteSiteRecords(
   db: D1DatabaseLike,
   tenantId: string,
   siteKey: string,
-): Promise<{ pageAuditsDeleted: number, sliceJobsDeleted: number }> {
-  const [auditsRes, jobsRes] = await Promise.all([
+  cache?: R2BucketLike,
+): Promise<{ pageAuditsDeleted: number, sliceJobsDeleted: number, cacheObjectsDeleted: number }> {
+  const [auditsRes, jobsRes, assetsDeleted, lhrsDeleted] = await Promise.all([
     db
       .prepare('DELETE FROM page_audits WHERE tenant_id = ? AND site_key = ?')
       .bind(tenantId, siteKey)
@@ -346,10 +378,13 @@ export async function deleteSiteRecords(
       .prepare('DELETE FROM slice_jobs WHERE tenant_id = ? AND site_key = ?')
       .bind(tenantId, siteKey)
       .run(),
+    deleteR2Prefix(cache, siteAssetCachePrefix(tenantId, siteKey)),
+    deleteR2Prefix(cache, siteLhrPrefix(tenantId, siteKey)),
   ])
   return {
     pageAuditsDeleted: Number((auditsRes.meta as { changes?: number } | undefined)?.changes ?? 0),
     sliceJobsDeleted: Number((jobsRes.meta as { changes?: number } | undefined)?.changes ?? 0),
+    cacheObjectsDeleted: assetsDeleted + lhrsDeleted,
   }
 }
 
