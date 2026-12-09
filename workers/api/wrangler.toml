@@ -27,4 +27,4 @@ max_concurrency = 4
 max_retries = 3
 
 [triggers]
-crons = ["0 4 * * *"]
+crons = [ "0 4 * * *" ]
