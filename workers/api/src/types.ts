@@ -60,6 +60,11 @@ export interface ExecutionContextLike {
   passThroughOnException?: () => void
 }
 
+export interface ScheduledEventLike {
+  readonly cron: string
+  readonly scheduledTime: number
+}
+
 export interface WorkerEnv {
   DB: D1DatabaseLike
   CACHE: R2BucketLike

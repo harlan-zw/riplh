@@ -241,6 +241,117 @@ export async function listSitePageAudits(
 }
 
 export const DEFAULT_STALE_SLICE_JOB_MS = 10 * 60_000
+export const DEFAULT_SLICE_JOB_RETENTION_MS = 30 * 24 * 60 * 60_000
+export const DEFAULT_PAGE_AUDIT_RETENTION_MS = 90 * 24 * 60 * 60_000
+export const DEFAULT_PRUNE_BATCH_LIMIT = 500
+export const DEFAULT_PRUNE_MAX_BATCHES = 20
+
+export interface PruneExpiredResult {
+  staleJobsReconciled: number
+  sliceJobsDeleted: number
+  pageAuditsDeleted: number
+}
+
+/**
+ * Reconcile abandoned queued jobs across all tenants and prune expired
+ * `slice_jobs` (30d) and `page_audits` (90d) in bounded batches so the
+ * daily scheduled handler stays within D1 statement and Worker CPU limits
+ * without adding write-amplifying secondary indexes.
+ */
+export async function pruneExpiredRecords(
+  db: D1DatabaseLike,
+  opts?: {
+    nowMs?: number
+    staleJobMs?: number
+    sliceJobRetentionMs?: number
+    pageAuditRetentionMs?: number
+    batchLimit?: number
+    maxBatches?: number
+  },
+): Promise<PruneExpiredResult> {
+  const now = opts?.nowMs ?? Date.now()
+  const staleCutoff = now - (opts?.staleJobMs ?? DEFAULT_STALE_SLICE_JOB_MS)
+  const sliceJobCutoff = now - (opts?.sliceJobRetentionMs ?? DEFAULT_SLICE_JOB_RETENTION_MS)
+  const pageAuditCutoff = now - (opts?.pageAuditRetentionMs ?? DEFAULT_PAGE_AUDIT_RETENTION_MS)
+  const batchLimit = Math.max(1, Math.floor(opts?.batchLimit ?? DEFAULT_PRUNE_BATCH_LIMIT))
+  const maxBatches = Math.max(1, Math.floor(opts?.maxBatches ?? DEFAULT_PRUNE_MAX_BATCHES))
+
+  const staleRes = await db
+    .prepare(
+      `UPDATE slice_jobs
+       SET status = 'failed', error = ?, completed_at = ?
+       WHERE status = 'queued' AND created_at <= ?`,
+    )
+    .bind('Stale queued job timed out (isolate interrupted or queue delivery expired)', now, staleCutoff)
+    .run()
+  const staleJobsReconciled = Number((staleRes.meta as { changes?: number } | undefined)?.changes ?? 0)
+
+  let sliceJobsDeleted = 0
+  for (let i = 0; i < maxBatches; i++) {
+    const res = await db
+      .prepare(
+        `DELETE FROM slice_jobs
+         WHERE job_id IN (
+           SELECT job_id FROM slice_jobs
+           WHERE status != 'queued' AND created_at < ?
+           LIMIT ?
+         )`,
+      )
+      .bind(sliceJobCutoff, batchLimit)
+      .run()
+    const deleted = Number((res.meta as { changes?: number } | undefined)?.changes ?? 0)
+    sliceJobsDeleted += deleted
+    if (deleted < batchLimit)
+      break
+  }
+
+  let pageAuditsDeleted = 0
+  for (let i = 0; i < maxBatches; i++) {
+    const res = await db
+      .prepare(
+        `DELETE FROM page_audits
+         WHERE (tenant_id, site_key, page_key) IN (
+           SELECT tenant_id, site_key, page_key FROM page_audits
+           WHERE audited_at < ?
+           LIMIT ?
+         )`,
+      )
+      .bind(pageAuditCutoff, batchLimit)
+      .run()
+    const deleted = Number((res.meta as { changes?: number } | undefined)?.changes ?? 0)
+    pageAuditsDeleted += deleted
+    if (deleted < batchLimit)
+      break
+  }
+
+  return {
+    staleJobsReconciled,
+    sliceJobsDeleted,
+    pageAuditsDeleted,
+  }
+}
+
+/** Delete all stored `page_audits` and `slice_jobs` for one tenant-scoped Site. */
+export async function deleteSiteRecords(
+  db: D1DatabaseLike,
+  tenantId: string,
+  siteKey: string,
+): Promise<{ pageAuditsDeleted: number, sliceJobsDeleted: number }> {
+  const [auditsRes, jobsRes] = await Promise.all([
+    db
+      .prepare('DELETE FROM page_audits WHERE tenant_id = ? AND site_key = ?')
+      .bind(tenantId, siteKey)
+      .run(),
+    db
+      .prepare('DELETE FROM slice_jobs WHERE tenant_id = ? AND site_key = ?')
+      .bind(tenantId, siteKey)
+      .run(),
+  ])
+  return {
+    pageAuditsDeleted: Number((auditsRes.meta as { changes?: number } | undefined)?.changes ?? 0),
+    sliceJobsDeleted: Number((jobsRes.meta as { changes?: number } | undefined)?.changes ?? 0),
+  }
+}
 
 export async function createSliceJobRow(
   db: D1DatabaseLike,
