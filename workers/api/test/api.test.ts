@@ -655,7 +655,12 @@ describe('riplh-api Cloudflare Worker (live workerd + D1 + R2 + Queue)', () => {
       .all<{ page_key: string }>()
     expect(remainingAudits.results.map(r => r.page_key)).toEqual(['/fresh'])
 
-    // DELETE /v1/sites/:siteKey/audits purges only the authenticated tenant's Site.
+    // Seed R2 asset cache + LHR blobs for `prune.example` and a sibling Site to verify scoped deletion.
+    await testEnv.CACHE.put('assets/v1/nuxtseo-pro/prune.example/b1.json', JSON.stringify({ version: 1 }))
+    await testEnv.CACHE.put('lhr/v1/nuxtseo-pro/prune.example/abc-1.json', JSON.stringify({ lhr: true }))
+    await testEnv.CACHE.put('assets/v1/nuxtseo-pro/keep.example/b1.json', JSON.stringify({ version: 1 }))
+
+    // DELETE /v1/sites/:siteKey/audits purges only the authenticated tenant's Site (D1 + R2).
     const delRes = await handleFetch(
       new Request('https://api.riplh.test/v1/sites/prune.example/audits', {
         method: 'DELETE',
@@ -664,10 +669,20 @@ describe('riplh-api Cloudflare Worker (live workerd + D1 + R2 + Queue)', () => {
       testEnv,
     )
     expect(delRes.status).toBe(200)
-    const delBody = await delRes.json() as { ok: boolean, pageAuditsDeleted: number, sliceJobsDeleted: number }
+    const delBody = await delRes.json() as {
+      ok: boolean
+      pageAuditsDeleted: number
+      sliceJobsDeleted: number
+      cacheObjectsDeleted: number
+    }
     expect(delBody.ok).toBe(true)
     expect(delBody.pageAuditsDeleted).toBe(1)
     expect(delBody.sliceJobsDeleted).toBeGreaterThanOrEqual(1)
+    expect(delBody.cacheObjectsDeleted).toBe(2)
+
+    expect(await testEnv.CACHE.get('assets/v1/nuxtseo-pro/prune.example/b1.json')).toBeNull()
+    expect(await testEnv.CACHE.get('lhr/v1/nuxtseo-pro/prune.example/abc-1.json')).toBeNull()
+    expect(await testEnv.CACHE.get('assets/v1/nuxtseo-pro/keep.example/b1.json')).not.toBeNull()
 
     const afterDelete = await db
       .prepare('SELECT COUNT(*) as c FROM page_audits WHERE tenant_id = ? AND site_key = ?')

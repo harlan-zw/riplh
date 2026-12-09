@@ -163,10 +163,10 @@ export async function handleFetch(
     return jsonResponse({ siteKey, count: audits.length, audits }, 200, requestId)
   }
 
-  // DELETE /v1/sites/:siteKey/audits — purge all retained audits and slice jobs for one Site
+  // DELETE /v1/sites/:siteKey/audits — purge all retained audits, slice jobs, and R2 blobs for one Site
   if (request.method === 'DELETE' && siteMatch) {
     const siteKey = decodeURIComponent(siteMatch[1]!)
-    const deleted = await deleteSiteRecords(env.DB, tenantId, siteKey)
+    const deleted = await deleteSiteRecords(env.DB, tenantId, siteKey, env.CACHE)
     return jsonResponse({ ok: true, siteKey, ...deleted }, 200, requestId)
   }
 
