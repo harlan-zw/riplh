@@ -87,7 +87,17 @@ jobs:
         with:
           workspaces: crates -> target
       - run: pnpm install --frozen-lockfile
+      - name: Check the generated Lighthouse schema
+        run: pnpm schema:check
       - run: pnpm build
+      - name: Compare redirects-http with pinned Chrome and Lighthouse
+        run: |
+          version=$(node scripts/chrome-oracle/redirects.mjs --chrome-version)
+          dir="$RUNNER_TEMP/riplh-redirects-chrome"
+          mkdir -p "$dir"
+          curl --fail --silent --show-error --retry 3 -o "$dir/chrome.zip" "https://storage.googleapis.com/chrome-for-testing-public/$version/linux64/chrome-linux64.zip"
+          unzip -q "$dir/chrome.zip" -d "$dir"
+          CHROME_PATH="$dir/chrome-linux64/chrome" pnpm test:redirects
       - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm test

@@ -1,4 +1,4 @@
-//! Exact Lighthouse 13.5.0 `LHR` (Lighthouse Result) JSON builder driven directly by `lh_schema.rs`.
+//! Lighthouse result JSON builder using the audit references in `lh_schema.rs`.
 
 use std::collections::BTreeMap;
 
@@ -212,7 +212,7 @@ fn build_categories(
       CategoryResult {
         id: "agentic-browsing".to_string(),
         title: "Agentic Browsing".to_string(),
-        description: "Checks how well AI agents can discover, understand, and interact with this page (Lighthouse 13.5).".to_string(),
+        description: "Checks how well AI agents can discover, understand, and interact with this page.".to_string(),
         score: compute_fraction_score(&refs, audits),
         category_score_display_mode: Some("fraction".to_string()),
         audit_refs: refs,

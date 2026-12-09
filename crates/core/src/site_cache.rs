@@ -7,7 +7,7 @@
 //!    warm cached stylesheets/assets), emits a compact `PageSnapshot`, and lets the caller drop raw HTML.
 //! 3. `finalize_page_audit` — pure zero-HTML, zero-network merge inside `pro:enrich-slice` / `analyze-slice`
 //!    that combines `PageSnapshot` + cached subresource summaries + site-level `robots.txt`/`llms.txt`/`ard`
-//!    into a complete Lighthouse 13.5.0 `FullAuditOutput`.
+//!    into a complete `FullAuditOutput`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -535,6 +535,11 @@ pub fn finalize_page_audit(input: &FinalizePageInput) -> FinalizedAuditOutput {
     crux: input.crux.clone(),
     options: snap.options.clone(),
   };
+
+  // Stored snapshots may contain an older result for this URL-only audit.
+  if let Some(result) = audits.get_mut("redirects-http") {
+    *result = AuditEntry::Typed(crate::audits::best_practices::audit_redirects_http(&shell_input));
+  }
 
   // Optional real-user CrUX field metrics supplied at Phase 2 finalize
   if let Some(c) = &input.crux {
