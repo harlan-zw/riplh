@@ -237,6 +237,9 @@ export function createEngineApi(bindings: EngineBindings & {
         if (res.status >= 300 && res.status < 400) {
           const loc = res.headers.get('location')
           if (loc) {
+            await res.body?.cancel().catch(() => {})
+            if (hop === 7)
+              throw new Error(`Too many redirects for ${url}`)
             redirectChain.push(current)
             current = new URL(loc, current).href
             continue

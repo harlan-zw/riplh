@@ -65,7 +65,9 @@
     "test:attw": "attw --pack",
     "prepack": "pnpm run build"
   },
-  "dependencies": {},
+  "dependencies": {
+    "saxes": "catalog:"
+  },
   "optionalDependencies": {
     "@riplh/rust-darwin-arm64": "workspace:*",
     "@riplh/rust-darwin-x64": "workspace:*",
