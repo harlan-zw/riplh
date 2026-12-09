@@ -9,6 +9,8 @@ use crate::audits::js_libs::{LibraryDetection, detect_js_libraries};
 use crate::audits::legacy_js::{LegacyJsFinding, detect_legacy_js};
 use crate::html::Document;
 use crate::input::AuditInput;
+#[cfg(feature = "js-ast")]
+use crate::js_eval::dom_ready::{self, AttrEdit};
 use crate::js_eval::{PrepaintEvalResult, eval_prepaint_scripts};
 use crate::site_cache::CachedScriptSummary;
 use crate::sourcemaps::{SourceMapReport, analyze_source_map};
@@ -33,6 +35,8 @@ pub struct JsAnalysis {
   pub has_theme_toggle_script: bool,
   /// Moonshot C: exact symbolic pre-paint evaluation result (mutations applied to Document).
   pub prepaint: PrepaintEvalResult,
+  #[cfg(feature = "js-ast")]
+  pub(crate) dom_ready_handlers: Vec<Vec<AttrEdit>>,
   /// Imperative WebMCP tools discovered via AST (`navigator.modelContext.registerTool(...)`).
   pub imperative_webmcp_tools: Vec<ImperativeWebMcpTool>,
   /// Static paste-blocking handlers (`addEventListener('paste', ... preventDefault)`).
@@ -136,6 +140,117 @@ pub fn analyze_single_script(
   }
 }
 
+#[cfg(feature = "js-ast")]
+fn dom_ready_handlers(doc: &Document, input: &AuditInput) -> Vec<Vec<AttrEdit>> {
+  // A truncated document or a script policy can change which listeners actually run.
+  fn has_script_policy(policy: &str) -> bool {
+    policy.split([';', ',']).filter_map(|part| part.split_ascii_whitespace().next()).any(|name| {
+      ["default-src", "script-src", "script-src-elem", "sandbox"].iter().any(|dir| name.eq_ignore_ascii_case(dir))
+    })
+  }
+  if doc.dom_truncated
+    || doc.html_truncated
+    || doc.has_ambiguous_script_end
+    || input.header("content-security-policy").is_some_and(has_script_policy)
+  {
+    return Vec::new();
+  }
+  let mut handlers = Vec::new();
+  let mut remaining_edits = 32;
+  let mut remaining_bytes = 32 * 1024usize;
+  for id in doc.element_ids() {
+    let el = doc.element(id).unwrap();
+    if el.in_template {
+      continue;
+    }
+    // The DOM parser can expose text inside these legacy elements as phantom nodes.
+    if matches!(el.tag.as_str(), "noembed" | "noframes" | "plaintext") {
+      return Vec::new();
+    }
+    if el.tag == "meta"
+      && el.attr("http-equiv").is_some_and(|s| s.eq_ignore_ascii_case("content-security-policy"))
+      && el.attr("content").is_some_and(has_script_policy)
+    {
+      return Vec::new();
+    }
+    // Other event handlers can overwrite the edits. Named DOM properties can
+    // also shadow document methods or the attribute methods on a form.
+    if el.attrs.iter().any(|(name, value)| {
+      (name.starts_with("on") && !value.trim().is_empty())
+        || (matches!(name.as_str(), "id" | "name")
+          && matches!(value.as_str(), "addEventListener" | "getElementById" | "setAttribute" | "removeAttribute"))
+    }) {
+      return Vec::new();
+    }
+    if el.tag != "script" || doc.has_ancestor_tag(id, "template") || doc.has_ancestor_tag(id, "noscript") {
+      continue;
+    }
+    let ty = el.attr("type").unwrap_or("").trim();
+    if ["application/json", "application/ld+json", "importmap", "speculationrules", "text/plain"].iter().any(|t| ty.eq_ignore_ascii_case(t)) {
+      continue;
+    }
+    if el.has_attr("nomodule") && !ty.eq_ignore_ascii_case("module") {
+      continue;
+    }
+    if el.in_svg || el.has_attr("src") || el.has_attr("language") || el.has_attr("for") || el.has_attr("event")
+      || (!ty.is_empty() && !["text/javascript", "application/javascript", "text/ecmascript"].iter().any(|t| ty.eq_ignore_ascii_case(t)))
+    {
+      return Vec::new();
+    }
+    // The HTML parser retains a classic script's raw source in one text node.
+    let Some(code) = doc.children(id).find_map(|child| doc.nodes[child].as_text()) else { continue };
+    let Some(rest) = remaining_bytes.checked_sub(code.len()) else { return Vec::new() };
+    remaining_bytes = rest;
+    if !dom_ready::collect(code, &mut handlers, &mut remaining_edits) {
+      return Vec::new();
+    }
+  }
+  handlers
+}
+
+#[cfg(all(test, feature = "js-ast"))]
+#[test]
+fn dom_ready_requires_an_executable_and_unambiguous_registration() {
+  let listener = "<script>document.addEventListener('DOMContentLoaded', () => {
+    document.getElementById('a').removeAttribute('aria-label')
+  })</script>";
+  let count = |html: &str, csp: Option<&str>| {
+    let mut input = AuditInput::minimal("https://example.org", html);
+    if let Some(policy) = csp {
+      input.headers.insert("Content-Security-Policy".into(), policy.into());
+    }
+    analyze_scripts(&Document::parse(html), &input).dom_ready_handlers.len()
+  };
+  assert_eq!(count(listener, None), 1);
+  assert_eq!(count(&listener.replace("</script>", "</SCRIPT \t>"), None), 1);
+  assert_eq!(count(&format!("<script type='application/json'>{{}}</script>{listener}{listener}"), Some("img-src 'self'")), 2);
+  assert_eq!(count(listener, Some("script-src 'none'")), 0);
+  for surrounding in [
+    "<meta http-equiv='Content-Security-Policy' content=\"default-src 'self'\">",
+    "<script src='/app.js'></script>",
+    "<script>initialize()</script>",
+    "<img onload='initialize()'>",
+    "<form name='getElementById'></form>",
+  ] {
+    assert_eq!(count(&format!("{listener}{surrounding}"), None), 0, "{surrounding}");
+  }
+  for ineligible in [
+    format!("<template>{listener}</template>"),
+    format!("<noscript>{listener}</noscript>"),
+    format!("<noembed>{listener}</noembed>"),
+    format!("<noframes>{listener}</noframes>"),
+    format!("<plaintext>{listener}"),
+    listener.replace("</script>", ""),
+    listener.replace("</script>", "</script "),
+    listener.replace("</script>", "</script broken>"),
+    listener.replace("<script>", "<script nomodule>"),
+    listener.replace("<script>", "<script type='application/json'>"),
+    listener.replace("<script>", "<script type='module'>"),
+  ] {
+    assert_eq!(count(&ineligible, None), 0, "{ineligible}");
+  }
+}
+
 pub fn analyze_scripts(doc: &Document, input: &AuditInput) -> JsAnalysis {
   let mut analysis = JsAnalysis::default();
   let is_desktop = input.options.form_factor.eq_ignore_ascii_case("desktop");
@@ -187,6 +302,11 @@ pub fn analyze_scripts(doc: &Document, input: &AuditInput) -> JsAnalysis {
     let len = code.len();
     let inline_xfer = (len as f64 * html_ratio).round() as usize;
     all_scripts.push((format!("inline-script#{}", id), code, len, inline_xfer, None, None, None, None, false));
+  }
+
+  #[cfg(feature = "js-ast")]
+  if all_scripts.iter().any(|(_, code, ..)| code.len() <= dom_ready::MAX_SCRIPT_BYTES && code.contains("DOMContentLoaded")) {
+    analysis.dom_ready_handlers = dom_ready_handlers(doc, input);
   }
 
   let cached_script_urls: std::collections::HashSet<&str> = input

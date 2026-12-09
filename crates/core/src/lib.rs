@@ -81,6 +81,10 @@ fn run_audit_with_document(input: &AuditInput, mut doc: Document) -> FullAuditOu
   if !js.prepaint.mutations.is_empty() {
     doc.apply_mutations(&js.prepaint.mutations);
   }
+  #[cfg(feature = "js-ast")]
+  if !js.dom_ready_handlers.is_empty() {
+    doc.apply_dom_ready_edits(&js.dom_ready_handlers);
+  }
 
   let is_desktop = input.options.form_factor.eq_ignore_ascii_case("desktop");
   let (vw, vh) = if is_desktop { (1350.0f32, 940.0f32) } else { (412.0f32, 823.0f32) };

@@ -10,6 +10,9 @@ use std::collections::HashMap;
 
 use crate::html::{Document, NodeId};
 
+#[cfg(feature = "js-ast")]
+pub(crate) mod dom_ready;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DomTarget {
   Html,
