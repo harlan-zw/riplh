@@ -66,6 +66,10 @@ describe('built site scan CLI', () => {
     const outsideRequests: string[] = []
     const outside = await serve((request, response) => {
       outsideRequests.push(request.url!)
+      if (request.url === '/robots.txt') {
+        response.writeHead(404).end()
+        return
+      }
       response.writeHead(200, { 'content-type': 'text/css', 'cache-control': 'public, max-age=60' })
       response.end('body { color: #111; }')
     })
@@ -158,11 +162,11 @@ describe('built site scan CLI', () => {
     })
     expect(requests.filter(path => path === '/index.xml')).toHaveLength(1)
     expect(requests.filter(path => path === '/site.css')).toHaveLength(1)
-    expect(outsideRequests).toEqual(['/asset.css'])
+    expect(outsideRequests).toEqual(['/robots.txt', '/asset.css'])
 
     const scoped = await output(spawnCli(['scan', '--urls', '-', '--same-origin-assets'], `${origin}/page?a=1&b=2\n`))
     expect(scoped.exitCode).toBe(0)
-    expect(outsideRequests).toEqual(['/asset.css'])
+    expect(outsideRequests).toEqual(['/robots.txt', '/asset.css'])
   }, 10_000)
 
   it('accepts URL files and stdin, reports the intentional limit and preserves the single-page CLI', async () => {
