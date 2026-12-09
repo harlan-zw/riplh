@@ -2,7 +2,8 @@
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-  Argument, AssignmentTarget, CallExpression, Expression, FunctionBody, Statement, StringLiteral,
+  Argument, AssignmentExpression, AssignmentTarget, CallExpression, Expression, FunctionBody,
+  Statement, StringLiteral,
 };
 use oxc_parser::Parser;
 use oxc_span::SourceType;
@@ -11,17 +12,31 @@ pub(crate) const MAX_SCRIPT_BYTES: usize = 8_192;
 const MAX_SCRIPT_STATEMENTS: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct AttrEdit {
-  pub(crate) id: String,
-  pub(crate) name: &'static str,
-  pub(crate) value: Option<String>,
+pub(crate) enum Edit {
+  Attribute {
+    id: String,
+    name: &'static str,
+    value: Option<String>,
+  },
+  Color {
+    id: String,
+    value: String,
+  },
+}
+
+impl Edit {
+  pub(crate) fn id(&self) -> &str {
+    match self {
+      Self::Attribute { id, .. } | Self::Color { id, .. } => id,
+    }
+  }
 }
 
 /// Append one list of edits per registered listener, in registration order.
 /// An unsupported or over-budget script leaves both outputs unchanged.
 pub(crate) fn collect(
   code: &str,
-  handlers: &mut Vec<Vec<AttrEdit>>,
+  handlers: &mut Vec<Vec<Edit>>,
   remaining_edits: &mut usize,
 ) -> bool {
   if code.len() > MAX_SCRIPT_BYTES {
@@ -106,7 +121,7 @@ fn listener_body<'a, 'ast>(expression: &'a Expression<'ast>) -> Option<&'a Funct
   }
 }
 
-fn collect_handler(body: &FunctionBody<'_>, edit_fuel: &mut usize) -> Option<Vec<AttrEdit>> {
+fn collect_handler(body: &FunctionBody<'_>, edit_fuel: &mut usize) -> Option<Vec<Edit>> {
   if body
     .directives
     .iter()
@@ -115,24 +130,24 @@ fn collect_handler(body: &FunctionBody<'_>, edit_fuel: &mut usize) -> Option<Vec
     return None;
   }
   let mut edits = Vec::new();
-  for (index, statement) in body.statements.iter().enumerate() {
+  for statement in &body.statements {
     if matches!(statement, Statement::EmptyStatement(_)) {
       continue;
     }
     let Statement::ExpressionStatement(statement) = statement else {
       return None;
     };
-    if index + 1 == body.statements.len() && is_trailing_color_assignment(&statement.expression) {
-      break;
-    }
-    let edit = attr_edit(&statement.expression)?;
+    let edit = match statement.expression.without_parentheses() {
+      Expression::AssignmentExpression(assignment) => color_edit(assignment)?,
+      expression => attr_edit(expression)?,
+    };
     *edit_fuel = edit_fuel.checked_sub(1)?;
     edits.push(edit);
   }
   Some(edits)
 }
 
-fn attr_edit(expression: &Expression<'_>) -> Option<AttrEdit> {
+fn attr_edit(expression: &Expression<'_>) -> Option<Edit> {
   let (target, name, value) = if let Some((target, call)) = member_call(expression, "setAttribute")
   {
     let [name, value] = call.arguments.as_slice() else {
@@ -151,32 +166,35 @@ fn attr_edit(expression: &Expression<'_>) -> Option<AttrEdit> {
     "for" => "for",
     _ => return None,
   };
-  Some(AttrEdit {
+  Some(Edit::Attribute {
     id: element_id(target)?.to_owned(),
     name,
     value: value.map(str::to_owned),
   })
 }
 
-// A final color assignment cannot change these attribute values. If its target is missing,
-// the listener throws after its preceding edits, and event dispatch continues.
-fn is_trailing_color_assignment(expression: &Expression<'_>) -> bool {
-  let Expression::AssignmentExpression(assignment) = expression.without_parentheses() else {
-    return false;
-  };
+fn color_edit(assignment: &AssignmentExpression<'_>) -> Option<Edit> {
   let AssignmentTarget::StaticMemberExpression(color) = &assignment.left else {
-    return false;
+    return None;
   };
   let Expression::StaticMemberExpression(style) = color.object.without_parentheses() else {
-    return false;
+    return None;
   };
-  assignment.operator.is_assign()
-    && !color.optional
-    && color.property.name == "color"
-    && !style.optional
-    && style.property.name == "style"
-    && element_id(&style.object).is_some()
-    && matches!(assignment.right.without_parentheses(), Expression::StringLiteral(s) if string_literal(s).is_some())
+  if !assignment.operator.is_assign()
+    || color.optional
+    || color.property.name != "color"
+    || style.optional
+    || style.property.name != "style"
+  {
+    return None;
+  }
+  let Expression::StringLiteral(value) = assignment.right.without_parentheses() else {
+    return None;
+  };
+  Some(Edit::Color {
+    id: element_id(&style.object)?.to_owned(),
+    value: string_literal(value)?.to_owned(),
+  })
 }
 
 fn element_id<'a>(expression: &'a Expression<'_>) -> Option<&'a str> {
@@ -230,38 +248,47 @@ mod tests {
   use super::*;
 
   #[test]
-  fn collects_ordered_listener_batches_and_ignores_the_final_color_write() {
+  fn collects_ordered_attribute_and_color_edits() {
     let code = r#"
       'use strict';
       document.addEventListener("DOMContentLoaded", () => {
-        document.getElementById('first').setAttribute('aria-label', 'Open\x20settings')
+        document.getElementById('first').setAttribute('aria-label', 'Open\x20settings');
+        (document.getElementById('style-target').style.color = ('\x23\u0031\u0031\u0031'));
         document.getElementById('first').removeAttribute('for')
-        document.getElementById('style-target').style.color = '#111'
+        document.getElementById('style-target').style.color = ''
       });
       document.addEventListener('DOMContentLoaded', function () {
         document.getElementById('second').setAttribute('for', 'control');
       });
     "#;
     let mut handlers = Vec::new();
-    let mut remaining = 3;
+    let mut remaining = 5;
     assert!(collect(code, &mut handlers, &mut remaining));
     assert_eq!(remaining, 0);
     assert_eq!(
       handlers,
       [
         vec![
-          AttrEdit {
+          Edit::Attribute {
             id: "first".into(),
             name: "aria-label",
             value: Some("Open settings".into())
           },
-          AttrEdit {
+          Edit::Color {
+            id: "style-target".into(),
+            value: "#111".into()
+          },
+          Edit::Attribute {
             id: "first".into(),
             name: "for",
             value: None
           },
+          Edit::Color {
+            id: "style-target".into(),
+            value: String::new()
+          }
         ],
-        vec![AttrEdit {
+        vec![Edit::Attribute {
           id: "second".into(),
           name: "for",
           value: Some("control".into())
@@ -275,11 +302,20 @@ mod tests {
     let registration = "document.addEventListener('DOMContentLoaded', () => {";
     let edit = "document.getElementById('target').removeAttribute('aria-label');";
     let mut handlers = Vec::new();
-    let mut remaining = 2;
+    let mut remaining = 4;
 
     for extra in [
       "document.getElementById = fake;",
       "document.getElementById('target').style.color = getColor();",
+      "document.getElementById('target').style.color = 1;",
+      "document.getElementById('target').style.color += '#111';",
+      "document.getElementById('target').style['color'] = '#111';",
+      "document.getElementById('target')['style'].color = '#111';",
+      "document.getElementById('target').style.backgroundColor = '#111';",
+      "document.getElementById('target').setAttribute('style', 'color: #111');",
+      "document.getElementById('target').removeAttribute('style');",
+      "document.getElementById('target').setAttribute('color', '#111');",
+      r"document.getElementById('target').style.color = '\uD800';",
       "document.getElementById('target').style.color = '#111'; throw Error();",
       "var document;",
       "if (condition) { return; }",
@@ -289,7 +325,7 @@ mod tests {
       let code = format!("{registration}{edit}}}); {registration}{edit}{extra}}});");
       assert!(!collect(&code, &mut handlers, &mut remaining), "{code}");
       assert!(handlers.is_empty());
-      assert_eq!(remaining, 2);
+      assert_eq!(remaining, 4);
     }
 
     for code in [
@@ -300,7 +336,7 @@ mod tests {
     ] {
       assert!(!collect(&code, &mut handlers, &mut remaining), "{code}");
       assert!(handlers.is_empty());
-      assert_eq!(remaining, 2);
+      assert_eq!(remaining, 4);
     }
   }
 
@@ -308,7 +344,7 @@ mod tests {
   fn rejects_scripts_beyond_the_remaining_edit_budget() {
     let code = "document.addEventListener('DOMContentLoaded', () => {
       document.getElementById('target').setAttribute('aria-label', 'first');
-      document.getElementById('target').setAttribute('aria-label', 'last');
+      document.getElementById('target').style.color = '#111';
     });";
     let mut handlers = Vec::new();
     let mut remaining = 1;

@@ -1,11 +1,4 @@
 {
-  "hydrated-settings": {
-    "color-contrast": {
-      "riplhOutcome": "fail",
-      "missingNodes": [],
-      "unexpectedNodes": ["instructions"]
-    }
-  },
   "client-rendered-controls": {
     "button-name": { "riplhOutcome": "notApplicable", "missingNodes": [], "unexpectedNodes": [] },
     "label": { "riplhOutcome": "notApplicable", "missingNodes": [], "unexpectedNodes": [] },
