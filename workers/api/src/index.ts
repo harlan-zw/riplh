@@ -20,8 +20,7 @@ import {
   reconcileStaleSliceJobs,
 } from './storage.js'
 
-export const RIPLH_PRIORITY_HEADER = 'x-riplh-priority'
-export const RIPLH_SIGNATURE_HEADER = 'x-riplh-signature'
+const RIPLH_SIGNATURE_HEADER = 'x-riplh-signature'
 
 function jsonResponse(body: unknown, status = 200, requestId?: string): Response {
   const headers: Record<string, string> = { 'content-type': 'application/json; charset=utf-8' }

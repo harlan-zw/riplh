@@ -69,6 +69,28 @@ export default {
 }
 ```
 
+## Worker slice benchmark
+
+With Node.js 24 and the repository toolchain, run the benchmark from the repository root:
+
+```bash
+pnpm install --frozen-lockfile
+pnpm build
+pnpm bench:worker --reps 10 --out .tmp/worker-slice-25/report.json --profile-dir .tmp/worker-slice-25
+```
+
+`pnpm bench:worker` runs one repetition. Each repetition starts a fresh local workerd instance with empty D1 and R2 and applies the API migrations. The runner calls `POST /v1/slices` over HTTP, and the production Worker fetches a loopback origin serving 25 documentation pages. All pages share a base stylesheet and script. Five also use a stylesheet whose update fixes a contrast failure without changing any HTML.
+
+| Phase | Pages audited | Pages unchanged | D1 audit writes | R2 puts | HTML bodies | Shared CSS bodies |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cold | 25 | 0 | 25 | 26 | 25 | 1 |
+| Unchanged | 0 | 25 | 0 | 0 | 0 | 0 |
+| Changed CSS | 5 | 20 | 5 | 6 | 5 | 1 |
+
+R2 puts include one report per audit and one site cache write in the cold and changed phases. The benchmark checks the persisted audits and reports, the exact origin requests and ETags, and the number of retained HTML bytes. Retained bytes measure the peak ASCII HTML payload in the page candidates. The report includes per-run counts and wall times plus nearest-rank p50 and p95 per phase. Wall time covers the HTTP request through JSON response parsing and excludes setup and verification.
+
+`--profile-dir` adds one separate diagnostic repetition. It saves a workerd CPU profile for each phase and records WebAssembly linear memory in the report. CI uploads the JSON report and profiles in the `worker-slice-25` artifact. Audit, cache, and fetch assertions gate the build. Timings and WASM memory are diagnostic.
+
 ## CLI
 
 ```bash

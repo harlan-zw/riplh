@@ -35,6 +35,7 @@ catalog:
   eslint: ^10.12.0
   knip: ^6.41.0
   lighthouse: 13.7.0
+  miniflare: 5.20261129.0-beta
   obuild: ^0.4.44
   typescript: npm:@typescript/typescript6@^6.0.2
   undici: 7.30.2

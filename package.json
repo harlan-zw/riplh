@@ -23,6 +23,7 @@
     "test:chrome": "node scripts/chrome-oracle/verify.mjs",
     "test:attw": "pnpm -r --parallel --filter './packages/**' run test:attw",
     "bench": "node --expose-gc bench/perf-ci.mjs --pretty",
+    "bench:worker": "node workers/api/bench/slice-25.mjs",
     "bench:rust": "cargo bench --manifest-path crates/Cargo.toml -p riplh",
     "bench:report": "node bench/analyze.ts",
     "release": "pnpm build && bumpp --all --no-commit --no-tag --no-push --output=CHANGELOG.md --execute=\"node scripts/sync-cargo-version.mjs\" packages/*/package.json",

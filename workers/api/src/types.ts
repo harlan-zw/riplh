@@ -278,6 +278,8 @@ export interface SliceAuditResponse {
     assetRefsTotal: number
     assetCacheHits: number
     assetFetches: number
+    /** Maximum decoded HTML held by page candidates, in JS string code units. */
+    retainedHtmlCodeUnits: number
     d1Writes: number
     r2Writes: number
     elapsedMs: number

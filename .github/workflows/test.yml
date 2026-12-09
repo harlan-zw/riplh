@@ -102,6 +102,15 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm test
       - run: pnpm test:worker
+      - name: Benchmark 25-page Worker ingestion
+        run: pnpm bench:worker --reps 10 --out .tmp/worker-slice-25/report.json --profile-dir .tmp/worker-slice-25
+      - name: Upload Worker ingestion benchmark
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: worker-slice-25
+          path: .tmp/worker-slice-25/
+          include-hidden-files: true
+          if-no-files-found: error
       - name: Check the API Worker stays under 1 MB gzipped
         working-directory: workers/api
         env:
