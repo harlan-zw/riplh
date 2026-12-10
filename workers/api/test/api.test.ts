@@ -790,4 +790,114 @@ describe('riplh-api Cloudflare Worker (live workerd + D1 + R2 + Queue)', () => {
       .first<{ c: number }>()
     expect(afterDelete?.c).toBe(0)
   })
+
+  it('preserves R2 asset cache and HTTP 304 page reuse when Web Bot Auth signatures rotate', async () => {
+    const testEnv = makeEnv()
+    const calls = new Map<string, number>()
+    const siteKey = 'web-bot-auth-cache.example'
+
+    const originFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      calls.set(url, (calls.get(url) ?? 0) + 1)
+      const headers = new Headers(init?.headers)
+
+      if (url.endsWith('/robots.txt'))
+        return new Response('User-agent: *\nAllow: /\n', { status: 200, headers: { 'content-type': 'text/plain' } })
+      if (url.endsWith('/llms.txt'))
+        return new Response('# Signed\n\n> Docs.\n', { status: 200, headers: { 'content-type': 'text/plain' } })
+      if (url === `https://${siteKey}/app.css`)
+        return new Response('body { color: #111; background: #fff; }', { status: 200, headers: { 'content-type': 'text/css', 'cache-control': 'public, max-age=31536000' } })
+      if (url === `https://${siteKey}/app.js`)
+        return new Response('export const ok = 1;', { status: 200, headers: { 'content-type': 'application/javascript', 'cache-control': 'public, max-age=31536000' } })
+      if (url === `https://${siteKey}/p1` || url === `https://${siteKey}/p2`) {
+        const etag = url.endsWith('/p1') ? '"p1-v1"' : '"p2-v1"'
+        if (headers.get('if-none-match') === etag)
+          return new Response(null, { status: 304 })
+        const title = url.endsWith('/p1') ? 'Signed Page 1' : 'Signed Page 2'
+        return new Response(
+          `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="description" content="Signed test."><link rel="stylesheet" href="https://${siteKey}/app.css"><script src="https://${siteKey}/app.js" defer></script><title>${title}</title></head><body><main><h1>${title}</h1></main></body></html>`,
+          { status: 200, headers: { 'content-type': 'text/html', etag } },
+        )
+      }
+      return new Response('Not found', { status: 404 })
+    }
+
+    const client = createRiplhClient({
+      baseUrl: 'https://api.riplh.test',
+      apiKey: 'sk_nuxtseo',
+      fetch: (input, init) => handleFetch(new Request(input, init), testEnv, undefined, originFetch),
+    })
+
+    // Slice 1: cold slice with first Web Bot Auth signature.
+    const run1 = await client.runSlice({
+      siteKey,
+      origin: `https://${siteKey}`,
+      buildKey: 'build-wba',
+      fetchPolicy: {
+        origin: `https://${siteKey}`,
+        userAgent: 'NuxtSEOBot/1.0 (+https://nuxtseo.com/bot)',
+        headers: {
+          'signature-agent': 'sig1="https://nuxtseo.com";type=directory',
+          'signature-input': 'sig1=("@authority");created=1796800000;expires=1796800300;nonce="nonce-1"',
+          'signature': 'sig1=:AAAA1111:',
+          'x-custom-waf-bypass': 'token-v1',
+        },
+      },
+      pages: [`https://${siteKey}/p1`, `https://${siteKey}/p2`],
+    })
+
+    expect(run1.stats?.pagesAudited).toBe(2)
+    expect(run1.stats?.assetFetches).toBe(2)
+    // Page 2 reuses both app.css and app.js fetched by page 1 within the same slice.
+    expect(run1.stats?.assetCacheHits).toBe(2)
+    expect(run1.stats?.r2Writes).toBe(1)
+
+    // Slice 2: rotated ephemeral Signature + Signature-Input must STILL reuse R2 cache and HTTP 304 pages.
+    const run2 = await client.runSlice({
+      siteKey,
+      origin: `https://${siteKey}`,
+      buildKey: 'build-wba',
+      fetchPolicy: {
+        origin: `https://${siteKey}`,
+        userAgent: 'NuxtSEOBot/1.0 (+https://nuxtseo.com/bot)',
+        headers: {
+          'signature-agent': 'sig1="https://nuxtseo.com";type=directory',
+          'signature-input': 'sig1=("@authority");created=1796803600;expires=1796803900;nonce="nonce-2"',
+          'signature': 'sig1=:BBBB2222:',
+          'x-custom-waf-bypass': 'token-v1',
+        },
+      },
+      pages: [`https://${siteKey}/p1`, `https://${siteKey}/p2`],
+    })
+
+    expect(run2.stats?.pagesAudited).toBe(0)
+    expect(run2.stats?.pagesUnchanged).toBe(2)
+    expect(run2.stats?.assetFetches).toBe(0)
+    expect(run2.stats?.assetCacheHits).toBe(4)
+    expect(run2.stats?.d1Writes).toBe(0)
+    expect(run2.stats?.r2Writes).toBe(0)
+    expect(calls.get(`https://${siteKey}/robots.txt`)).toBe(1)
+    expect(calls.get(`https://${siteKey}/app.css`)).toBe(1)
+
+    // Slice 3: changing a stable WAF bypass header MUST still invalidate assetContext and re-audit.
+    const run3 = await client.runSlice({
+      siteKey,
+      origin: `https://${siteKey}`,
+      buildKey: 'build-wba',
+      fetchPolicy: {
+        origin: `https://${siteKey}`,
+        userAgent: 'NuxtSEOBot/1.0 (+https://nuxtseo.com/bot)',
+        headers: {
+          'signature-agent': 'sig1="https://nuxtseo.com";type=directory',
+          'signature-input': 'sig1=("@authority");created=1796807200;expires=1796807500;nonce="nonce-3"',
+          'signature': 'sig1=:CCCC3333:',
+          'x-custom-waf-bypass': 'token-v2',
+        },
+      },
+      pages: [`https://${siteKey}/p1`, `https://${siteKey}/p2`],
+    })
+
+    expect(run3.stats?.pagesAudited).toBe(2)
+    expect(run3.stats?.pagesUnchanged).toBe(0)
+  })
 })

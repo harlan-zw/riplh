@@ -41,6 +41,18 @@ import {
   upsertChangedPageAudits,
 } from './storage.js'
 
+// Ephemeral per-request signing and tracing headers (e.g. RFC 9421 Web Bot Auth
+// `Signature` / `Signature-Input`) change on every slice and must not bust the
+// site asset cache or page reuse context. Stable identity and WAF headers
+// (`user-agent`, `signature-agent`, customer bypass tokens) stay in the key.
+const EPHEMERAL_CACHE_CONTEXT_HEADERS = new Set([
+  'signature',
+  'signature-input',
+  'x-request-id',
+  'traceparent',
+  'tracestate',
+])
+
 const MAX_HTML_BYTES = 2 * 1024 * 1024
 const MAX_ASSET_BYTES = 1024 * 1024
 const MAX_SITE_FILE_BYTES = 65_536
@@ -508,13 +520,15 @@ export async function runSliceAudit(
   }
 
   const origin = explicitOrigin || (validTargets[0] ? new URL(validTargets[0].target.url).origin : '')
+  const stableOriginHeaders = Object.entries(buildOriginRequestHeaders(resolvedPolicy?.origin || origin, resolvedPolicy))
+    .filter(([name]) => !EPHEMERAL_CACHE_CONTEXT_HEADERS.has(name.toLowerCase()))
+    .sort(([a], [b]) => a.localeCompare(b))
   const assetContext = await sha256(encoder.encode(JSON.stringify([
     SLICE_REUSE_VERSION,
     env.RIPLH_WORKER_VERSION?.id,
     origin,
     resolvedPolicy?.origin,
-    Object.entries(buildOriginRequestHeaders(resolvedPolicy?.origin || origin, resolvedPolicy))
-      .sort(([a], [b]) => a.localeCompare(b)),
+    stableOriginHeaders,
   ])))
   const [existingStates, { blob: siteCache, etag: siteCacheEtag }] = await Promise.all([
     loadExistingPageStates(env.DB, tenantId, req.siteKey, validTargets.map(v => v.pageKey)),
@@ -842,11 +856,20 @@ export async function runSliceAudit(
   const retainedHtmlCodeUnits = pages.reduce((sum, page) => sum + (page.input?.html.length ?? 0), 0)
   let assetRefsTotal = 0
   let assetCacheHits = 0
+  const seenFetchedAssets = new Set<string>()
   const toPersist: PageAuditWrite[] = []
   const auditedOutcomes: number[] = []
   for (const page of pages) {
     assetRefsTotal += page.assets.length
-    assetCacheHits += page.assets.filter(ref => warmAssets.has(assetKey(ref))).length
+    for (const ref of page.assets) {
+      const key = assetKey(ref)
+      if (!resolvedAssets.get(key))
+        continue
+      if (warmAssets.has(key) || seenFetchedAssets.has(key))
+        assetCacheHits++
+      else
+        seenFetchedAssets.add(key)
+    }
 
     const validDependencies = dependenciesMatch(page)
     if (page.unchanged && validDependencies) {
