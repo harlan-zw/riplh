@@ -70,14 +70,14 @@
     "saxes": "catalog:"
   },
   "optionalDependencies": {
-    "@riplh/rust-darwin-arm64": "workspace:*",
-    "@riplh/rust-darwin-x64": "workspace:*",
-    "@riplh/rust-linux-arm64-gnu": "workspace:*",
-    "@riplh/rust-linux-arm64-musl": "workspace:*",
-    "@riplh/rust-linux-x64-gnu": "workspace:*",
-    "@riplh/rust-linux-x64-musl": "workspace:*",
-    "@riplh/rust-win32-arm64-msvc": "workspace:*",
-    "@riplh/rust-win32-x64-msvc": "workspace:*"
+    "riplh-darwin-arm64": "workspace:*",
+    "riplh-darwin-x64": "workspace:*",
+    "riplh-linux-arm64-gnu": "workspace:*",
+    "riplh-linux-arm64-musl": "workspace:*",
+    "riplh-linux-x64-gnu": "workspace:*",
+    "riplh-linux-x64-musl": "workspace:*",
+    "riplh-win32-arm64-msvc": "workspace:*",
+    "riplh-win32-x64-msvc": "workspace:*"
   },
   "devDependencies": {
     "@riplh/rust-build": "workspace:*"

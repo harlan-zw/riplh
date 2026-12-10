@@ -1,5 +1,5 @@
 {
-  "name": "@riplh/rust-win32-x64-msvc",
+  "name": "riplh-win32-x64-msvc",
   "version": "0.1.0",
   "license": "MIT",
   "repository": {
