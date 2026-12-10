@@ -77,7 +77,12 @@ jobs:
         run: pnpm --filter './packages/**' run build
 
       - name: Publish platform packages
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
+          if [ -n "${NPM_TOKEN:-}" ]; then
+            export NODE_AUTH_TOKEN="$NPM_TOKEN"
+          fi
           failed=""
           for pkg in crates/node/npm/*/; do
             if [ -f "$pkg/package.json" ]; then
@@ -96,7 +101,12 @@ jobs:
           fi
 
       - name: Publish riplh
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
+          if [ -n "${NPM_TOKEN:-}" ]; then
+            export NODE_AUTH_TOKEN="$NPM_TOKEN"
+          fi
           version=$(node -p "require('./packages/riplh/package.json').version")
           if ! npm view "riplh@$version" version >/dev/null 2>&1; then
             pnpm publish --access public --no-git-checks --provenance --filter riplh
