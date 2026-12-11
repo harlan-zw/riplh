@@ -30,12 +30,12 @@ Because `riplh` does not launch a browser, it does not execute client-side JavaS
 
 ## Features
 
-- ⚡ **Zero-Chrome engine:** runs 121 of 162 Lighthouse 13.7.0 audits and axe-core accessibility rules using Rust HTML, CSS (`cssparser`/`selectors`), layout (`taffy`), and JS AST (`oxc`) analysis.
-- 🦀 **Native NAPI and Edge WASM:** runs natively in Node.js and ships a `workerd` WebAssembly bundle (~507 KB gzipped) for Cloudflare Workers with no manual WASM initialization.
-- 🗂️ **Site-wide asset caching:** deduplicates shared stylesheets, scripts, image header probes, `robots.txt`, and `llms.txt` across multi-page crawls through a two-phase zero-HTML snapshot API.
-- 🔍 **Headless site scanner:** audits a single URL, piped HTML, breadth-first crawls, XML sitemaps, or URL lists from the CLI with `robots.txt` enforcement and NDJSON output.
-- 🤖 **Agentic browsing and CrUX inputs:** evaluates `agentic-browsing` checks (`llms.txt`, ARD catalog, WebMCP signals) and upgrades performance scores when you supply real-user CrUX p75 metrics.
-- 🚦 **Browser escalation signals:** flags `emptySpaShell`, `usesImperativeWebmcp`, and `heavyJsTbtRisk` so crawlers know which pages still need a full browser scan.
+- ⚡ **Zero-Chrome engine:** runs 121 of 162 Lighthouse 13.7.0 and axe-core audits in Rust.
+- 🦀 **Node and Edge WASM:** native NAPI bindings plus ~507 KB gzipped Cloudflare Workers WASM.
+- 🗂️ **Site-wide asset cache:** reuses CSS, JS, and image analysis across multi-page crawls.
+- 🔍 **Headless CLI scanner:** crawls sites, sitemaps, or URL lists with robots.txt and NDJSON.
+- 🤖 **Agentic and CrUX ready:** checks `llms.txt` and WebMCP, and accepts CrUX p75 field data.
+- 🚦 **Browser escalation:** flags CSR shells and heavy JS pages that still need Chrome.
 
 ## Packages
 
