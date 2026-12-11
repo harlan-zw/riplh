@@ -206,6 +206,7 @@ pub struct Document {
   pub head_node: Option<NodeId>,
   pub body_node: Option<NodeId>,
   pub id_map: HashMap<String, Vec<NodeId>>,
+  pub labels_by_for: HashMap<String, Vec<NodeId>>,
   pub element_count: usize,
   pub max_depth: usize,
   pub inline_styles: Vec<String>,
@@ -237,6 +238,7 @@ impl Document {
       head_node: None,
       body_node: None,
       id_map: HashMap::new(),
+      labels_by_for: HashMap::new(),
       element_count: 0,
       max_depth: 0,
       inline_styles: Vec::new(),
@@ -461,6 +463,15 @@ impl Document {
           .find(|(k, _)| k == "id")
           .map(|(_, v)| v.clone())
           .filter(|v| !v.is_empty());
+        let label_for_val = if tag_name == "label" {
+          attrs
+            .iter()
+            .find(|(k, _)| k == "for")
+            .map(|(_, v)| v.clone())
+            .filter(|v| !v.is_empty())
+        } else {
+          None
+        };
 
         let skip_json_script_body = tag_name == "script" && is_json_data_script(&attrs);
 
@@ -488,10 +499,14 @@ impl Document {
           doc.max_depth = stack.len();
         }
 
-        if !in_template
-          && let Some(id_str) = id_val {
+        if !in_template {
+          if let Some(id_str) = id_val {
             doc.id_map.entry(id_str).or_default().push(node_id);
           }
+          if let Some(for_str) = label_for_val {
+            doc.labels_by_for.entry(for_str).or_default().push(node_id);
+          }
+        }
 
         if tag_name == "html" && doc.html_node.is_none() {
           doc.html_node = Some(node_id);
@@ -967,11 +982,33 @@ impl Document {
     for (node_id, edit) in resolved {
       match edit {
         Edit::Attribute { name, value, .. } => {
+          let mut label_for_change: Option<(Option<String>, Option<String>)> = None;
           if let NodeKind::Element(el) = &mut self.nodes[node_id].kind {
+            if !el.in_template && el.tag == "label" && name.eq_ignore_ascii_case("for") {
+              let old_for = el.attr("for").filter(|s| !s.is_empty()).map(str::to_string);
+              let new_for = value.as_deref().filter(|s| !s.is_empty()).map(str::to_string);
+              label_for_change = Some((old_for, new_for));
+            }
             if let Some(value) = value {
               el.set_attr(name, value.clone());
             } else {
               el.attrs.retain(|(key, _)| !key.eq_ignore_ascii_case(name));
+            }
+          }
+          if let Some((old_for, new_for)) = label_for_change {
+            if let Some(old) = old_for
+              && let Some(vec) = self.labels_by_for.get_mut(&old)
+            {
+              vec.retain(|&id| id != node_id);
+              if vec.is_empty() {
+                self.labels_by_for.remove(&old);
+              }
+            }
+            if let Some(new_val) = new_for {
+              let vec = self.labels_by_for.entry(new_val).or_default();
+              if !vec.contains(&node_id) {
+                vec.push(node_id);
+              }
             }
           }
         }
@@ -1017,6 +1054,10 @@ impl Document {
       if let Some(id_val) = e.id() {
         self.id_map.entry(id_val.to_string()).or_default().push(new_id);
       }
+      if !e.in_template && e.tag == "label"
+        && let Some(for_val) = e.attr("for").filter(|s| !s.is_empty()) {
+          self.labels_by_for.entry(for_val.to_string()).or_default().push(new_id);
+        }
     }
     self.nodes.push(Node {
       id: new_id,

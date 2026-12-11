@@ -130,3 +130,102 @@ describe('shared HTTP freshness', () => {
     }
   })
 })
+
+describe('prefetch, site-file pass-through, and network hygiene', () => {
+  it('uses prefetchedDocument, robotsTxt, and llmsTxt pass-through without re-fetching', async () => {
+    const origin = 'https://prefetch.test'
+    const pageUrl = `${origin}/docs`
+    const { inputs, api } = captureAudits([])
+    const fetched: string[] = []
+    const mockFetch: typeof fetch = async (request) => {
+      fetched.push(String(request))
+      return new Response('', { status: 404 })
+    }
+    const auditor = api.createAuditor({ fetch: mockFetch })
+
+    await auditor.auditUrl(pageUrl, {
+      prefetchedDocument: {
+        html: '<!doctype html><html lang="en"><body><main><h1>Prefetched</h1></main></body></html>',
+        finalUrl: `${origin}/docs/`,
+        statusCode: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8', 'X-Custom': 'yes' },
+        redirectChain: [pageUrl],
+        ttfbMs: 42,
+      },
+      robotsTxt: { status: 200, content: 'User-agent: *\nAllow: /\n' },
+      llmsTxt: { status: 200, content: '# Docs\n' },
+    })
+
+    expect(fetched).toEqual([])
+    expect(inputs).toHaveLength(1)
+    expect(inputs[0]?.finalUrl).toBe(`${origin}/docs/`)
+    expect(inputs[0]?.headers?.['content-type']).toBe('text/html; charset=utf-8')
+    expect(inputs[0]?.headers?.['x-custom']).toBe('yes')
+    expect(inputs[0]?.redirectChain).toEqual([pageUrl])
+    expect(inputs[0]?.ttfbMs).toBe(42)
+    expect(inputs[0]?.robotsTxt?.content).toContain('Allow: /')
+    expect(inputs[0]?.llmsTxt?.content).toBe('# Docs\n')
+    expect(await auditor.cache.getSiteFile?.(origin, '/robots.txt')).toEqual({ status: 200, content: 'User-agent: *\nAllow: /\n' })
+  })
+
+  it('skips reading 404 bodies in fetchSiteFile and skips /llms.txt when includeAgentic is false', async () => {
+    const origin = 'https://sitefiles.test'
+    const { inputs, api } = captureAudits([])
+    const fetched: string[] = []
+    let robotsBodyRead = false
+    let robotsBodyCancelled = false
+
+    const mockFetch: typeof fetch = async (request) => {
+      const url = String(request)
+      fetched.push(url)
+      if (url === `${origin}/robots.txt`) {
+        const stream = new ReadableStream({
+          pull() {
+            robotsBodyRead = true
+          },
+          cancel() {
+            robotsBodyCancelled = true
+          },
+        }, { highWaterMark: 0 })
+        return new Response(stream, { status: 404, headers: { 'content-type': 'text/html' } })
+      }
+      return new Response('', { status: 404 })
+    }
+
+    const auditor = api.createAuditor({ fetch: mockFetch, options: { includeAgentic: false } })
+    await auditor.auditUrl(`${origin}/`, {
+      prefetchedDocument: { html: '<!doctype html><html><body><main>Hello</main></body></html>' },
+    })
+
+    expect(fetched).toEqual([`${origin}/robots.txt`])
+    expect(robotsBodyRead).toBe(false)
+    expect(robotsBodyCancelled).toBe(true)
+    expect(inputs[0]?.robotsTxt).toEqual({ status: 404, content: '' })
+    expect(inputs[0]?.llmsTxt).toBeNull()
+  })
+
+  it('session-caches private stylesheets for 60s while preserving original cacheControl on summary', async () => {
+    const origin = 'https://fonts-session.test'
+    const fontCss = 'https://fonts.googleapis.com/css2?family=Inter'
+    const { inputs, api } = captureAudits([fontCss])
+    let fontFetches = 0
+    const mockFetch: typeof fetch = async (request) => {
+      const url = String(request)
+      if (url === fontCss) {
+        fontFetches++
+        return new Response('body { font-family: Inter; }', {
+          status: 200,
+          headers: { 'content-type': 'text/css', 'cache-control': 'private, max-age=86400' },
+        })
+      }
+      return new Response('', { status: 404 })
+    }
+    const auditor = api.createAuditor({ fetch: mockFetch })
+
+    await auditor.auditUrl(`${origin}/a`, { prefetchedDocument: { html: '<html><body>a</body></html>' }, robotsTxt: null, llmsTxt: null })
+    await auditor.auditUrl(`${origin}/b`, { prefetchedDocument: { html: '<html><body>b</body></html>' }, robotsTxt: null, llmsTxt: null })
+
+    expect(fontFetches).toBe(1)
+    expect(inputs[1]?.resources?.[0]?.cacheControl).toBe('private, max-age=86400')
+  })
+})

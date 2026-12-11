@@ -836,4 +836,160 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     await expect(auditor2.auditUrl(page, { signal: ctrl.signal })).rejects.toThrow('cancelled-by-caller')
     expect(fetchCalled).toBe(false)
   })
+
+  it('normalizes paulgraham inline query URLs, ignores MediaWiki RLCONF past 512 chars, and classifies CDN framework chunks', () => {
+    // 1. paulgraham.com inline URL query normalization + plain config URL not risky
+    const pgOrigin = 'https://paulgraham.com'
+    const pgManifest = { stylesheetUrls: [], scriptUrls: [], imageUrls: [], preloadUrls: [] }
+    const pgA = `${makeDoc('Essay A', [])}<script>/* comment A */ var cfg = { self: "https://paulgraham.com/essay-a.html", track: "https://sep.turbifycdn.com/track?itemids=essay-a" };</script>`
+    const pgB = `${makeDoc('Essay B', [])}<script>/* comment B */ var cfg = { self: "https://paulgraham.com/essay-b.html", track: "https://sep.turbifycdn.com/track?itemids=essay-b" };</script>`
+    const profA = extractBundleProfile(`${pgOrigin}/essay-a.html`, pgA, pgManifest)
+    const profB = extractBundleProfile(`${pgOrigin}/essay-b.html`, pgB, pgManifest)
+    expect(computeJsFingerprint(`${pgOrigin}/essay-a.html`, pgA, pgManifest))
+      .toBe(computeJsFingerprint(`${pgOrigin}/essay-b.html`, pgB, pgManifest))
+    expect(Object.values(profA.inlineDetails ?? {}).every(d => !d.risky)).toBe(true)
+    expect(profB.inlineHashes).toEqual(profA.inlineHashes)
+
+    // 2. MediaWiki RLCONF past 512 chars (within 4096 chars)
+    const pad = `${'/* '.padEnd(700, 'x')} */ `
+    const wikiA = `${makeDoc('Arch A', [])}<script>${pad}RLCONF = {"wgPageName":"Page_A"};</script>`
+    const wikiB = `${makeDoc('Arch B', [])}<script>${pad}RLCONF = {"wgPageName":"Page_B"};</script>`
+    const wikiManifest = { stylesheetUrls: [], scriptUrls: ['https://wiki.archlinux.org/load.php'], imageUrls: [], preloadUrls: [] }
+    expect(computeJsFingerprint('https://wiki.archlinux.org/title/A', wikiA, wikiManifest))
+      .toBe(computeJsFingerprint('https://wiki.archlinux.org/title/B', wikiB, wikiManifest))
+
+    // 3. BBC CDN-hosted Next.js chunks classified as 1P while keeping true 3P analytics in thirdPartyScripts
+    const bbcManifest = {
+      stylesheetUrls: [],
+      scriptUrls: [
+        'https://static.files.bbci.co.uk/ws/simorgh-assets/public/_next/static/chunks/webpack-1234.js',
+        'https://static.files.bbci.co.uk/ws/simorgh-assets/public/_next/static/chunks/framework-5678.js',
+        'https://static.files.bbci.co.uk/ws/simorgh-assets/public/_next/static/chunks/page-home.js',
+        'https://cdn.permutive.com/sdk.js',
+      ],
+      imageUrls: [],
+      preloadUrls: [],
+    }
+    const bbcProfile = extractBundleProfile('https://www.bbc.com/news', makeDoc('BBC', []), bbcManifest)
+    expect(bbcProfile.firstPartyScripts).toHaveLength(3)
+    expect(bbcProfile.thirdPartyScripts).toEqual(['https://cdn.permutive.com/sdk.js'])
+  })
+
+  it('matches kotlinlang core Next.js chunks, VitePress single-bundle routes, and clean strict subsets', () => {
+    const origin = 'https://kotlinlang.org'
+    const shared4 = Array.from({ length: 4 }, (_, i) => `${origin}/_next/static/chunks/core-${i}.js`)
+    const homeManifest = {
+      stylesheetUrls: [],
+      scriptUrls: [...shared4, ...Array.from({ length: 5 }, (_, i) => `${origin}/_next/static/chunks/home-${i}.js`)],
+      imageUrls: [],
+      preloadUrls: [],
+    }
+    const docsManifest = {
+      stylesheetUrls: [],
+      scriptUrls: [...shared4, ...Array.from({ length: 2 }, (_, i) => `${origin}/_next/static/chunks/docs-${i}.js`)],
+      imageUrls: [],
+      preloadUrls: [],
+    }
+    const subsetManifest = {
+      stylesheetUrls: [],
+      scriptUrls: [shared4[0]!],
+      imageUrls: [],
+      preloadUrls: [],
+    }
+    const homeProfile = extractBundleProfile(`${origin}/`, makeDoc('Home', []), homeManifest)
+    const docsProfile = extractBundleProfile(`${origin}/docs`, makeDoc('Docs', []), docsManifest)
+    const subsetProfile = extractBundleProfile(`${origin}/about`, makeDoc('About', []), subsetManifest)
+    const homeVerdict = {
+      jsFingerprint: 'fp-kotlin-home',
+      sourceUrl: `${origin}/`,
+      elementCount: 120,
+      formFactor: 'mobile' as const,
+      deprecations: [],
+      thirdPartyCookies: [],
+      consoleErrors: [],
+      inspectorIssues: [],
+      geoOnStart: false,
+      notifOnStart: false,
+      tbtMs: 40,
+      cls: 0,
+      profile: homeProfile,
+    }
+
+    // Core Next.js chunks: shared=4, union=11, jaccard=0.36 >= 0.35, newCount=2 <= 12
+    expect(matchBundleVerdict(docsProfile, [homeVerdict], { elementCount: 130 })).toBe(homeVerdict)
+    // Strict subset on clean BP + low TBT (<100ms)
+    expect(matchBundleVerdict(subsetProfile, [homeVerdict], { elementCount: 110 })).toBe(homeVerdict)
+
+    // VitePress/Astro: 1 shared hashed chunk + 1 route chunk
+    const vpOrigin = 'https://vitest.dev'
+    const vpBase = extractBundleProfile(`${vpOrigin}/`, makeDoc('Home', []), {
+      stylesheetUrls: [],
+      scriptUrls: [`${vpOrigin}/assets/app-Ab12Cd34.js`, `${vpOrigin}/assets/home-Ef56Gh78.js`],
+      imageUrls: [],
+      preloadUrls: [],
+    })
+    const vpGuide = extractBundleProfile(`${vpOrigin}/guide`, makeDoc('Guide', []), {
+      stylesheetUrls: [],
+      scriptUrls: [`${vpOrigin}/assets/app-Ab12Cd34.js`, `${vpOrigin}/assets/guide-Ij90Kl12.js`],
+      imageUrls: [],
+      preloadUrls: [],
+    })
+    const vpVerdict = { ...homeVerdict, jsFingerprint: 'fp-vp', sourceUrl: `${vpOrigin}/`, profile: vpBase }
+    expect(matchBundleVerdict(vpGuide, [vpVerdict], { elementCount: 120 })).toBe(vpVerdict)
+  })
+
+  it('short-circuits isEmptySpaHint in auto mode without fetching Layer 1 subresources and isolates multi-site Fetch.enable', async () => {
+    const originA = 'https://site-a.test'
+    const originB = 'https://site-b.test'
+    const pageA1 = `${originA}/`
+    const pageASpa = `${originA}/spa`
+    const pageB1 = `${originB}/`
+    const spaCss = `${originA}/spa.css`
+    const spaJs = `${originA}/spa.js`
+    const spaHtml = `<!doctype html><html lang="en"><head><link rel="stylesheet" href="${spaCss}"><script src="${spaJs}"></script></head><body><div id="root"></div></body></html>`
+
+    const fetchedUrls: string[] = []
+    const multiFetch: typeof fetch = async (input) => {
+      const u = String(input)
+      fetchedUrls.push(u)
+      if (u === pageASpa)
+        return new Response(spaHtml, { headers: { 'content-type': 'text/html' } })
+      return new Response('', { status: 404 })
+    }
+
+    const mock = createMockCdpTransport({
+      [pageA1]: {
+        html: makeDoc('Site A', [`${originA}/app.js`]),
+        subresources: [{ url: `${originA}/app.js`, type: 'Script', body: 'console.log(1)', contentType: 'application/javascript' }],
+      },
+      [pageASpa]: { html: makeDoc('Hydrated SPA', [spaJs]) },
+      [pageB1]: { html: makeDoc('Site B', [`${originB}/b.js`]) },
+    })
+
+    const auditor = createAuditor({
+      fetch: multiFetch,
+      browser: createBrowserLayer(mock.transport, { quietMs: 0 }),
+      layer: 'auto',
+    })
+
+    // Cold origin A skips Layer 1 HTML fetch entirely and populates cache for origin A.
+    const rA1 = await auditor.auditUrl(pageA1)
+    expect(rA1.layer).toBe('browser')
+    expect(fetchedUrls).not.toContain(pageA1)
+
+    // Warm origin A + empty SPA shell immediately dispatches to Layer 2 without fetching spa.css/spa.js in Layer 1!
+    const rSpa = await auditor.auditUrl(pageASpa)
+    expect(rSpa.layer).toBe('browser')
+    expect(fetchedUrls).toContain(pageASpa)
+    expect(fetchedUrls).not.toContain(spaCss)
+    expect(fetchedUrls).not.toContain(spaJs)
+
+    // Origin B has 0 cached URLs of its own -> Fetch.enable must NOT be called (no leak from origin A)!
+    const fetchEnableBeforeB = mock.fetchEnableCalls.length
+    const rB1 = await auditor.auditUrl(pageB1)
+    expect(rB1.layer).toBe('browser')
+    expect(mock.fetchEnableCalls.length).toBe(fetchEnableBeforeB)
+
+    await auditor.close()
+  })
 })

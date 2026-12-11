@@ -64,6 +64,7 @@ export interface AuditOptions {
   includeCss?: boolean
   includeLayout?: boolean
   includeAgentic?: boolean
+  includeAxe?: boolean
   includeSemantic?: boolean
   experimentalTbt?: boolean
   formFactor?: 'mobile' | 'desktop'
@@ -457,6 +458,15 @@ export interface SiteAssetCache {
   addOriginVerdict?: (originKey: string, verdict: BundleBrowserVerdict) => Promise<void> | void
 }
 
+export interface PrefetchedDocument {
+  html: string
+  finalUrl?: string
+  statusCode?: number
+  headers?: Record<string, string>
+  redirectChain?: string[]
+  ttfbMs?: number
+}
+
 export interface AuditUrlOptions {
   options?: AuditOptions
   crux?: CruxFieldData | null
@@ -466,6 +476,12 @@ export interface AuditUrlOptions {
   signal?: AbortSignal
   /** Read the audited HTML and its final URL without another request. */
   onDocument?: (html: string, finalUrl: string) => void
+  /** Pre-fetched HTML document to skip the Layer 1 main-document GET. */
+  prefetchedDocument?: PrefetchedDocument
+  /** Pre-fetched `/robots.txt` override (pass `null` to skip fetching). */
+  robotsTxt?: FetchedResource | null
+  /** Pre-fetched `/llms.txt` override (pass `null` to skip fetching). */
+  llmsTxt?: FetchedResource | null
 }
 
 export interface AuditorOptions {

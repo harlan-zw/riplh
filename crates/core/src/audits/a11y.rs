@@ -14,7 +14,7 @@ use crate::aria_spec::{
 };
 use crate::css::{DisplayMode, StyleEngine};
 use crate::html::{Document, NodeId};
-use crate::layout::{LayoutEngine, Rect, fails_24px_target_spacing};
+use crate::layout::{LayoutEngine, Rect, find_failing_24px_targets};
 
 #[derive(Debug, Clone)]
 pub struct A11yRuleOutcome {
@@ -64,6 +64,7 @@ pub fn run_a11y_rules(
   styles: &StyleEngine,
   layout: &LayoutEngine,
 ) -> Vec<A11yRuleOutcome> {
+  let modal_open = is_modal_open(doc, styles, layout);
   vec![
     // Language (4)
     rule_html_has_lang(doc),
@@ -85,7 +86,7 @@ pub fn run_a11y_rules(
     // Navigation & Structure (9)
     rule_bypass(doc),
     rule_heading_order(doc, styles),
-    rule_landmark_one_main(doc, styles, layout),
+    rule_landmark_one_main(doc, styles, modal_open),
     rule_tabindex(doc, styles),
     rule_accesskeys(doc, styles),
     rule_meta_viewport(doc),
@@ -111,7 +112,7 @@ pub fn run_a11y_rules(
     rule_aria_required_children(doc, styles),
     rule_aria_required_parent(doc, styles),
     rule_aria_hidden_body(doc),
-    rule_aria_hidden_focus(doc, styles, layout),
+    rule_aria_hidden_focus(doc, styles, layout, modal_open),
     rule_aria_deprecated_role(doc, styles),
     rule_aria_text(doc, styles),
     rule_duplicate_id_aria(doc),
@@ -855,12 +856,12 @@ fn rule_heading_order(doc: &Document, styles: &StyleEngine) -> A11yRuleOutcome {
 fn rule_landmark_one_main(
   doc: &Document,
   styles: &StyleEngine,
-  layout: &LayoutEngine,
+  modal_open: bool,
 ) -> A11yRuleOutcome {
   // Exact axe-core `page-has-main` (`axe.js:37595-37598`, `31308-31317`):
   // selector is `main:not([role]), [role='main']`, passes if count > 0 OR `isModalOpen()` is true.
   // Duplicate `<main>` belongs to `landmark-no-duplicate-main` (not run by Lighthouse).
-  let has_main = is_modal_open(doc, styles, layout)
+  let has_main = modal_open
     || doc.element_ids().any(|id| {
       is_visible(doc, styles, id)
         && doc.element(id).is_some_and(|e| {
@@ -1686,12 +1687,11 @@ fn rule_aria_hidden_focus(
   doc: &Document,
   styles: &StyleEngine,
   layout: &LayoutEngine,
+  has_visible_modal: bool,
 ) -> A11yRuleOutcome {
   let mut applicable = false;
   let mut failing = Vec::new();
   let mut incomplete = Vec::new();
-  // Exact axe-core `focusable-modal-open` (`axe.js:22240-22297`): visible dialog or full-viewport overlay
-  let has_visible_modal = is_modal_open(doc, styles, layout);
 
   for id in doc.element_ids() {
     let Some(el) = doc.element(id) else { continue };
@@ -2302,19 +2302,18 @@ fn rule_target_size(
   }
 
   let applicable = !targets.is_empty();
-  let mut failing = Vec::new();
-  for i in 0..targets.len() {
-    if fails_24px_target_spacing(doc, styles, i, &targets) {
-      let (nid, r) = targets[i];
-      failing.push((
+  let failing: Vec<(NodeId, String)> = find_failing_24px_targets(doc, styles, &mut targets)
+    .into_iter()
+    .map(|(nid, r)| {
+      (
         nid,
         format!(
           "Taffy estimated target {:.0}x{:.0}px fails 24x24px minimum and 24px neighbor spacing",
           r.width, r.height
         ),
-      ));
-    }
-  }
+      )
+    })
+    .collect();
 
   A11yRuleOutcome {
     id: "target-size",

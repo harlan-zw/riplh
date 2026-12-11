@@ -1,6 +1,5 @@
 import { spawn } from 'node:child_process'
 import { existsSync, readdirSync } from 'node:fs'
-import { createServer } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
@@ -85,18 +84,6 @@ export function findChromeExecutable(): string | undefined {
   return candidates.find(p => existsSync(p))
 }
 
-async function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const s = createServer()
-    s.listen(0, '127.0.0.1', () => {
-      const addr = s.address()
-      const port = typeof addr === 'object' && addr ? addr.port : 0
-      s.close(() => resolve(port))
-    })
-    s.on('error', reject)
-  })
-}
-
 /**
  * Launches a lightweight headless Chrome or `chrome-headless-shell` process for Layer 2 auditing.
  * Pass the returned object directly to `createAuditor({ browser })`.
@@ -106,11 +93,10 @@ export async function launchBrowser(options: LaunchBrowserOptions = {}): Promise
   if (!executablePath)
     throw new Error('No Chrome or chrome-headless-shell executable found. Set RIPLH_CHROME_PATH or pass executablePath.')
 
-  const port = await getFreePort()
   const isShell = executablePath.includes('headless-shell') || executablePath.includes('headless_shell')
   const args = [
     ...(isShell ? [] : ['--headless=new']),
-    `--remote-debugging-port=${port}`,
+    '--remote-debugging-port=0',
     '--no-sandbox',
     '--disable-gpu',
     '--disable-dev-shm-usage',
@@ -118,13 +104,20 @@ export async function launchBrowser(options: LaunchBrowserOptions = {}): Promise
     '--disable-background-timer-throttling',
     '--disable-renderer-backgrounding',
     '--disable-backgrounding-occluded-windows',
+    '--disable-breakpad',
     '--disable-component-update',
+    '--disable-crash-reporter',
     '--disable-default-apps',
     '--disable-domain-reliability',
     '--disable-extensions',
+    '--disable-ipc-flooding-protection',
     '--disable-sync',
+    '--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints',
     '--metrics-recording-only',
+    '--mute-audio',
     '--no-first-run',
+    '--password-store=basic',
+    '--use-mock-keychain',
     ...(options.args ?? []),
     'about:blank',
   ]
@@ -134,9 +127,7 @@ export async function launchBrowser(options: LaunchBrowserOptions = {}): Promise
   const wsUrl = await new Promise<string>((resolve, reject) => {
     let settled = false
     let stderrBuf = ''
-    let pollTimer: ReturnType<typeof setTimeout> | undefined
     let deadlineTimer: ReturnType<typeof setTimeout> | undefined
-    let polling = false
     let onExit: (code: number | null) => void
     let onError: (err: Error) => void
     let onStderr: (chunk: Uint8Array | string) => void
@@ -146,8 +137,6 @@ export async function launchBrowser(options: LaunchBrowserOptions = {}): Promise
         return
       settled = true
       clearTimeout(deadlineTimer)
-      if (pollTimer)
-        clearTimeout(pollTimer)
       proc.off('exit', onExit)
       proc.off('error', onError)
       if (proc.stderr) {
@@ -178,39 +167,21 @@ export async function launchBrowser(options: LaunchBrowserOptions = {}): Promise
         finish(null, m[1])
     }
 
-    const pollVersion = async () => {
-      if (settled || polling)
-        return
-      polling = true
-      try {
-        const res = await fetch(`http://127.0.0.1:${port}/json/version`)
-        if (res.ok) {
-          const data = await res.json() as { webSocketDebuggerUrl?: string }
-          if (data.webSocketDebuggerUrl) {
-            finish(null, data.webSocketDebuggerUrl)
-            return
-          }
-        }
-      }
-      catch {}
-      finally {
-        polling = false
-      }
-      if (!settled)
-        pollTimer = setTimeout(pollVersion, 15)
-    }
-
     deadlineTimer = setTimeout(() => {
       proc.kill('SIGKILL')
-      finish(new Error(`Timed out waiting for Chrome DevTools endpoint on port ${port}`))
+      finish(new Error('Timed out waiting for Chrome DevTools endpoint'))
     }, timeoutMs)
 
     proc.once('exit', onExit)
     proc.once('error', onError)
     proc.stderr?.on('data', onStderr)
-    pollTimer = setTimeout(pollVersion, 15)
   })
 
+  let port = 0
+  try {
+    port = Number(new URL(wsUrl).port) || 0
+  }
+  catch {}
   const cpuThrottleRate = options.cpuThrottleRate ?? 3
 
   return {

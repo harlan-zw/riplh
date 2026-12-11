@@ -389,10 +389,24 @@ fn collect_subresource_manifest(doc: &Document, page_url: &str) -> SubresourceMa
   let mut seen_scripts = HashSet::new();
   let mut seen_images = HashSet::new();
 
+  let is_svg_url = |url: &str| -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    path.len() >= 4 && path.as_bytes()[path.len() - 4..].eq_ignore_ascii_case(b".svg")
+  };
+
   for id in doc.elements_by_tag("link") {
     let Some(el) = doc.element(id) else { continue };
+    if el.in_template || doc.has_ancestor_tag(id, "noscript") {
+      continue;
+    }
     let Some(href) = el.attr("href") else { continue };
     if el.has_link_rel("stylesheet") {
+      if el
+        .attr("media")
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("print"))
+      {
+        continue;
+      }
       if let Some(href) = resolve_stylesheet_url(stylesheet_base.as_ref(), href)
         && seen_stylesheets.insert(href.clone()) {
         seen.insert(href.clone());
@@ -406,6 +420,9 @@ fn collect_subresource_manifest(doc: &Document, page_url: &str) -> SubresourceMa
   }
   for id in doc.elements_by_tag("script") {
     let Some(el) = doc.element(id) else { continue };
+    if el.in_template || doc.has_ancestor_tag(id, "noscript") {
+      continue;
+    }
     if let Some(src) = el.attr("src").and_then(resolve_url)
       && seen_scripts.insert(src.clone()) {
         script_urls.push(src);
@@ -413,7 +430,11 @@ fn collect_subresource_manifest(doc: &Document, page_url: &str) -> SubresourceMa
   }
   for id in doc.elements_by_tag("img") {
     let Some(el) = doc.element(id) else { continue };
+    if el.in_template || doc.has_ancestor_tag(id, "noscript") {
+      continue;
+    }
     if let Some(src) = el.attr("src").and_then(resolve_url)
+      && !is_svg_url(&src)
       && seen_images.insert(src.clone()) {
         image_urls.push(src);
       }
@@ -815,5 +836,26 @@ mod tests {
       manifest.preload_urls,
       vec!["https://example.com/app.js", "https://example.com/hero.png"]
     );
+  }
+
+  #[test]
+  fn skips_template_noscript_print_css_and_svg_images() {
+    let html = r#"<!doctype html>
+      <html>
+        <head>
+          <link rel="stylesheet" href="/screen.css" media="screen">
+          <link rel="stylesheet" href="/print.css" media="print">
+          <noscript><link rel="stylesheet" href="/noscript.css"><img src="/pixel.gif"></noscript>
+          <template><link rel="stylesheet" href="/tpl.css"><script src="/tpl.js"></script><img src="/tpl.png"></template>
+        </head>
+        <body>
+          <img src="/logo.svg?v=2" alt="logo">
+          <img src="/hero.webp" alt="hero">
+        </body>
+      </html>"#;
+    let manifest = extract_subresource_manifest("https://example.com/", html);
+    assert_eq!(manifest.stylesheet_urls, vec!["https://example.com/screen.css"]);
+    assert!(manifest.script_urls.is_empty());
+    assert_eq!(manifest.image_urls, vec!["https://example.com/hero.webp"]);
   }
 }

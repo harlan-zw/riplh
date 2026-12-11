@@ -154,33 +154,57 @@ fn run_audit_with_document(input: &AuditInput, mut doc: Document) -> FullAuditOu
     input.options.include_layout && css_needed,
   );
 
+  let want_cat = |name: &str| -> bool {
+    match &input.options.only_categories {
+      None => true,
+      Some(list) => list.iter().any(|c| c.eq_ignore_ascii_case(name)),
+    }
+  };
+  let want_seo = want_cat("seo");
+  let want_a11y = want_cat("accessibility");
+  let want_bp = want_cat("best-practices");
+  let want_perf = want_cat("performance");
+  let want_agentic = input.options.include_agentic && want_cat("agentic-browsing");
+
   let mut audit_map: BTreeMap<String, AuditResult> = BTreeMap::new();
 
   // 1. SEO (10/10)
-  for a in audits::seo::run_seo_audits(&doc, &styles, input) {
-    audit_map.insert(a.id.clone(), a);
+  if want_seo {
+    for a in audits::seo::run_seo_audits(&doc, &styles, input) {
+      audit_map.insert(a.id.clone(), a);
+    }
   }
 
   // 2. Accessibility (58/58 weighted + 4 unweighted)
-  let a11y_outcomes = audits::a11y::run_a11y_rules(&doc, &styles, &layout);
-  for o in &a11y_outcomes {
-    audit_map.insert(o.id.to_string(), o.to_audit_result(&doc));
+  let a11y_outcomes = if want_a11y || want_agentic {
+    audits::a11y::run_a11y_rules(&doc, &styles, &layout)
+  } else {
+    Vec::new()
+  };
+  if want_a11y {
+    for o in &a11y_outcomes {
+      audit_map.insert(o.id.to_string(), o.to_audit_result(&doc));
+    }
   }
 
   // 3. Best Practices (12 implemented: HTTPS, doctype, charset, security, Trusted Types, paste AST, image aspect/responsive)
-  for a in audits::best_practices::run_best_practices_audits(&doc, &styles, &layout, &js, &img_metas, input) {
-    audit_map.insert(a.id.clone(), a);
+  if want_bp {
+    for a in audits::best_practices::run_best_practices_audits(&doc, &styles, &layout, &js, &img_metas, input) {
+      audit_map.insert(a.id.clone(), a);
+    }
   }
 
   // 4. Performance (Lantern FCP/LCP + 15 SSR insights/diagnostics)
-  for a in audits::perf::run_perf_audits(&doc, &styles, &layout, &js, &img_metas, input) {
-    audit_map.insert(a.id.clone(), a);
+  if want_perf {
+    for a in audits::perf::run_perf_audits(&doc, &styles, &layout, &js, &img_metas, input) {
+      audit_map.insert(a.id.clone(), a);
+    }
   }
 
   // 5. Agentic Browsing (Lighthouse 13.5: 6/7 implemented + oxc WebMCP AST)
   let mut agentic_passed = 0usize;
   let mut agentic_applicable = 0usize;
-  if input.options.include_agentic {
+  if want_agentic {
     for a in audits::agentic::run_agentic_audits(&doc, &styles, input, &a11y_outcomes, &js) {
       if !matches!(
         a.score_display_mode.as_str(),
@@ -261,7 +285,11 @@ fn run_audit_with_document(input: &AuditInput, mut doc: Document) -> FullAuditOu
     .fetch_time
     .as_deref()
     .unwrap_or("2026-12-03T00:00:00.000Z");
-  let axe = build_axe_results(&doc, input.effective_url(), timestamp, &a11y_outcomes);
+  let axe = if input.options.include_axe {
+    build_axe_results(&doc, input.effective_url(), timestamp, &a11y_outcomes)
+  } else {
+    axe::empty_axe_results(input.effective_url(), timestamp)
+  };
   let lhr = build_lhr(input, audit_map, timestamp, 0.0, run_warnings);
 
   let stats = AuditStats {
@@ -526,6 +554,7 @@ mod tests {
         include_css: true,
         include_layout: true,
         include_agentic: true,
+        include_axe: true,
         include_semantic: true,
         experimental_tbt: false,
         form_factor: "mobile".to_string(),
@@ -691,6 +720,7 @@ mod tests {
         include_css: true,
         include_layout: true,
         include_agentic: true,
+        include_axe: true,
         include_semantic: false,
         experimental_tbt: true,
         form_factor: "mobile".to_string(),
@@ -742,6 +772,7 @@ mod tests {
         include_css: true,
         include_layout: true,
         include_agentic: true,
+        include_axe: true,
         include_semantic: false,
         experimental_tbt: false,
         form_factor: "mobile".to_string(),
@@ -1536,6 +1567,65 @@ mod tests {
     assert_eq!(out.lhr.audits["duplicate-id-aria"].score_display_mode, "notApplicable");
     assert_eq!(out.lhr.audits["aria-conditional-attr"].score, Some(1.0));
     assert_eq!(out.lhr.audits["aria-required-attr"].score, Some(1.0));
+  }
+
+  #[test]
+  fn include_axe_false_and_only_categories_skip_disabled_suites() {
+    let html = r#"<!DOCTYPE html><html lang="en"><head>
+      <title>Scoped Audit</title>
+      <meta name="description" content="Valid description for SEO testing.">
+      <meta name="viewport" content="width=device-width, initial-scale=1">
+    </head><body><main><h1>Scoped</h1><img src="/a.png"></main></body></html>"#;
+
+    let mut no_axe = minimal_input(html);
+    no_axe.options.include_axe = false;
+    let out_no_axe = run_audit(&no_axe);
+    assert!(out_no_axe.axe.passes.is_empty());
+    assert!(out_no_axe.axe.violations.is_empty());
+    assert!(out_no_axe.axe.incomplete.is_empty());
+    assert!(out_no_axe.axe.inapplicable.is_empty());
+    assert_eq!(out_no_axe.lhr.audits["image-alt"].score, Some(0.0));
+    assert_eq!(out_no_axe.lhr.audits["document-title"].score, Some(1.0));
+
+    let mut seo_only = minimal_input(html);
+    seo_only.options.only_categories = Some(vec!["seo".to_string()]);
+    let out_seo = run_audit(&seo_only);
+    assert_eq!(out_seo.lhr.categories.len(), 1);
+    assert_eq!(out_seo.lhr.categories["seo"].score, out_no_axe.lhr.categories["seo"].score);
+    assert_eq!(out_seo.lhr.audits["html-has-lang"].description, "Disabled by AuditOptions.");
+    assert_eq!(out_seo.lhr.audits["first-contentful-paint"].description, "Disabled by AuditOptions.");
+  }
+
+  #[test]
+  fn labels_by_for_index_and_sorted_target_spacing_match_brute_force() {
+    let html = r#"<!DOCTYPE html><html lang="en"><head><title>Labels</title></head><body><main>
+      <label for="u1">Username</label><input id="u1" type="text">
+      <a id="a1" href="/1">1</a><a id="a2" href="/2">2</a><a id="a3" href="/3">3</a>
+    </main></body></html>"#;
+    let doc = Document::parse(html);
+    let styles = css::StyleEngine::empty(doc.nodes.len());
+    assert!(doc.labels_by_for.contains_key("u1"));
+    assert_eq!(accname::compute_accessible_name(&doc, &styles, doc.id_map["u1"][0]), "Username");
+
+    let a1 = doc.id_map["a1"][0];
+    let a2 = doc.id_map["a2"][0];
+    let a3 = doc.id_map["a3"][0];
+    let mut targets = vec![
+      (a3, layout::Rect { x: 0.0, y: 200.0, width: 16.0, height: 16.0 }),
+      (a2, layout::Rect { x: 18.0, y: 10.0, width: 16.0, height: 16.0 }),
+      (a1, layout::Rect { x: 0.0, y: 10.0, width: 16.0, height: 16.0 }),
+    ];
+    let brute: Vec<NodeId> = (0..targets.len())
+      .filter(|&i| layout::fails_24px_target_spacing(&doc, &styles, i, &targets))
+      .map(|i| targets[i].0)
+      .collect();
+    let sweep: Vec<NodeId> = layout::find_failing_24px_targets(&doc, &styles, &mut targets)
+      .into_iter()
+      .map(|(id, _)| id)
+      .collect();
+    assert_eq!(brute.len(), 2);
+    assert_eq!(sweep.len(), 2);
+    assert!(sweep.contains(&a1) && sweep.contains(&a2) && !sweep.contains(&a3));
   }
 
   fn encode_b64(bytes: &[u8]) -> String {

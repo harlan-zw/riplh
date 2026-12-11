@@ -26,6 +26,10 @@ import { readCachePolicy } from './cache-policy.js'
 
 const MOBILE_UA = 'Mozilla/5.0 (Linux; Android 11; moto g power (2022)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36'
 const stylesheetCacheHeaders = ['cache-control', 'date', 'age', 'expires', 'etag', 'last-modified', 'vary', 'pragma', 'content-type', 'content-encoding']
+const MAX_TEXT_SUBRESOURCE_BYTES = 1_048_576
+const MAX_SITE_FILE_BYTES = 65_536
+const MAX_IMAGE_PROBE_BYTES = 8_192
+const textDecoder = new TextDecoder('utf-8', { fatal: false })
 
 function estimateTransferBytes(
   contentLengthHeader: string | null | undefined,
@@ -88,7 +92,8 @@ export function createMemoryCache(): SiteAssetCache {
         && Math.max(v.elementCount, verdict.elementCount) / Math.max(1, Math.min(v.elementCount, verdict.elementCount)) <= 1.5,
       )
       if (existingIdx >= 0) {
-        list[existingIdx] = verdict
+        list.splice(existingIdx, 1)
+        list.push(verdict)
       }
       else {
         if (list.length >= 12)
@@ -134,24 +139,36 @@ function raceSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   })
 }
 
-async function fetchWithTimeout(
+interface TimedFetch {
+  response: Response
+  clear: () => void
+}
+
+async function fetchWithDeadline(
   fetcher: typeof globalThis.fetch,
   url: string,
   init: RequestInit,
   timeoutMs: number,
   signal?: AbortSignal,
-): Promise<Response> {
+): Promise<TimedFetch> {
   if (signal?.aborted)
     throw createAbortError(signal)
   const ctrl = new AbortController()
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs)
+  const timer = setTimeout(() => ctrl.abort(new DOMException(`Fetch timed out after ${timeoutMs}ms`, 'TimeoutError')), timeoutMs)
   const combined = signal ? AbortSignal.any([ctrl.signal, signal]) : ctrl.signal
   try {
-    return await fetcher(url, { ...init, signal: combined })
+    const response = await fetcher(url, { ...init, signal: combined })
+    return { response, clear: () => clearTimeout(timer) }
   }
-  finally {
+  catch (err) {
     clearTimeout(timer)
+    throw err
   }
+}
+
+async function readBoundedText(res: Response, maxBytes: number): Promise<string> {
+  const bytes = await readBoundedBytes(res, maxBytes)
+  return textDecoder.decode(bytes)
 }
 
 async function readBoundedBytes(res: Response, maxBytes: number): Promise<Uint8Array> {
@@ -245,8 +262,9 @@ export function createEngineApi(bindings: EngineBindings & {
     const siteFileRequests = new Map<string, Promise<FetchedResource>>()
     const failedUrls = new Set<string>()
     const sessionStylesheetFetchedAt = new Map<string, number>()
+    const sessionPrivateStylesheets = new Map<string, { entry: CachedStylesheetEntry, fetchedAt: number }>()
     const pendingVerdicts = new Map<string, Promise<BundleBrowserVerdict | undefined>>()
-    const pendingOriginRuns = new Map<string, Array<{ profile: BundleScriptProfile, promise: Promise<BundleBrowserVerdict | undefined> }>>()
+    const pendingOriginRuns = new Map<string, Array<{ profile?: BundleScriptProfile, promise: Promise<BundleBrowserVerdict | undefined> }>>()
     const localOriginVerdicts = new Map<string, BundleBrowserVerdict[]>()
 
     async function close(): Promise<void> {
@@ -267,7 +285,8 @@ export function createEngineApi(bindings: EngineBindings & {
         && Math.max(v.elementCount, verdict.elementCount) / Math.max(1, Math.min(v.elementCount, verdict.elementCount)) <= 1.5,
       )
       if (existingIdx >= 0) {
-        list[existingIdx] = verdict
+        list.splice(existingIdx, 1)
+        list.push(verdict)
       }
       else {
         if (list.length >= 12)
@@ -298,10 +317,19 @@ export function createEngineApi(bindings: EngineBindings & {
       if (profile && config.browser?.matchVerdict) {
         const pool = await getOriginPool(originKey)
         if (pool.length > 0) {
-          return config.browser.matchVerdict(profile, pool, {
+          const matched = config.browser.matchVerdict(profile, pool, {
             elementCount,
             domRatioThreshold: config.browser.domRatioThreshold ?? 4.0,
           })
+          if (matched) {
+            // LRU touch: keep frequently reused anchor verdicts from being evicted.
+            const idx = pool.indexOf(matched)
+            if (idx >= 0 && idx < pool.length - 1) {
+              pool.splice(idx, 1)
+              pool.push(matched)
+            }
+          }
+          return matched
         }
       }
       return undefined
@@ -318,25 +346,31 @@ export function createEngineApi(bindings: EngineBindings & {
       if (profile && config.browser?.matchVerdict) {
         const runs = pendingOriginRuns.get(originKey)
         if (runs && runs.length > 0) {
-          const candidates: BundleBrowserVerdict[] = runs.map((r, idx) => ({
-            jsFingerprint: `pending:${idx}`,
-            sourceUrl: '',
-            elementCount: 1,
-            formFactor: originKey.startsWith('desktop:') ? 'desktop' : 'mobile',
-            deprecations: [],
-            thirdPartyCookies: [],
-            consoleErrors: [],
-            inspectorIssues: [],
-            geoOnStart: false,
-            notifOnStart: false,
-            tbtMs: null,
-            profile: r.profile,
-          }))
-          const matched = config.browser.matchVerdict(profile, candidates)
-          if (matched) {
-            const idx = Number(matched.jsFingerprint.slice('pending:'.length))
-            return runs[idx]?.promise
+          const profiledRuns = runs.filter((r): r is { profile: BundleScriptProfile, promise: Promise<BundleBrowserVerdict | undefined> } => Boolean(r.profile))
+          if (profiledRuns.length > 0) {
+            const candidates: BundleBrowserVerdict[] = profiledRuns.map((r, idx) => ({
+              jsFingerprint: `pending:${idx}`,
+              sourceUrl: '',
+              elementCount: 1,
+              formFactor: originKey.startsWith('desktop:') ? 'desktop' : 'mobile',
+              deprecations: [],
+              thirdPartyCookies: [],
+              consoleErrors: [],
+              inspectorIssues: [],
+              geoOnStart: false,
+              notifOnStart: false,
+              tbtMs: null,
+              profile: r.profile,
+            }))
+            const matched = config.browser.matchVerdict(profile, candidates)
+            if (matched) {
+              const idx = Number(matched.jsFingerprint.slice('pending:'.length))
+              return profiledRuns[idx]?.promise
+            }
           }
+          const coldRun = runs.find(r => !r.profile)
+          if (coldRun)
+            return coldRun.promise
         }
       }
       return undefined
@@ -350,13 +384,15 @@ export function createEngineApi(bindings: EngineBindings & {
       bodyText: string,
       transferBytes: number,
     ): Promise<void> {
-      if (!cache.setHttpResponse)
+      if (!config.browser || !cache.setHttpResponse)
+        return
+      if (headersObj['set-cookie'] || /\bno-store\b/i.test(headersObj['cache-control'] ?? ''))
         return
       const encoded = new TextEncoder().encode(bodyText)
       if (encoded.byteLength > maxCachedBodyBytes)
         return
       const responseHeaders = Object.entries(headersObj)
-        .filter(([k]) => !k.startsWith(':') && k !== 'content-encoding' && k !== 'content-length' && k !== 'transfer-encoding')
+        .filter(([k]) => !k.startsWith(':') && k !== 'content-encoding' && k !== 'content-length' && k !== 'transfer-encoding' && k !== 'set-cookie')
         .map(([name, value]) => ({ name, value }))
       await cache.setHttpResponse(reqUrl, {
         status,
@@ -375,13 +411,33 @@ export function createEngineApi(bindings: EngineBindings & {
       if (cached)
         return cached
       try {
-        const res = await fetchWithTimeout(fetcher, `${origin}${path}`, {
+        const { response: res, clear } = await fetchWithDeadline(fetcher, `${origin}${path}`, {
           headers: { 'user-agent': MOBILE_UA },
-        }, Math.min(timeoutMs, 5000))
-        const content = await res.text()
-        const out: FetchedResource = { status: res.status, content: content.slice(0, 65_536) }
-        await cache.setSiteFile?.(origin, path, out)
-        return out
+        }, Math.min(timeoutMs, 3000))
+        try {
+          let out: FetchedResource
+          if (!res.ok) {
+            await res.body?.cancel().catch(() => {})
+            out = { status: res.status, content: '' }
+          }
+          else {
+            const content = await readBoundedText(res, MAX_SITE_FILE_BYTES)
+            out = { status: res.status, content }
+          }
+          await cache.setSiteFile?.(origin, path, out)
+          if (res.url) {
+            try {
+              const finalOrigin = new URL(res.url).origin
+              if (finalOrigin !== origin)
+                await cache.setSiteFile?.(finalOrigin, path, out)
+            }
+            catch {}
+          }
+          return out
+        }
+        finally {
+          clear()
+        }
       }
       catch (err) {
         const out: FetchedResource = { status: 0, errorMessage: String(err) }
@@ -406,6 +462,9 @@ export function createEngineApi(bindings: EngineBindings & {
       if (failedUrls.has(href))
         return undefined
       try {
+        const privateHit = sessionPrivateStylesheets.get(href)
+        if (privateHit && Date.now() - privateHit.fetchedAt < 60_000)
+          return privateHit.entry
         const hit = await cache.getStylesheet?.(href)
         const headers: Record<string, string> = { 'user-agent': MOBILE_UA }
         if (hit?.responseHeaders && hit.cachedAt !== undefined) {
@@ -422,65 +481,82 @@ export function createEngineApi(bindings: EngineBindings & {
             headers['if-modified-since'] = hit.responseHeaders['last-modified']
         }
 
-        const response = await fetchWithTimeout(fetcher, href, { headers }, 6000)
-        const cachedAt = Date.now()
-        let responseHeaders: Record<string, string> = {}
-        for (const name of stylesheetCacheHeaders) {
-          const value = response.headers.get(name)
-          if (value !== null)
-            responseHeaders[name] = value
-        }
+        const { response, clear } = await fetchWithDeadline(fetcher, href, { headers }, Math.min(timeoutMs, 4000))
         let entry: CachedStylesheetEntry
-        if (response.status === 304 && hit && (headers['if-none-match'] || headers['if-modified-since'])) {
-          const previousHeaders = { ...hit.responseHeaders }
-          delete previousHeaders.date
-          delete previousHeaders.age
-          responseHeaders = { ...previousHeaders, ...responseHeaders }
-          const summary = {
-            ...hit.summary,
-            cacheControl: responseHeaders['cache-control'],
-            expires: responseHeaders.expires,
-            pragma: responseHeaders.pragma,
-            contentType: responseHeaders['content-type'],
+        let responseHeaders: Record<string, string> = {}
+        const cachedAt = Date.now()
+        try {
+          for (const name of stylesheetCacheHeaders) {
+            const value = response.headers.get(name)
+            if (value !== null)
+              responseHeaders[name] = value
           }
-          entry = { ...hit, summary, responseHeaders, cachedAt }
+          if (response.status === 304 && hit && (headers['if-none-match'] || headers['if-modified-since'])) {
+            await response.body?.cancel().catch(() => {})
+            const previousHeaders = { ...hit.responseHeaders }
+            delete previousHeaders.date
+            delete previousHeaders.age
+            responseHeaders = { ...previousHeaders, ...responseHeaders }
+            const summary = {
+              ...hit.summary,
+              cacheControl: responseHeaders['cache-control'],
+              expires: responseHeaders.expires,
+              pragma: responseHeaders.pragma,
+              contentType: responseHeaders['content-type'],
+            }
+            entry = { ...hit, summary, responseHeaders, cachedAt }
+          }
+          else if (response.ok) {
+            const content = await readBoundedText(response, MAX_TEXT_SUBRESOURCE_BYTES)
+            const transferBytes = estimateTransferBytes(
+              response.headers.get('content-length'),
+              response.headers.get('content-encoding'),
+              content.length,
+              'stylesheet',
+            )
+            const summary = analyzeAsset({
+              url: href,
+              kind: 'stylesheet',
+              content,
+              transferBytes,
+              decodedBytes: content.length,
+              statusCode: response.status,
+              cacheControl: responseHeaders['cache-control'],
+              expires: responseHeaders.expires,
+              pragma: responseHeaders.pragma,
+              contentType: responseHeaders['content-type'],
+            })
+            entry = { content, transferBytes, summary, responseHeaders, cachedAt }
+          }
+          else {
+            await response.body?.cancel().catch(() => {})
+            failedUrls.add(href)
+            return undefined
+          }
         }
-        else if (response.ok) {
-          const content = await response.text()
-          const transferBytes = estimateTransferBytes(
-            response.headers.get('content-length'),
-            response.headers.get('content-encoding'),
-            content.length,
-            'stylesheet',
-          )
-          const summary = analyzeAsset({
-            url: href,
-            kind: 'stylesheet',
-            content,
-            transferBytes,
-            decodedBytes: content.length,
-            statusCode: response.status,
-            cacheControl: responseHeaders['cache-control'],
-            expires: responseHeaders.expires,
-            pragma: responseHeaders.pragma,
-            contentType: responseHeaders['content-type'],
-          })
-          entry = { content, transferBytes, summary, responseHeaders, cachedAt }
-        }
-        else {
-          failedUrls.add(href)
-          return undefined
+        finally {
+          clear()
         }
 
+        const ccHeader = responseHeaders['cache-control'] ?? ''
         if (readCachePolicy(responseHeaders, cachedAt).cacheable) {
+          sessionPrivateStylesheets.delete(href)
           sessionStylesheetFetchedAt.set(href, cachedAt)
           await cache.setAsset(href, entry.summary)
           await cache.setStylesheet?.(href, entry)
           await cacheTextHttpResponse(href, response.status === 304 ? 200 : response.status, responseHeaders['content-type'] || 'text/css', responseHeaders, entry.content, entry.transferBytes)
         }
-        else if (hit) {
-          sessionStylesheetFetchedAt.delete(href)
-          await cache.deleteStylesheet?.(href)
+        else {
+          if (/\bprivate\b/i.test(ccHeader) && !/\bno-store\b/i.test(ccHeader) && !/\bno-cache\b/i.test(ccHeader)) {
+            sessionPrivateStylesheets.set(href, { entry, fetchedAt: cachedAt })
+          }
+          else {
+            sessionPrivateStylesheets.delete(href)
+          }
+          if (hit) {
+            sessionStylesheetFetchedAt.delete(href)
+            await cache.deleteStylesheet?.(href)
+          }
         }
         return entry
       }
@@ -509,15 +585,32 @@ export function createEngineApi(bindings: EngineBindings & {
       if (hit)
         return hit
       try {
-        const r = await fetchWithTimeout(fetcher, src, { headers: { 'user-agent': MOBILE_UA } }, 6000)
-        if (!r.ok) {
-          failedUrls.add(src)
-          return undefined
+        let isFirstParty = false
+        try {
+          isFirstParty = new URL(src).origin === origin
         }
-        const content = await r.text()
+        catch {}
+        const scriptTimeout = Math.min(timeoutMs, isFirstParty ? 4000 : 2500)
+        const { response: r, clear } = await fetchWithDeadline(fetcher, src, { headers: { 'user-agent': MOBILE_UA } }, scriptTimeout)
+        let content: string
+        const scriptHeaders: Record<string, string> = {}
+        try {
+          if (!r.ok) {
+            await r.body?.cancel().catch(() => {})
+            failedUrls.add(src)
+            return undefined
+          }
+          content = await readBoundedText(r, MAX_TEXT_SUBRESOURCE_BYTES)
+          r.headers.forEach((v, k) => {
+            scriptHeaders[k.toLowerCase()] = v
+          })
+        }
+        finally {
+          clear()
+        }
         const transferBytes = estimateTransferBytes(
-          r.headers.get('content-length'),
-          r.headers.get('content-encoding'),
+          scriptHeaders['content-length'],
+          scriptHeaders['content-encoding'],
           content.length,
           'script',
         )
@@ -528,17 +621,13 @@ export function createEngineApi(bindings: EngineBindings & {
           transferBytes,
           decodedBytes: content.length,
           statusCode: r.status,
-          cacheControl: r.headers.get('cache-control'),
-          expires: r.headers.get('expires'),
-          pragma: r.headers.get('pragma'),
-          contentType: r.headers.get('content-type'),
-          isFirstParty: new URL(src).origin === origin,
+          cacheControl: scriptHeaders['cache-control'] ?? null,
+          expires: scriptHeaders.expires ?? null,
+          pragma: scriptHeaders.pragma ?? null,
+          contentType: scriptHeaders['content-type'] ?? null,
+          isFirstParty,
         })
         await cache.setAsset(src, summary)
-        const scriptHeaders: Record<string, string> = {}
-        r.headers.forEach((v, k) => {
-          scriptHeaders[k.toLowerCase()] = v
-        })
         await cacheTextHttpResponse(src, r.status, scriptHeaders['content-type'] || 'application/javascript', scriptHeaders, content, transferBytes)
         return summary
       }
@@ -566,14 +655,21 @@ export function createEngineApi(bindings: EngineBindings & {
       if (hit)
         return hit
       try {
-        const r = await fetchWithTimeout(fetcher, src, {
-          headers: { 'user-agent': MOBILE_UA, 'range': 'bytes=0-65535' },
-        }, 5000)
-        if (!r.ok && r.status !== 206) {
-          failedUrls.add(src)
-          return undefined
+        const { response: r, clear } = await fetchWithDeadline(fetcher, src, {
+          headers: { 'user-agent': MOBILE_UA, 'range': `bytes=0-${MAX_IMAGE_PROBE_BYTES - 1}` },
+        }, Math.min(timeoutMs, 2500))
+        let buf: Uint8Array
+        try {
+          if (!r.ok && r.status !== 206) {
+            await r.body?.cancel().catch(() => {})
+            failedUrls.add(src)
+            return undefined
+          }
+          buf = await readBoundedBytes(r, MAX_IMAGE_PROBE_BYTES)
         }
-        const buf = await readBoundedBytes(r, 65_536)
+        finally {
+          clear()
+        }
         const rangeHeader = r.headers.get('content-range')
         const totalMatch = rangeHeader?.match(/\/(\d+)$/)
         const transferBytes = totalMatch ? Number(totalMatch[1]) : (Number(r.headers.get('content-length')) || buf.byteLength)
@@ -623,6 +719,26 @@ export function createEngineApi(bindings: EngineBindings & {
       if (effectiveLayer === 'browser' && !config.browser)
         throw new Error('layer \'browser\' requires a browser adapter in createAuditor({ browser }).')
 
+      const formFactor = mergedOptions.formFactor === 'desktop' ? 'desktop' : 'mobile'
+
+      const resolveSiteFile = async (reqOrigin: string, path: string): Promise<FetchedResource> => {
+        if (path === '/robots.txt' && overrides.robotsTxt !== undefined) {
+          if (overrides.robotsTxt !== null)
+            await cache.setSiteFile?.(reqOrigin, path, overrides.robotsTxt)
+          return overrides.robotsTxt as FetchedResource
+        }
+        if (path === '/llms.txt') {
+          if (mergedOptions.includeAgentic === false)
+            return null as unknown as FetchedResource
+          if (overrides.llmsTxt !== undefined) {
+            if (overrides.llmsTxt !== null)
+              await cache.setSiteFile?.(reqOrigin, path, overrides.llmsTxt)
+            return overrides.llmsTxt as FetchedResource
+          }
+        }
+        return fetchSiteFile(reqOrigin, path)
+      }
+
       async function runLayer2(
         resolvedCrux?: CruxFieldData | null,
         staticJsFingerprint?: string,
@@ -644,7 +760,7 @@ export function createEngineApi(bindings: EngineBindings & {
           staticJsFingerprint,
           staticProfile,
           signal,
-          fetchSiteFile,
+          fetchSiteFile: resolveSiteFile,
           audit,
           analyzeAsset,
           extractSubresourceManifest,
@@ -666,13 +782,13 @@ export function createEngineApi(bindings: EngineBindings & {
           resolvePending = r
         })
         let registeredExact = false
-        let originEntry: { profile: BundleScriptProfile, promise: Promise<BundleBrowserVerdict | undefined> } | undefined
+        let originEntry: { profile?: BundleScriptProfile, promise: Promise<BundleBrowserVerdict | undefined> } | undefined
 
         if (verdictKey && !pendingVerdicts.has(verdictKey)) {
           pendingVerdicts.set(verdictKey, verdictPromise)
           registeredExact = true
         }
-        if (originKey && staticProfile) {
+        if (originKey) {
           originEntry = { profile: staticProfile, promise: verdictPromise }
           const list = pendingOriginRuns.get(originKey) ?? []
           list.push(originEntry)
@@ -682,17 +798,26 @@ export function createEngineApi(bindings: EngineBindings & {
         let resolvedVerdict: BundleBrowserVerdict | undefined
         try {
           const out = await runLayer2(resolvedCrux, staticJsFingerprint, staticProfile)
-          if (verdictKey) {
+          if (verdictKey)
             resolvedVerdict = await cache.getBundleVerdict?.(verdictKey)
-            if (!resolvedVerdict && out.browserProvenance?.jsFingerprint) {
-              const formFactorPrefix = verdictKey.split(':', 1)[0]
-              resolvedVerdict = await cache.getBundleVerdict?.(`${formFactorPrefix}:${out.browserProvenance.jsFingerprint}`)
-            }
+          if (!resolvedVerdict && out.browserProvenance?.jsFingerprint) {
+            const formFactorPrefix = verdictKey ? verdictKey.split(':', 1)[0] : formFactor
+            resolvedVerdict = await cache.getBundleVerdict?.(`${formFactorPrefix}:${out.browserProvenance.jsFingerprint}`)
           }
-          if (resolvedVerdict && originKey) {
+          if (resolvedVerdict) {
             if (!resolvedVerdict.profile && staticProfile)
               resolvedVerdict = { ...resolvedVerdict, profile: staticProfile }
-            recordLocalOriginVerdict(originKey, resolvedVerdict)
+            let finalOriginKey = originKey
+            if (out.lhr?.finalUrl) {
+              try {
+                finalOriginKey = `${formFactor}:${new URL(out.lhr.finalUrl).origin}`
+              }
+              catch {}
+            }
+            if (finalOriginKey)
+              recordLocalOriginVerdict(finalOriginKey, resolvedVerdict)
+            if (originKey && originKey !== finalOriginKey)
+              recordLocalOriginVerdict(originKey, resolvedVerdict)
           }
           return out
         }
@@ -716,54 +841,99 @@ export function createEngineApi(bindings: EngineBindings & {
       if (effectiveLayer === 'browser')
         return runLayer2()
 
-      const redirectChain: string[] = []
-      let current = url
-      let res: Response | undefined
-      let ttfbMs = 0
-
-      for (let hop = 0; hop < 8; hop++) {
-        const hopStart = performance.now()
-        res = await fetchWithTimeout(fetcher, current, {
-          redirect: 'manual',
-          headers: {
-            'user-agent': MOBILE_UA,
-            'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          },
-        }, timeoutMs, signal)
-        ttfbMs = performance.now() - hopStart
-        if (res.status >= 300 && res.status < 400) {
-          const loc = res.headers.get('location')
-          if (loc) {
-            await res.body?.cancel().catch(() => {})
-            if (hop === 7)
-              throw new Error(`Too many redirects for ${url}`)
-            redirectChain.push(current)
-            current = new URL(loc, current).href
-            continue
-          }
+      // Cold-origin fast path: when an origin has 0 cached verdicts and no in-flight Layer 2 run,
+      // skip the wasted Layer 1 HTML GET and claim pendingOriginRuns synchronously before awaiting.
+      if (config.browser && effectiveLayer === 'auto' && !overrides.prefetchedDocument) {
+        let requestedOriginKey: string | undefined
+        try {
+          requestedOriginKey = `${formFactor}:${new URL(url).origin}`
         }
-        break
+        catch {}
+        if (requestedOriginKey) {
+          const existingPool = await getOriginPool(requestedOriginKey)
+          if (existingPool.length === 0 && !pendingOriginRuns.has(requestedOriginKey))
+            return runLayer2Tracked(undefined, requestedOriginKey, undefined, undefined, undefined)
+        }
       }
 
-      if (!res)
-        throw new Error(`Failed to fetch ${url}`)
+      let html: string
+      let headers: Record<string, string>
+      let finalUrl: string
+      let statusCode: number
+      let redirectChain: string[]
+      let ttfbMs: number
 
-      const contentType = res.headers.get('content-type')
-      if (!isHtmlContentType(contentType)) {
-        await res.body?.cancel().catch(() => {})
-        throw new Error(`Skipping non-HTML response (${contentType}) for ${current}`)
+      if (overrides.prefetchedDocument) {
+        const doc = overrides.prefetchedDocument
+        html = doc.html
+        finalUrl = doc.finalUrl || url
+        statusCode = doc.statusCode ?? 200
+        headers = {}
+        if (doc.headers) {
+          for (const [k, v] of Object.entries(doc.headers))
+            headers[k.toLowerCase()] = v
+        }
+        redirectChain = doc.redirectChain ? [...doc.redirectChain] : []
+        ttfbMs = doc.ttfbMs ?? 0
+      }
+      else {
+        redirectChain = []
+        let current = url
+        let timed: TimedFetch | undefined
+        ttfbMs = 0
+
+        for (let hop = 0; hop < 8; hop++) {
+          const hopStart = performance.now()
+          timed = await fetchWithDeadline(fetcher, current, {
+            redirect: 'manual',
+            headers: {
+              'user-agent': MOBILE_UA,
+              'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            },
+          }, timeoutMs, signal)
+          ttfbMs = performance.now() - hopStart
+          const hopRes = timed.response
+          if (hopRes.status >= 300 && hopRes.status < 400) {
+            const loc = hopRes.headers.get('location')
+            if (loc) {
+              await hopRes.body?.cancel().catch(() => {})
+              timed.clear()
+              if (hop === 7)
+                throw new Error(`Too many redirects for ${url}`)
+              redirectChain.push(current)
+              current = new URL(loc, current).href
+              continue
+            }
+          }
+          break
+        }
+
+        if (!timed)
+          throw new Error(`Failed to fetch ${url}`)
+
+        const res = timed.response
+        try {
+          const contentType = res.headers.get('content-type')
+          if (!isHtmlContentType(contentType)) {
+            await res.body?.cancel().catch(() => {})
+            throw new Error(`Skipping non-HTML response (${contentType}) for ${current}`)
+          }
+
+          html = await raceSignal(res.text(), signal)
+          headers = {}
+          res.headers.forEach((v, k) => {
+            headers[k.toLowerCase()] = v
+          })
+          finalUrl = res.url || current
+          statusCode = res.status
+        }
+        finally {
+          timed.clear()
+        }
       }
 
-      const html = await raceSignal(res.text(), signal)
-      const headers: Record<string, string> = {}
-      res.headers.forEach((v, k) => {
-        headers[k.toLowerCase()] = v
-      })
-      const finalUrl = res.url || current
       const origin = new URL(finalUrl).origin
-
       const manifest = extractSubresourceManifest({ url, html, finalUrl })
-      const formFactor = mergedOptions.formFactor === 'desktop' ? 'desktop' : 'mobile'
 
       let jsFingerprint: string | undefined
       let profile: BundleScriptProfile | undefined
@@ -777,15 +947,16 @@ export function createEngineApi(bindings: EngineBindings & {
         verdictKey = `${formFactor}:${jsFingerprint}`
         originKey = `${formFactor}:${origin}`
 
-        if (!isEmptySpaHint(html, manifest)) {
-          const cachedPreCheck = await findCachedVerdict(verdictKey, originKey, profile)
-          if (!cachedPreCheck) {
-            // Check pending runs synchronously after cache lookup with no intervening await
-            // so concurrent pages coalesce onto the first page's Layer 2 run.
-            pendingVerdictPromise = findPendingVerdict(verdictKey, originKey, profile)
-            if (!pendingVerdictPromise)
-              return runLayer2Tracked(verdictKey, originKey, undefined, jsFingerprint, profile)
-          }
+        if (isEmptySpaHint(html, manifest))
+          return runLayer2(undefined, jsFingerprint, profile)
+
+        const cachedPreCheck = await findCachedVerdict(verdictKey, originKey, profile)
+        if (!cachedPreCheck) {
+          // Check pending runs synchronously after cache lookup with no intervening await
+          // so concurrent pages coalesce onto the first page's Layer 2 run.
+          pendingVerdictPromise = findPendingVerdict(verdictKey, originKey, profile)
+          if (!pendingVerdictPromise)
+            return runLayer2Tracked(verdictKey, originKey, undefined, jsFingerprint, profile)
         }
       }
 
@@ -796,10 +967,24 @@ export function createEngineApi(bindings: EngineBindings & {
       const cachedAssets: CachedAssetSummary[] = []
       const resources: ResourceTimingInput[] = []
 
+      const robotsTxtPromise: Promise<FetchedResource | null> = overrides.robotsTxt !== undefined
+        ? (overrides.robotsTxt !== null
+            ? Promise.resolve(cache.setSiteFile?.(origin, '/robots.txt', overrides.robotsTxt)).then(() => overrides.robotsTxt!)
+            : Promise.resolve(null))
+        : fetchSiteFile(origin, '/robots.txt')
+
+      const llmsTxtPromise: Promise<FetchedResource | null> = mergedOptions.includeAgentic === false
+        ? Promise.resolve(null)
+        : overrides.llmsTxt !== undefined
+          ? (overrides.llmsTxt !== null
+              ? Promise.resolve(cache.setSiteFile?.(origin, '/llms.txt', overrides.llmsTxt)).then(() => overrides.llmsTxt!)
+              : Promise.resolve(null))
+          : fetchSiteFile(origin, '/llms.txt')
+
       const [robotsTxt, llmsTxt, cruxResolved, stylesheetEntries, scriptSummaries, imageSummaries, awaitedPendingVerdict] = await raceSignal(
         Promise.all([
-          fetchSiteFile(origin, '/robots.txt'),
-          fetchSiteFile(origin, '/llms.txt'),
+          robotsTxtPromise,
+          llmsTxtPromise,
           overrides.crux !== undefined ? overrides.crux : config.resolveCrux?.(finalUrl),
           Promise.all(manifest.stylesheetUrls.slice(0, maxStylesheets).map(async href => ({ href, entry: await fetchStylesheet(href) }))),
           Promise.all(manifest.scriptUrls.slice(0, maxScripts).map(src => fetchScript(src, origin))),
@@ -843,7 +1028,7 @@ export function createEngineApi(bindings: EngineBindings & {
         url,
         html,
         finalUrl,
-        statusCode: res.status,
+        statusCode,
         headers,
         redirectChain,
         robotsTxt,
@@ -879,8 +1064,17 @@ export function createEngineApi(bindings: EngineBindings & {
 
         if (!mustRunBrowser) {
           let verdict = await findCachedVerdict(vKey, oKey, prof, out.stats.elementCount)
-          if (!verdict && awaitedPendingVerdict && isVerdictDomSafe(awaitedPendingVerdict, out.stats.elementCount))
-            verdict = awaitedPendingVerdict
+          if (!verdict && awaitedPendingVerdict && isVerdictDomSafe(awaitedPendingVerdict, out.stats.elementCount)) {
+            if (awaitedPendingVerdict.jsFingerprint === fp) {
+              verdict = awaitedPendingVerdict
+            }
+            else if (prof && config.browser.matchVerdict) {
+              verdict = config.browser.matchVerdict(prof, [awaitedPendingVerdict], {
+                elementCount: out.stats.elementCount,
+                domRatioThreshold: config.browser.domRatioThreshold ?? 4.0,
+              })
+            }
+          }
           if (verdict) {
             config.browser.applyVerdict(out, verdict)
             out.lhr.timing.total = Math.round((performance.now() - t0) * 100) / 100

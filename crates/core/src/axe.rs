@@ -43,6 +43,21 @@ pub struct AxeNodeResult {
   pub failure_summary: String,
 }
 
+pub fn empty_axe_results(url: &str, timestamp: &str) -> AxeResults {
+  AxeResults {
+    test_engine: AxeTestEngine {
+      name: "lighthouse-ssr-axe".to_string(),
+      version: "0.1.0".to_string(),
+    },
+    url: url.to_string(),
+    timestamp: timestamp.to_string(),
+    passes: Vec::new(),
+    violations: Vec::new(),
+    incomplete: Vec::new(),
+    inapplicable: Vec::new(),
+  }
+}
+
 pub fn build_axe_results(
   doc: &Document,
   url: &str,
