@@ -1,4 +1,13 @@
-import type { AuditOptions, CachedAssetSummary, CruxFieldData, FullAuditOutput } from 'riplh'
+import type {
+  AuditLayer,
+  AuditOptions,
+  BrowserTarget,
+  BundleBrowserVerdict,
+  CachedAssetSummary,
+  CruxFieldData,
+  FullAuditOutput,
+  ResolvedAuditLayer,
+} from 'riplh'
 
 // ── Tagged Result type (errors as values) ──
 
@@ -77,6 +86,8 @@ export interface ScheduledEventLike {
 export interface WorkerEnv {
   DB: D1DatabaseLike
   CACHE: R2BucketLike
+  /** Optional Cloudflare Browser Rendering binding (`[browser] binding = "BROWSER"`) for Layer 2 auditing. */
+  BROWSER?: BrowserTarget
   RIPLH_WORKER_VERSION?: { id: string }
   SLICE_QUEUE?: QueueLike<SliceQueueMessage>
   /** Comma-separated `tenantId:secret` pairs (e.g. `nuxtseo-pro:sk_...,acme:sk_...`) or a single secret (defaults tenant to `default`). */
@@ -175,6 +186,8 @@ export interface CachedSiteAssetBlob {
   robotsTxt?: { status?: number, content?: string, errorMessage?: string }
   llmsTxt?: { status?: number, content?: string, errorMessage?: string }
   assets: Record<string, CachedSiteAsset>
+  /** Persisted Layer 2 JS-fingerprint verdicts shared across slices in R2. */
+  bundleVerdicts?: Record<string, BundleBrowserVerdict>
 }
 
 // ── Crawl / fetch policy (mirrors nuxtseo.com sites.crawlConfig + crawl_host_rate) ──
@@ -216,6 +229,8 @@ export interface SingleAuditRequest {
   buildKey?: string
   crux?: CruxFieldData
   options?: AuditOptions
+  /** Target execution layer (`static`, `auto`, `escalate`, or `browser`). Defaults to `static`. */
+  layer?: AuditLayer
   fetchPolicy?: SliceFetchPolicy
   includeLhr?: boolean
   store?: boolean
@@ -224,6 +239,7 @@ export interface SingleAuditRequest {
 
 export interface SingleAuditResponse {
   summary: PageAuditSummary
+  layer?: ResolvedAuditLayer
   lhr?: FullAuditOutput['lhr']
   coverage?: FullAuditOutput['coverage']
   needsBrowser?: FullAuditOutput['needsBrowser']
@@ -245,6 +261,8 @@ export interface SliceAuditRequest {
   pages: Array<string | SlicePageTarget>
   crux?: CruxFieldData
   options?: AuditOptions
+  /** Target execution layer (`static`, `auto`, `escalate`, or `browser`). Defaults to `static`. */
+  layer?: AuditLayer
   fetchPolicy?: SliceFetchPolicy
   async?: boolean
   storeLhr?: boolean
@@ -282,6 +300,8 @@ export interface SliceAuditResponse {
     retainedHtmlCodeUnits: number
     d1Writes: number
     r2Writes: number
+    browserEscalations?: number
+    browserDeduped?: number
     elapsedMs: number
   }
   outcomes?: PageSliceOutcome[]

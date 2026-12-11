@@ -284,12 +284,29 @@ export interface RegistryCoverage {
   optedOutByReason: Record<string, number>
 }
 
+export type AuditLayer = 'static' | 'auto' | 'escalate' | 'browser'
+
+export type ResolvedAuditLayer = 'static' | 'browser' | 'hybrid-deduped'
+
+export interface BrowserProvenance {
+  layer: ResolvedAuditLayer
+  jsFingerprint?: string
+  inheritedFrom?: string
+  cdpCacheHits?: number
+  cdpCacheMisses?: number
+  cpuThrottleRate?: number
+}
+
 export interface FullAuditOutput {
   lhr: LighthouseResult
   axe: AxeResults
   stats: AuditStats
   needsBrowser: EscalationSignals
   coverage: RegistryCoverage
+  /** Which execution layer produced this report (`static`, `browser`, or `hybrid-deduped`). */
+  layer?: ResolvedAuditLayer
+  /** Provenance metadata when two-layer auditing is active. */
+  browserProvenance?: BrowserProvenance
 }
 
 export interface EngineBindings {
@@ -308,6 +325,90 @@ export interface CachedStylesheetEntry {
   cachedAt?: number
 }
 
+export interface CachedHttpResponse {
+  status: number
+  headers: Record<string, string>
+  responseHeaders: Array<{ name: string, value: string }>
+  bodyBase64: string
+  bodyText: string
+  transferBytes: number
+  contentType: string
+  protocol: string
+}
+
+export interface BundleBrowserVerdict {
+  jsFingerprint: string
+  sourceUrl: string
+  elementCount: number
+  formFactor: 'mobile' | 'desktop'
+  deprecations: string[]
+  thirdPartyCookies: string[]
+  consoleErrors: string[]
+  inspectorIssues: string[]
+  geoOnStart: boolean
+  notifOnStart: boolean
+  tbtMs: number | null
+}
+
+export interface CdpSessionTransport {
+  send: (method: string, params?: Record<string, unknown>, sessionId?: string) => Promise<any>
+  on: (method: string, handler: (params: any) => void, sessionId?: string) => void
+  clearSession: (sessionId: string) => void
+  close?: () => Promise<void> | void
+}
+
+/** Structural contract for Cloudflare Workers Browser Rendering (`env.BROWSER`). */
+export interface BrowserBindingLike {
+  acquire?: (options?: Record<string, unknown>) => Promise<{ sessionId: string }>
+  connectSession?: (sessionId: string) => Promise<{ webSocket: { fetch: (url: string, init?: RequestInit) => Promise<Response & { webSocket?: WebSocket | null }> } }>
+  closeSession?: (sessionId: string) => Promise<unknown>
+  fetch?: (url: string, init?: RequestInit) => Promise<Response & { webSocket?: WebSocket | null }>
+}
+
+export type BrowserTarget
+  = | CdpSessionTransport
+    | BrowserBindingLike
+    | { wsUrl: string, cpuThrottleRate?: number, close?: () => Promise<void> | void }
+    | { connect: () => Promise<CdpSessionTransport>, cpuThrottleRate?: number, close?: () => Promise<void> | void }
+
+export interface BrowserGapRunContext {
+  url: string
+  cache: SiteAssetCache
+  options: AuditOptions
+  crux: CruxFieldData | null
+  fetchSiteFile: (origin: string, path: string) => Promise<FetchedResource>
+  audit: (input: AuditInput) => FullAuditOutput
+  analyzeAsset: (input: AssetAnalyzeInput) => CachedAssetSummary
+  extractSubresourceManifest: (input: { url: string, html: string, finalUrl?: string | null }) => SubresourceManifest
+  onDocument?: (html: string, finalUrl: string) => void
+}
+
+/**
+ * Pluggable Layer 2 browser adapter (created via `createBrowserLayer()` from `riplh/browser`
+ * or implemented directly by consumers like Unlighthouse). Keeps Layer 1 core 100% treeshakable.
+ */
+export interface BrowserLayerAdapter {
+  readonly domRatioThreshold?: number
+  readonly maxCachedBodyBytes?: number
+  fingerprint: (url: string, html: string, manifest: SubresourceManifest) => string
+  run: (ctx: BrowserGapRunContext) => Promise<FullAuditOutput>
+  applyVerdict: (output: FullAuditOutput, verdict: BundleBrowserVerdict) => FullAuditOutput
+  close: () => Promise<void>
+}
+
+export interface BrowserAuditOptions {
+  /** CPU throttling multiplier for mobile TBT (defaults to 4 locally, 2 on Cloudflare Browser Rendering, 1 on desktop). */
+  cpuThrottleRate?: number
+  /** Post-load settle window in ms for CLS and long tasks (default: 350). */
+  quietMs?: number
+  /** Navigation timeout in ms (default: 10000). */
+  timeoutMs?: number
+  /** Max DOM element count ratio before re-running browser for a matching JS fingerprint (default: 1.5). */
+  domRatioThreshold?: number
+  /** Max single response body size cached for CDP Fetch fulfillment in bytes (default: 524288). */
+  maxCachedBodyBytes?: number
+}
+
 export interface SiteAssetCache {
   getAsset: (url: string) => Promise<CachedAssetSummary | undefined> | CachedAssetSummary | undefined
   setAsset: (url: string, summary: CachedAssetSummary) => Promise<void> | void
@@ -316,11 +417,19 @@ export interface SiteAssetCache {
   deleteStylesheet?: (url: string) => Promise<void> | void
   getSiteFile?: (origin: string, path: string) => Promise<FetchedResource | undefined> | FetchedResource | undefined
   setSiteFile?: (origin: string, path: string, resource: FetchedResource) => Promise<void> | void
+  /** Optional raw HTTP response cache shared with Layer 2 browser Fetch interception. */
+  getHttpResponse?: (url: string) => Promise<CachedHttpResponse | undefined> | CachedHttpResponse | undefined
+  setHttpResponse?: (url: string, response: CachedHttpResponse) => Promise<void> | void
+  /** Optional JS-fingerprint browser verdict cache for multi-page deduplication. */
+  getBundleVerdict?: (key: string) => Promise<BundleBrowserVerdict | undefined> | BundleBrowserVerdict | undefined
+  setBundleVerdict?: (key: string, verdict: BundleBrowserVerdict) => Promise<void> | void
 }
 
 export interface AuditUrlOptions {
   options?: AuditOptions
   crux?: CruxFieldData | null
+  /** Target execution layer override for this URL (`static`, `auto`, `escalate`, or `browser`). */
+  layer?: AuditLayer
   /** Read the audited HTML and its final URL without another request. */
   onDocument?: (html: string, finalUrl: string) => void
 }
@@ -328,10 +437,14 @@ export interface AuditUrlOptions {
 export interface AuditorOptions {
   /** Custom `fetch` implementation (defaults to global `fetch`). */
   fetch?: typeof globalThis.fetch
-  /** Site-wide cache for shared stylesheets, scripts, images, and robots/llms files. */
+  /** Site-wide cache for shared stylesheets, scripts, images, HTTP bodies, and JS bundle verdicts. */
   cache?: SiteAssetCache
   /** Default audit options applied to every URL. */
   options?: AuditOptions
+  /** Optional Layer 2 browser adapter (from `createBrowserLayer()` in `riplh/browser` or custom adapter). */
+  browser?: BrowserLayerAdapter
+  /** Default execution layer (`static` when no browser is supplied, `auto` when `browser` is supplied). */
+  layer?: AuditLayer
   /** Optional CrUX field data resolver per URL. */
   resolveCrux?: (url: string) => Promise<CruxFieldData | null | undefined> | CruxFieldData | null | undefined
   /** Request timeout in ms (default: 10000). */

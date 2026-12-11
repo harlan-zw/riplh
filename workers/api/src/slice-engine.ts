@@ -1,4 +1,14 @@
-import type { AuditOptions, CachedAssetSummary, PageSnapshotInput, StylesheetInput, SubresourceManifest } from 'riplh'
+import type {
+  AuditLayer,
+  AuditOptions,
+  BundleBrowserVerdict,
+  CachedAssetSummary,
+  CachedHttpResponse,
+  PageSnapshotInput,
+  SiteAssetCache,
+  StylesheetInput,
+  SubresourceManifest,
+} from 'riplh'
 import type { ExistingPageState, PageAuditWrite } from './storage.js'
 import type {
   BotChallengeProvider,
@@ -18,12 +28,18 @@ import type {
 import {
   analyzeAsset,
   audit,
+  createAuditor,
   extractPageSnapshot,
   extractSubresourceManifest,
   finalizePageAudit,
   isHtmlContentType,
   readCachePolicy,
 } from 'riplh'
+import {
+  applyBundleVerdict,
+  computeJsFingerprint,
+  createBrowserLayer,
+} from 'riplh/browser'
 import {
   buildOriginRequestHeaders,
   detectBotChallenge,
@@ -428,19 +444,43 @@ export async function runSingleAudit(
   }
 
   const t0 = performance.now()
-  const output = audit({
-    url: req.url,
-    finalUrl,
-    html,
-    statusCode,
-    headers,
-    ttfbMs,
-    serverResponseMs: ttfbMs,
-    htmlTransferBytes: transferBytes,
-    fetchTime: new Date(now()).toISOString(),
-    crux: req.crux,
-    options: req.options,
-  })
+  const requestedLayer: AuditLayer = req.layer ?? 'static'
+  let output
+  if (requestedLayer !== 'static' && env.BROWSER && req.html == null) {
+    const auditor = createAuditor({
+      browser: createBrowserLayer(env.BROWSER),
+      layer: requestedLayer,
+      fetch: fetcher,
+      options: req.options,
+    })
+    try {
+      output = await auditor.auditUrl(req.url, {
+        layer: requestedLayer,
+        crux: req.crux,
+        options: req.options,
+      })
+      finalUrl = output.lhr.finalUrl || finalUrl
+    }
+    finally {
+      await auditor.close()
+    }
+  }
+  else {
+    output = audit({
+      url: req.url,
+      finalUrl,
+      html,
+      statusCode,
+      headers,
+      ttfbMs,
+      serverResponseMs: ttfbMs,
+      htmlTransferBytes: transferBytes,
+      fetchTime: new Date(now()).toISOString(),
+      crux: req.crux,
+      options: req.options,
+    })
+    output.layer = 'static'
+  }
   const wasmMs = performance.now() - t0
 
   let lhrR2Key: string | null = null
@@ -472,6 +512,7 @@ export async function runSingleAudit(
 
   return {
     summary,
+    layer: output.layer ?? 'static',
     lhr: req.includeLhr ? output.lhr : undefined,
     coverage: req.includeLhr ? output.coverage : undefined,
     needsBrowser: output.needsBrowser,
@@ -570,10 +611,13 @@ export async function runSliceAudit(
   }
 
   const siteFilesComplete = reusableSiteFile(robotsTxt) && reusableSiteFile(llmsTxt)
+  const requestedLayer: AuditLayer = req.layer ?? 'static'
+  const effectiveLayer: AuditLayer = env.BROWSER ? requestedLayer : 'static'
   const context = fnv1aHex(JSON.stringify([
     buildKey,
     assetContext,
     options,
+    effectiveLayer,
     [req.crux?.lcpMs, req.crux?.fcpMs, req.crux?.cls, req.crux?.inpMs],
     robotsTxt,
     llmsTxt,
@@ -856,106 +900,200 @@ export async function runSliceAudit(
   const retainedHtmlCodeUnits = pages.reduce((sum, page) => sum + (page.input?.html.length ?? 0), 0)
   let assetRefsTotal = 0
   let assetCacheHits = 0
+  let browserEscalations = 0
+  let browserDeduped = 0
   const seenFetchedAssets = new Set<string>()
   const toPersist: PageAuditWrite[] = []
   const auditedOutcomes: number[] = []
-  for (const page of pages) {
-    assetRefsTotal += page.assets.length
-    for (const ref of page.assets) {
-      const key = assetKey(ref)
-      if (!resolvedAssets.get(key))
+  const formFactor = options.formFactor === 'desktop' ? 'desktop' : 'mobile'
+
+  // Optional pooled Layer 2 browser auditor sharing the slice's R2 asset + bundle-verdict cache
+  const httpCache = new Map<string, CachedHttpResponse>()
+  const bundleVerdicts: Record<string, BundleBrowserVerdict> = { ...(siteCache.bundleVerdicts ?? {}) }
+  let layer2Auditor: ReturnType<typeof createAuditor> | undefined
+
+  function getLayer2Auditor(): ReturnType<typeof createAuditor> {
+    if (!layer2Auditor) {
+      // Seed shared HTTP cache from already-fetched stylesheets in this slice (zero double network fetch)
+      for (const [, entry] of resolvedAssets) {
+        if (entry && entry.stylesheetContent !== undefined && !httpCache.has(entry.finalUrl)) {
+          const encoded = encoder.encode(entry.stylesheetContent)
+          httpCache.set(entry.finalUrl, {
+            status: 200,
+            headers: { 'content-type': 'text/css' },
+            responseHeaders: [{ name: 'content-type', value: 'text/css' }],
+            bodyBase64: bytesToBase64(encoded),
+            bodyText: entry.stylesheetContent,
+            transferBytes: entry.asset.transferBytes,
+            contentType: 'text/css',
+            protocol: 'h2',
+          })
+        }
+      }
+      const sharedCache: SiteAssetCache = {
+        getAsset: url => resolvedAssets.get(assetKey({ kind: 'script', url }))?.asset
+          ?? resolvedAssets.get(assetKey({ kind: 'stylesheet', url }))?.asset
+          ?? resolvedAssets.get(assetKey({ kind: 'image', url }))?.asset,
+        setAsset: () => {},
+        getSiteFile: (_orig, path) => (path === '/robots.txt' ? robotsTxt : path === '/llms.txt' ? llmsTxt : undefined),
+        getHttpResponse: url => httpCache.get(url),
+        setHttpResponse: (url, res) => { httpCache.set(url, res) },
+        getBundleVerdict: key => bundleVerdicts[key],
+        setBundleVerdict: (key, verdict) => {
+          bundleVerdicts[key] = verdict
+          siteCache.bundleVerdicts = bundleVerdicts
+          siteCacheDirty = true
+        },
+      }
+      layer2Auditor = createAuditor({
+        browser: createBrowserLayer(env.BROWSER!),
+        layer: 'browser',
+        cache: sharedCache,
+        fetch: fetcher,
+        options,
+      })
+    }
+    return layer2Auditor
+  }
+
+  try {
+    for (const page of pages) {
+      assetRefsTotal += page.assets.length
+      for (const ref of page.assets) {
+        const key = assetKey(ref)
+        if (!resolvedAssets.get(key))
+          continue
+        if (warmAssets.has(key) || seenFetchedAssets.has(key))
+          assetCacheHits++
+        else
+          seenFetchedAssets.add(key)
+      }
+
+      const validDependencies = dependenciesMatch(page)
+      if (page.unchanged && validDependencies) {
+        outcomes.push({ _tag: 'Unchanged', url: page.target.url, pageKey: page.pageKey, reason: page.unchanged })
         continue
-      if (warmAssets.has(key) || seenFetchedAssets.has(key))
-        assetCacheHits++
-      else
-        seenFetchedAssets.add(key)
-    }
+      }
+      const input = page.input
+      if (!input) {
+        outcomes.push({ _tag: 'Failed', url: page.target.url, error: 'No HTML available for invalidated audit' })
+        continue
+      }
 
-    const validDependencies = dependenciesMatch(page)
-    if (page.unchanged && validDependencies) {
-      outcomes.push({ _tag: 'Unchanged', url: page.target.url, pageKey: page.pageKey, reason: page.unchanged })
-      continue
-    }
-    const input = page.input
-    if (!input) {
-      outcomes.push({ _tag: 'Failed', url: page.target.url, error: 'No HTML available for invalidated audit' })
-      continue
-    }
+      const warmStylesheets: StylesheetInput[] = []
+      const cachedAssets: CachedAssetSummary[] = []
+      const dependencies: SlicePageReuse['dependencies'] = []
+      for (const { kind, url } of page.assets) {
+        const entry = resolvedAssets.get(assetKey({ kind, url }))
+        if (entry) {
+          dependencies.push({ kind, url, revision: entry.revision })
+          cachedAssets.push(entry.asset)
+          if (kind === 'stylesheet' && entry.stylesheetContent !== undefined)
+            warmStylesheets.push({ href: url, content: entry.stylesheetContent, transferBytes: entry.asset.transferBytes })
+        }
+      }
 
-    const warmStylesheets: StylesheetInput[] = []
-    const cachedAssets: CachedAssetSummary[] = []
-    const dependencies: SlicePageReuse['dependencies'] = []
-    for (const { kind, url } of page.assets) {
-      const entry = resolvedAssets.get(assetKey({ kind, url }))
-      if (entry) {
-        dependencies.push({ kind, url, revision: entry.revision })
-        cachedAssets.push(entry.asset)
-        if (kind === 'stylesheet' && entry.stylesheetContent !== undefined)
-          warmStylesheets.push({ href: url, content: entry.stylesheetContent, transferBytes: entry.asset.transferBytes })
+      const t0 = performance.now()
+      const snap = extractPageSnapshot({
+        ...input,
+        fetchTime: new Date(now()).toISOString(),
+        warmStylesheets,
+        cachedAssets,
+        crux: req.crux,
+        options,
+      })
+      let full = finalizePageAudit({
+        snapshot: snap,
+        cachedAssets,
+        robotsTxt,
+        llmsTxt,
+        crux: req.crux,
+      })
+      full.layer = 'static'
+
+      if (effectiveLayer !== 'static' && env.BROWSER) {
+        const needsEscalation = Boolean(
+          full.needsBrowser.emptySpaShell
+          || full.needsBrowser.usesImperativeWebmcp
+          || full.needsBrowser.heavyJsTbtRisk,
+        )
+        const manifest = extractSubresourceManifest(input)
+        const jsFingerprint = computeJsFingerprint(input.finalUrl, input.html, manifest)
+        const verdictKey = `${formFactor}:${jsFingerprint}`
+        const cachedVerdict = bundleVerdicts[verdictKey]
+        const domWithinRatio = cachedVerdict
+          ? Math.max(
+            Math.max(1, full.stats.elementCount) / Math.max(1, cachedVerdict.elementCount),
+            Math.max(1, cachedVerdict.elementCount) / Math.max(1, full.stats.elementCount),
+          ) <= 1.5
+          : false
+
+        const shouldRunBrowser = effectiveLayer === 'browser'
+          || (effectiveLayer === 'escalate' && needsEscalation)
+          || (effectiveLayer === 'auto' && (needsEscalation || !domWithinRatio))
+
+        if (shouldRunBrowser) {
+          full = await getLayer2Auditor().auditUrl(page.target.url, {
+            layer: 'browser',
+            crux: req.crux,
+            options,
+          })
+          browserEscalations++
+        }
+        else if (effectiveLayer === 'auto' && cachedVerdict) {
+          applyBundleVerdict(full, cachedVerdict)
+          browserDeduped++
+        }
+      }
+      const wasmMs = performance.now() - t0
+
+      let lhrR2Key: string | null = null
+      if (req.storeLhr) {
+        lhrR2Key = `lhr/v1/${encodeURIComponent(tenantId)}/${encodeURIComponent(req.siteKey)}/${fnv1aHex(input.finalUrl)}-${crypto.randomUUID()}.json`
+        await env.CACHE.put(lhrR2Key, JSON.stringify(full.lhr), {
+          httpMetadata: { contentType: 'application/json' },
+        })
+        r2Writes++
+      }
+
+      const summary = projectAuditSummary({
+        tenantId,
+        siteKey: req.siteKey,
+        url: page.target.url,
+        finalUrl: input.finalUrl,
+        statusCode: input.statusCode,
+        etag: input.headers.etag ?? null,
+        contentHash: page.contentHash,
+        buildKey,
+        output: full,
+        crux: req.crux,
+        lhrR2Key,
+        wasmMs,
+        nowMs: now(),
+      })
+      const reuse: SlicePageReuse | null = page.complete && siteFilesComplete && dependencies.length === page.assets.length
+        ? {
+            context,
+            source: page.source,
+            headerHashes: auditHeaderHashes(input.headers),
+            transferBytes: input.htmlTransferBytes,
+            dependencies,
+          }
+        : null
+      const sameAudit = reuse && page.prior?.audit_hash === summary.auditHash
+        && JSON.stringify(page.prior.reuse?.dependencies) === JSON.stringify(dependencies)
+      toPersist.push({ summary, reuse, startedAt })
+      if (sameAudit) {
+        outcomes.push({ _tag: 'Unchanged', url: page.target.url, pageKey: summary.pageKey, reason: 'audit-hash' })
+      }
+      else {
+        auditedOutcomes[toPersist.length - 1] = outcomes.length
+        outcomes.push({ _tag: 'Audited', summary, written: true })
       }
     }
-
-    const t0 = performance.now()
-    const snap = extractPageSnapshot({
-      ...input,
-      fetchTime: new Date(now()).toISOString(),
-      warmStylesheets,
-      cachedAssets,
-      crux: req.crux,
-      options,
-    })
-    const full = finalizePageAudit({
-      snapshot: snap,
-      cachedAssets,
-      robotsTxt,
-      llmsTxt,
-      crux: req.crux,
-    })
-    const wasmMs = performance.now() - t0
-
-    let lhrR2Key: string | null = null
-    if (req.storeLhr) {
-      lhrR2Key = `lhr/v1/${encodeURIComponent(tenantId)}/${encodeURIComponent(req.siteKey)}/${fnv1aHex(input.finalUrl)}-${crypto.randomUUID()}.json`
-      await env.CACHE.put(lhrR2Key, JSON.stringify(full.lhr), {
-        httpMetadata: { contentType: 'application/json' },
-      })
-      r2Writes++
-    }
-
-    const summary = projectAuditSummary({
-      tenantId,
-      siteKey: req.siteKey,
-      url: page.target.url,
-      finalUrl: input.finalUrl,
-      statusCode: input.statusCode,
-      etag: input.headers.etag ?? null,
-      contentHash: page.contentHash,
-      buildKey,
-      output: full,
-      crux: req.crux,
-      lhrR2Key,
-      wasmMs,
-      nowMs: now(),
-    })
-    const reuse: SlicePageReuse | null = page.complete && siteFilesComplete && dependencies.length === page.assets.length
-      ? {
-          context,
-          source: page.source,
-          headerHashes: auditHeaderHashes(input.headers),
-          transferBytes: input.htmlTransferBytes,
-          dependencies,
-        }
-      : null
-    const sameAudit = reuse && page.prior?.audit_hash === summary.auditHash
-      && JSON.stringify(page.prior.reuse?.dependencies) === JSON.stringify(dependencies)
-    toPersist.push({ summary, reuse, startedAt })
-    if (sameAudit) {
-      outcomes.push({ _tag: 'Unchanged', url: page.target.url, pageKey: summary.pageKey, reason: 'audit-hash' })
-    }
-    else {
-      auditedOutcomes[toPersist.length - 1] = outcomes.length
-      outcomes.push({ _tag: 'Audited', summary, written: true })
-    }
+  }
+  finally {
+    await layer2Auditor?.close()
   }
 
   const [written] = await Promise.all([
@@ -997,6 +1135,7 @@ export async function runSliceAudit(
       assetFetches,
       d1Writes,
       r2Writes,
+      ...(effectiveLayer !== 'static' ? { browserEscalations, browserDeduped } : {}),
       elapsedMs: Math.round(performance.now() - tStart),
     },
     outcomes,

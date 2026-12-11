@@ -1,11 +1,15 @@
 import type {
   AssetAnalyzeInput,
   AuditInput,
+  AuditLayer,
   AuditOptions,
   AuditorOptions,
   AuditUrlOptions,
+  BundleBrowserVerdict,
   CachedAssetSummary,
+  CachedHttpResponse,
   CachedStylesheetEntry,
+  CruxFieldData,
   EngineBindings,
   FetchedResource,
   FinalizePageInput,
@@ -38,6 +42,8 @@ export function createMemoryCache(): SiteAssetCache {
   const assets = new Map<string, CachedAssetSummary>()
   const sheets = new Map<string, CachedStylesheetEntry>()
   const siteFiles = new Map<string, FetchedResource>()
+  const httpResponses = new Map<string, CachedHttpResponse>()
+  const bundleVerdicts = new Map<string, BundleBrowserVerdict>()
   return {
     getAsset: url => assets.get(url),
     setAsset: (url, summary) => { assets.set(url, summary) },
@@ -46,6 +52,10 @@ export function createMemoryCache(): SiteAssetCache {
     deleteStylesheet: (url) => { sheets.delete(url) },
     getSiteFile: (origin, path) => siteFiles.get(`${origin}${path}`),
     setSiteFile: (origin, path, resource) => { siteFiles.set(`${origin}${path}`, resource) },
+    getHttpResponse: url => httpResponses.get(url),
+    setHttpResponse: (url, response) => { httpResponses.set(url, response) },
+    getBundleVerdict: key => bundleVerdicts.get(key),
+    setBundleVerdict: (key, verdict) => { bundleVerdicts.set(key, verdict) },
   }
 }
 
@@ -108,7 +118,40 @@ export function createEngineApi(bindings: EngineBindings & {
     const maxStylesheets = config.maxStylesheets ?? 8
     const maxScripts = config.maxScripts ?? 12
     const maxImages = config.maxImages ?? 12
+    const maxCachedBodyBytes = config.browser?.maxCachedBodyBytes ?? 512 * 1024
     const stylesheetRequests = new Map<string, Promise<CachedStylesheetEntry | undefined>>()
+
+    async function close(): Promise<void> {
+      await config.browser?.close()
+    }
+
+    async function cacheTextHttpResponse(
+      reqUrl: string,
+      status: number,
+      contentType: string,
+      headersObj: Record<string, string>,
+      bodyText: string,
+      transferBytes: number,
+    ): Promise<void> {
+      if (!cache.setHttpResponse)
+        return
+      const encoded = new TextEncoder().encode(bodyText)
+      if (encoded.byteLength > maxCachedBodyBytes)
+        return
+      const responseHeaders = Object.entries(headersObj)
+        .filter(([k]) => !k.startsWith(':') && k !== 'content-encoding' && k !== 'content-length' && k !== 'transfer-encoding')
+        .map(([name, value]) => ({ name, value }))
+      await cache.setHttpResponse(reqUrl, {
+        status,
+        headers: headersObj,
+        responseHeaders,
+        bodyBase64: bytesToBase64(encoded),
+        bodyText,
+        transferBytes,
+        contentType,
+        protocol: 'h2',
+      })
+    }
 
     async function fetchSiteFile(origin: string, path: string): Promise<FetchedResource> {
       const cached = await cache.getSiteFile?.(origin, path)
@@ -191,6 +234,7 @@ export function createEngineApi(bindings: EngineBindings & {
         if (readCachePolicy(responseHeaders, cachedAt).cacheable) {
           await cache.setAsset(href, entry.summary)
           await cache.setStylesheet?.(href, entry)
+          await cacheTextHttpResponse(href, response.status === 304 ? 200 : response.status, responseHeaders['content-type'] || 'text/css', responseHeaders, entry.content, entry.transferBytes)
         }
         else if (hit) {
           await cache.deleteStylesheet?.(href)
@@ -219,6 +263,37 @@ export function createEngineApi(bindings: EngineBindings & {
       overrides: AuditUrlOptions = {},
     ): Promise<FullAuditOutput> {
       const t0 = performance.now()
+      const mergedOptions: AuditOptions = { ...config.options, ...overrides.options }
+      const effectiveLayer: AuditLayer = overrides.layer ?? config.layer ?? (config.browser ? 'auto' : 'static')
+
+      if (effectiveLayer === 'browser' && !config.browser)
+        throw new Error('layer \'browser\' requires a browser adapter in createAuditor({ browser }).')
+
+      async function runLayer2(resolvedCrux?: CruxFieldData | null): Promise<FullAuditOutput> {
+        const browser = config.browser
+        if (!browser)
+          throw new Error('layer \'browser\' requires a browser adapter in createAuditor({ browser }).')
+        const cruxVal = resolvedCrux !== undefined
+          ? resolvedCrux
+          : (overrides.crux !== undefined ? overrides.crux : await config.resolveCrux?.(url))
+        const out = await browser.run({
+          url,
+          cache,
+          options: mergedOptions,
+          crux: cruxVal ?? null,
+          fetchSiteFile,
+          audit,
+          analyzeAsset,
+          extractSubresourceManifest,
+          onDocument: overrides.onDocument,
+        })
+        out.lhr.timing.total = Math.round((performance.now() - t0) * 100) / 100
+        return out
+      }
+
+      if (effectiveLayer === 'browser')
+        return runLayer2()
+
       const redirectChain: string[] = []
       let current = url
       let res: Response | undefined
@@ -264,7 +339,6 @@ export function createEngineApi(bindings: EngineBindings & {
       })
       const finalUrl = res.url || current
       const origin = new URL(finalUrl).origin
-      const mergedOptions: AuditOptions = { ...config.options, ...overrides.options }
 
       const manifest = extractSubresourceManifest({ url, html, finalUrl })
 
@@ -307,6 +381,11 @@ export function createEngineApi(bindings: EngineBindings & {
               isFirstParty: new URL(src).origin === origin,
             })
             await cache.setAsset(src, summary)
+            const scriptHeaders: Record<string, string> = {}
+            r.headers.forEach((v, k) => {
+              scriptHeaders[k.toLowerCase()] = v
+            })
+            await cacheTextHttpResponse(src, r.status, scriptHeaders['content-type'] || 'application/javascript', scriptHeaders, content, transferBytes)
             cachedAssets.push(summary)
             resources.push({ url: src, resourceType: 'script', transferBytes, decodedBytes: content.length, statusCode: r.status, cacheControl: r.headers.get('cache-control'), isAsyncOrDefer: true })
           }
@@ -378,6 +457,38 @@ export function createEngineApi(bindings: EngineBindings & {
         crux: cruxResolved ?? null,
         options: mergedOptions,
       })
+
+      const formFactor = mergedOptions.formFactor === 'desktop' ? 'desktop' : 'mobile'
+      const needsEscalation = Boolean(
+        out.needsBrowser?.emptySpaShell
+        || out.needsBrowser?.usesImperativeWebmcp
+        || out.needsBrowser?.heavyJsTbtRisk,
+      )
+
+      if (config.browser && effectiveLayer === 'escalate' && needsEscalation)
+        return runLayer2(cruxResolved ?? null)
+
+      if (config.browser && effectiveLayer === 'auto') {
+        const jsFingerprint = config.browser.fingerprint(finalUrl, html, manifest)
+        const verdictKey = `${formFactor}:${jsFingerprint}`
+        const verdict = await cache.getBundleVerdict?.(verdictKey)
+        const threshold = config.browser.domRatioThreshold ?? 1.5
+        if (!needsEscalation && verdict) {
+          const pageEls = Math.max(1, out.stats.elementCount)
+          const refEls = Math.max(1, verdict.elementCount)
+          const ratio = Math.max(pageEls / refEls, refEls / pageEls)
+          if (ratio <= threshold) {
+            config.browser.applyVerdict(out, verdict)
+            out.lhr.timing.total = Math.round((performance.now() - t0) * 100) / 100
+            overrides.onDocument?.(html, finalUrl)
+            return out
+          }
+        }
+        return runLayer2(cruxResolved ?? null)
+      }
+
+      out.layer = 'static'
+      out.browserProvenance = { layer: 'static' }
       out.lhr.timing.total = Math.round((performance.now() - t0) * 100) / 100
       overrides.onDocument?.(html, finalUrl)
       return out
@@ -391,6 +502,7 @@ export function createEngineApi(bindings: EngineBindings & {
       extractPageSnapshot,
       finalizePageAudit,
       cache,
+      close,
     }
   }
 

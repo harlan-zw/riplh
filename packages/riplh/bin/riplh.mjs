@@ -1,14 +1,15 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs'
 import process from 'node:process'
-import { auditHtml, auditUrl } from 'riplh'
+import { auditHtml, createAuditor } from 'riplh'
 
 const USAGE = `Usage:
-  riplh <url> [--desktop] [--json]
+  riplh <url> [--desktop] [--browser] [--layer <static|auto|escalate|browser>] [--json]
   cat page.html | riplh --origin <url> [--json]
   riplh scan --help
 `
 
+const VALID_LAYERS = new Set(['static', 'auto', 'escalate', 'browser'])
 const args = process.argv.slice(2)
 const scan = args[0] === 'scan'
 if (!scan && (args.includes('-h') || args.includes('--help'))) {
@@ -18,9 +19,17 @@ if (!scan && (args.includes('-h') || args.includes('--help'))) {
 
 const jsonOut = args.includes('--json')
 const desktop = args.includes('--desktop')
+const useBrowserFlag = args.includes('--browser')
 const originIdx = args.indexOf('--origin')
 const origin = originIdx !== -1 ? args[originIdx + 1] : undefined
-const targetUrl = args.find(a => !a.startsWith('-') && a !== origin)
+const layerIdx = args.indexOf('--layer')
+const layerArg = layerIdx !== -1 ? args[layerIdx + 1] : undefined
+if (layerArg && !VALID_LAYERS.has(layerArg)) {
+  process.stderr.write(`Invalid --layer "${layerArg}". Expected static, auto, escalate, or browser.\n`)
+  process.exit(2)
+}
+const layer = layerArg || (useBrowserFlag ? 'auto' : 'static')
+const targetUrl = args.find(a => !a.startsWith('-') && a !== origin && a !== layerArg)
 
 function printSummary(res) {
   if (jsonOut) {
@@ -29,8 +38,9 @@ function printSummary(res) {
   }
   const cats = res.lhr.categories
   const pct = c => (c?.score == null ? 'n/a' : `${Math.round(c.score * 100)}`)
+  const layerTag = res.layer && res.layer !== 'static' ? ` [${res.layer}]` : ''
   process.stdout.write(
-    `${res.lhr.finalUrl}\n`
+    `${res.lhr.finalUrl}${layerTag}\n`
     + `  SEO: ${pct(cats.seo)} | A11y: ${pct(cats.accessibility)} | BP: ${pct(cats['best-practices'])} | Perf: ${pct(cats.performance)} | Agentic: ${pct(cats['agentic-browsing'])}\n`,
   )
 }
@@ -42,10 +52,26 @@ async function main() {
     return
   }
   if (targetUrl) {
-    const res = await auditUrl(targetUrl, {
+    let browser
+    if (layer !== 'static') {
+      const [{ createBrowserLayer }, { launchBrowser }] = await Promise.all([
+        import('riplh/browser'),
+        import('riplh/browser/node'),
+      ])
+      browser = createBrowserLayer(await launchBrowser())
+    }
+    const auditor = createAuditor({
+      browser,
+      layer,
       options: { formFactor: desktop ? 'desktop' : 'mobile' },
     })
-    printSummary(res)
+    try {
+      const res = await auditor.auditUrl(targetUrl)
+      printSummary(res)
+    }
+    finally {
+      await auditor.close()
+    }
   }
   else if (!process.stdin.isTTY) {
     const html = readFileSync(0, 'utf8')
