@@ -37,6 +37,21 @@ Because `riplh` does not launch a browser, it does not execute client-side JavaS
 - 🤖 **Agentic and CrUX ready:** checks `llms.txt` and WebMCP, and accepts CrUX p75 field data.
 - 🚦 **Browser escalation:** flags CSR shells and heavy JS pages that still need Chrome.
 
+## How it works
+
+`riplh` is written in safe Rust (`#![deny(unsafe_code)]`) and models the parts of a browser that static audits actually need:
+
+| Subsystem | Tech | What it powers |
+| --- | --- | --- |
+| CSS cascade | `cssparser` + `selectors` | Resolves `@layer`, media queries, custom properties, and hidden states for `color-contrast`, `unused-css-rules`, and `font-display`. |
+| 2D layout | `taffy` (Flexbox and Block) | Computes mobile (`412x823`) and desktop (`1350x940`) boxes for WCAG `target-size`, LCP hero candidates, `image-aspect-ratio`, and unsized-image CLS. |
+| JS AST and micro-eval | `oxc_parser` | Measures minification and legacy JS, finds WebMCP `registerTool` calls, and symbolically runs bounded (`<= 8 KB`) pre-paint `<head>` theme scripts with zero I/O. |
+| Accessibility | W3C AccName 1.2 + ARIA spec | Computes accessible names, landmark/ARIA checks, and axe-core violation output. |
+| Image sniffer | Binary range parser (`bytes=0-4096`) | Reads intrinsic dimensions and formats for PNG, JPEG, GIF, WebP, AVIF, and SVG without decoding full images. |
+| Source maps | Streaming Base64-VLQ parser | Validates maps and detects duplicate JS modules in `O(sources)` memory for 128 MB Workers. |
+| Network timing | Discrete-event Lantern simulator | Models TCP slow start, HTTP/2 contention, and render-blocking chains for static FCP/LCP (upgraded by CrUX p75 when provided). |
+| Audit registry | Exhaustive Rust enum (`registry.rs`) | Maps all 162 Lighthouse 13.7.0 audits (`99` high-fidelity, `22` emulated, `41` explicitly opted out) with no wildcard match arm. |
+
 ## Packages
 
 Choose the package for your runtime:
