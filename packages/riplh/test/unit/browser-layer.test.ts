@@ -15,11 +15,19 @@ interface MockPageSpec {
   logEntries?: Array<{ level: string, text: string, source?: string }>
   deprecations?: string[]
   thirdPartyCookies?: string[]
+  childIframeThirdPartyCookies?: string[]
   firstPartyCookieIssues?: string[]
   inspectorIssues?: string[]
   geoOnStart?: boolean
   notifOnStart?: boolean
-  subresources?: Array<{ url: string, type: 'Stylesheet' | 'Script' | 'Image', body: string, contentType: string }>
+  lcpUrl?: string
+  dom?: {
+    targetSize?: { applicable: boolean, failures: number }
+    colorContrast?: { applicable: boolean, failures: number }
+    imageAspectRatio?: { failures: number }
+    imageSizeResponsive?: { failures: number }
+  }
+  subresources?: Array<{ url: string, type: 'Stylesheet' | 'Script' | 'Image' | 'Font', body: string, contentType: string, encodedDataLength?: number }>
 }
 
 function createMockCdpTransport(pages: Record<string, MockPageSpec>) {
@@ -105,7 +113,17 @@ function createMockCdpTransport(pages: Record<string, MockPageSpec>) {
                 mimeType: sub.contentType,
               },
             })
-            emit(sessionId, 'Network.loadingFinished', { requestId: reqId, encodedDataLength: sub.body.length })
+            emit(sessionId, 'Network.loadingFinished', { requestId: reqId, encodedDataLength: sub.encodedDataLength ?? sub.body.length })
+          }
+
+          if (spec.childIframeThirdPartyCookies?.length) {
+            const childSid = `${sessionId}-iframe`
+            emit(sessionId, 'Target.attachedToTarget', {
+              sessionId: childSid,
+              targetInfo: { type: 'iframe', url: 'https://m.stripe.com/6' },
+            })
+            for (const ck of spec.childIframeThirdPartyCookies)
+              emit(childSid, 'Audits.issueAdded', { issue: { code: 'CookieIssue', details: { cookieIssueDetails: { cookie: { name: ck }, cookieWarningReasons: ['WarnThirdPartyPhaseout'] } } } })
           }
 
           for (const msg of spec.consoleErrors ?? [])
@@ -136,11 +154,13 @@ function createMockCdpTransport(pages: Record<string, MockPageSpec>) {
               metrics: {
                 fcp: spec.fcp ?? 400,
                 lcp: spec.lcp ?? 800,
+                lcpUrl: spec.lcpUrl ?? '',
                 cls: spec.cls ?? 0,
                 longTasks: spec.longTasks ?? [],
                 geoOnStart: spec.geoOnStart ?? false,
                 notifOnStart: spec.notifOnStart ?? false,
               },
+              ...(spec.dom ? { dom: spec.dom } : {}),
             }),
           },
         }
@@ -416,6 +436,58 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     expect(r2.layer).toBe('hybrid-deduped')
     expect(r2.browserProvenance?.inheritedFrom).toBe(page1)
     expect(mock.navigations).toEqual([page1])
+
+    await auditor.close()
+  })
+
+  it('captures child-iframe OOPIF CookieIssues, Blink DOM overrides, and same-frame text LCP parity', async () => {
+    const mock = createMockCdpTransport({
+      [page1]: {
+        html: html1,
+        fcp: 320,
+        lcp: 320,
+        lcpUrl: '',
+        childIframeThirdPartyCookies: ['m'],
+        dom: {
+          targetSize: { applicable: true, failures: 0 },
+          colorContrast: { applicable: true, failures: 1 },
+          imageAspectRatio: { failures: 1 },
+          imageSizeResponsive: { failures: 0 },
+        },
+        subresources: [
+          { url: `${origin}/assets/hero.jpg`, type: 'Image', body: 'img', contentType: 'image/jpeg', encodedDataLength: 2_000_000 },
+        ],
+      },
+      [page2]: {
+        html: html2,
+        fcp: 300,
+        lcp: 300,
+        lcpUrl: '',
+        subresources: [
+          { url: `${origin}/assets/heavy.js`, type: 'Script', body: 'console.log(1)', contentType: 'application/javascript', encodedDataLength: 1_800_000 },
+        ],
+      },
+    })
+
+    const auditor = createAuditor({
+      fetch: mockFetch,
+      browser: createBrowserLayer(mock.transport, { quietMs: 0 }),
+      layer: 'browser',
+    })
+
+    const r1 = await auditor.auditUrl(page1)
+    expect(r1.lhr.audits['third-party-cookies']?.score).toBe(0)
+    expect(r1.lhr.audits['inspector-issues']?.score).toBe(0)
+    expect(r1.lhr.audits['target-size']?.score).toBe(1)
+    expect(r1.lhr.audits['color-contrast']?.score).toBe(0)
+    expect(r1.lhr.audits['image-aspect-ratio']?.score).toBe(0)
+    expect(r1.lhr.audits['image-size-responsive']?.score).toBe(1)
+    // Text LCP on same frame as FCP ignores non-LCP 2 MB image bytes -> LCP equals FCP
+    expect(r1.lhr.audits['largest-contentful-paint']?.numericValue).toBe(r1.lhr.audits['first-contentful-paint']?.numericValue)
+
+    // Heavy >900 KB pre-LCP JS bytes increases mobile 4G LCP beyond FCP
+    const r2 = await auditor.auditUrl(page2)
+    expect((r2.lhr.audits['largest-contentful-paint']?.numericValue ?? 0)).toBeGreaterThan((r2.lhr.audits['first-contentful-paint']?.numericValue ?? 0) + 3000)
 
     await auditor.close()
   })

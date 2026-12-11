@@ -1520,6 +1520,24 @@ mod tests {
     assert!(asset.css_summary.is_some());
   }
 
+  #[test]
+  fn axe_v410_a11y_applicability_parity() {
+    // 1) `video-caption` without `<track>` is incomplete/notApplicable (axe-core reviewOnFail), never a hard failure
+    // 2) `duplicate-id-aria` is obsolete (WCAG 4.1.1 removed in axe-core 4.10 / LH 13) -> notApplicable
+    // 3) `aria-conditional-attr` applies to any element with `aria-*`; `aria-required-attr` applies to any `[role]`
+    let html = r#"<!DOCTYPE html><html lang="en"><head><title>T</title></head><body><main>
+      <h1>Page</h1>
+      <video autoplay muted loop src="/bg.mp4"></video>
+      <div id="dup">A</div><div id="dup">B</div>
+      <button aria-labelledby="dup" aria-label="Go" role="button">Go</button>
+    </main></body></html>"#;
+    let out = run_audit(&minimal_input(html));
+    assert_eq!(out.lhr.audits["video-caption"].score_display_mode, "notApplicable");
+    assert_eq!(out.lhr.audits["duplicate-id-aria"].score_display_mode, "notApplicable");
+    assert_eq!(out.lhr.audits["aria-conditional-attr"].score, Some(1.0));
+    assert_eq!(out.lhr.audits["aria-required-attr"].score, Some(1.0));
+  }
+
   fn encode_b64(bytes: &[u8]) -> String {
     const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();

@@ -1,7 +1,7 @@
 //! Lighthouse 13.x / axe-core Accessibility audits:
 //! Top 25+ weighted HTML/ARIA audits + static CSS `color-contrast`, `link-in-text-block`, `target-size`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
@@ -1437,11 +1437,14 @@ fn rule_aria_required_attr(doc: &Document, styles: &StyleEngine) -> A11yRuleOutc
     }
     let Some(el) = doc.element(id) else { continue };
     let Some(explicit_role) = el.attr("role").map(|r| r.trim()) else { continue };
+    if explicit_role.is_empty() {
+      continue;
+    }
+    applicable = true;
     let req = required_attrs_for_role(explicit_role);
     if req.is_empty() {
       continue;
     }
-    applicable = true;
     if explicit_role == "combobox" && el.attr("aria-expanded") == Some("false") {
       continue;
     }
@@ -1824,39 +1827,16 @@ fn rule_aria_deprecated_role(doc: &Document, styles: &StyleEngine) -> A11yRuleOu
   }
 }
 
-fn rule_duplicate_id_aria(doc: &Document) -> A11yRuleOutcome {
-  let mut referenced: HashSet<&str> = HashSet::new();
-  for id in doc.element_ids() {
-    let Some(el) = doc.element(id) else { continue };
-    for (k, v) in &el.attrs {
-      if matches!(
-        k.as_str(),
-        "aria-labelledby" | "aria-describedby" | "aria-controls" | "aria-owns" | "aria-activedescendant" | "for"
-      ) {
-        for tok in v.split_ascii_whitespace() {
-          referenced.insert(tok);
-        }
-      }
-    }
-  }
-  let mut applicable = false;
-  let mut failing = Vec::new();
-  for id_ref in referenced {
-    if let Some(nodes) = doc.id_map.get(id_ref) {
-      applicable = true;
-      if nodes.len() > 1 {
-        failing.push((nodes[0], format!("Duplicate id=\"{}\" referenced by ARIA or label", id_ref)));
-      }
-    }
-  }
+fn rule_duplicate_id_aria(_doc: &Document) -> A11yRuleOutcome {
+  // WCAG 4.1.1 parsing rule was made obsolete and removed from axe-core 4.10 wcag2a/wcag2aa (LH 13+).
   A11yRuleOutcome {
     id: "duplicate-id-aria",
     impact: "critical",
     tags: &["wcag2a", "wcag412"],
     help: "`[id]` attributes used in ARIA and labels are unique",
     description: "The value of an ARIA ID must be unique to prevent other instances from being overlooked by assistive technologies.",
-    applicable,
-    failing_nodes: failing,
+    applicable: false,
+    failing_nodes: Vec::new(),
     incomplete_nodes: Vec::new(),
   }
 }
@@ -2358,6 +2338,9 @@ fn rule_aria_conditional_attr(doc: &Document, styles: &StyleEngine) -> A11yRuleO
       continue;
     }
     let Some(el) = doc.element(id) else { continue };
+    if el.attrs.iter().any(|(k, _)| k.starts_with("aria-")) {
+      applicable = true;
+    }
     // Native checkbox already exposes checked state; aria-checked is invalid when role isn't overridden
     if el.tag == "input"
       && el.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("checkbox"))
@@ -2676,20 +2659,22 @@ fn collect_table_cells(doc: &Document, parent: NodeId, ths: &mut Vec<NodeId>, td
 
 fn rule_video_caption(doc: &Document, styles: &StyleEngine) -> A11yRuleOutcome {
   let mut applicable = false;
-  let mut failing = Vec::new();
+  let mut incomplete = Vec::new();
   for id in doc.elements_by_tag("video") {
     if !is_visible(doc, styles, id) {
       continue;
     }
-    applicable = true;
     let has_captions = doc.children(id).any(|c| {
       doc.element(c).is_some_and(|e| {
         e.tag == "track"
           && e.attr("kind").is_some_and(|k| k.trim().eq_ignore_ascii_case("captions"))
       })
     });
-    if !has_captions {
-      failing.push((id, "<video> element is missing a <track kind=\"captions\"> child".to_string()));
+    if has_captions {
+      applicable = true;
+    } else {
+      // axe-core `video-caption` sets `reviewOnFail: true` -> always `incomplete` (notApplicable in LH), never a hard violation.
+      incomplete.push((id, "<video> element is missing a <track kind=\"captions\"> child (needs manual review)".to_string()));
     }
   }
   A11yRuleOutcome {
@@ -2699,8 +2684,8 @@ fn rule_video_caption(doc: &Document, styles: &StyleEngine) -> A11yRuleOutcome {
     help: "`<video>` elements contain a `<track>` element with `[kind=\"captions\"]`",
     description: "Captions make video content accessible to deaf and hard-of-hearing users.",
     applicable,
-    failing_nodes: failing,
-    incomplete_nodes: Vec::new(),
+    failing_nodes: Vec::new(),
+    incomplete_nodes: incomplete,
   }
 }
 
