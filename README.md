@@ -13,7 +13,7 @@
   </picture>
 </a>
 
-> **Zero-Chrome Lighthouse and axe-core auditor in Rust and WebAssembly.** Audit pages in Node.js, Cloudflare Workers, or Rust without launching a browser.
+> ⚡ Lighthouse audits in ~3 ms without Chrome. Built in Rust for Node.js and Cloudflare Workers.
 
 <p align="center">
 <table>
@@ -236,7 +236,7 @@ All 25 pages share a base stylesheet and script; 5 also load a stylesheet whose 
 | Unchanged | 0 | 25 | 0 | 0 | 0 | 0 |
 | Changed CSS | 5 | 20 | 5 | 6 | 5 | 1 |
 
-`pnpm bench` runs the local single-page performance suite (`bench/perf-ci.mjs`), and `pnpm bench:rust` runs Criterion benchmarks on `crates/core`.
+`pnpm bench` (`bench/perf-ci.mjs`) measures ~3.3 ms CPU per docs page in Node.js NAPI and ~10.6 ms (3.5 MiB peak memory) in Edge WASM; `pnpm bench:rust` runs Criterion benchmarks on `crates/core`.
 
 ### Chrome and Lighthouse comparison
 
