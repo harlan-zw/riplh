@@ -12,8 +12,10 @@ interface MockPageSpec {
   fcp?: number
   lcp?: number
   consoleErrors?: string[]
+  logEntries?: Array<{ level: string, text: string, source?: string }>
   deprecations?: string[]
   thirdPartyCookies?: string[]
+  firstPartyCookieIssues?: string[]
   inspectorIssues?: string[]
   geoOnStart?: boolean
   notifOnStart?: boolean
@@ -108,10 +110,14 @@ function createMockCdpTransport(pages: Record<string, MockPageSpec>) {
 
           for (const msg of spec.consoleErrors ?? [])
             emit(sessionId, 'Runtime.consoleAPICalled', { type: 'error', args: [{ value: msg }] })
+          for (const entry of spec.logEntries ?? [])
+            emit(sessionId, 'Log.entryAdded', { entry })
           for (const dep of spec.deprecations ?? [])
             emit(sessionId, 'Audits.issueAdded', { issue: { code: 'DeprecationIssue', details: { deprecationIssueDetails: { type: dep } } } })
           for (const ck of spec.thirdPartyCookies ?? [])
             emit(sessionId, 'Audits.issueAdded', { issue: { code: 'CookieIssue', details: { cookieIssueDetails: { cookie: { name: ck }, cookieWarningReasons: ['WarnThirdPartyPhaseout'] } } } })
+          for (const ck of spec.firstPartyCookieIssues ?? [])
+            emit(sessionId, 'Audits.issueAdded', { issue: { code: 'CookieIssue', details: { cookieIssueDetails: { cookie: { name: ck }, cookieWarningReasons: ['WarnSameSiteUnspecifiedCrossSiteContext'] } } } })
           for (const iss of spec.inspectorIssues ?? [])
             emit(sessionId, 'Audits.issueAdded', { issue: { code: iss } })
 
@@ -337,7 +343,7 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
       return mockFetch(input)
     }
     const mock = createMockCdpTransport({
-      [page1]: { html: html1, longTasks: [{ start: 450, duration: 70 }] },
+      [page1]: { html: html1, longTasks: [{ start: 450, duration: 120 }] },
       [heavyPage]: { html: heavyHtml, longTasks: [{ start: 450, duration: 220 }] },
     })
 
@@ -353,6 +359,63 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     expect(rHeavy.layer).toBe('browser')
     expect(rHeavy.lhr.audits['total-blocking-time']?.numericValue).toBe(170)
     expect(mock.navigations).toEqual([page1, heavyPage])
+
+    await auditor.close()
+  })
+
+  it('matches Lighthouse 13.7.0 BP rules for Log.entryAdded network errors, 5 inspector-issues codes, and exact phaseout 3P cookies', async () => {
+    const mock = createMockCdpTransport({
+      [page1]: {
+        html: html1,
+        logEntries: [
+          { level: 'error', source: 'network', text: 'Failed to load resource: 404' },
+          { level: 'error', source: 'network', text: 'Failed to load resource: net::ERR_BLOCKED_BY_CLIENT.Inspector' },
+        ],
+        inspectorIssues: ['QuirksModeIssue', 'GenericIssue', 'CorsIssue'],
+      },
+      [page2]: {
+        html: html2,
+        firstPartyCookieIssues: ['session_id'],
+        inspectorIssues: ['MixedContentIssue'],
+      },
+    })
+
+    const auditor = createAuditor({
+      fetch: mockFetch,
+      browser: createBrowserLayer(mock.transport, { quietMs: 5 }),
+      layer: 'browser',
+    })
+
+    const r1 = await auditor.auditUrl(page1)
+    expect(r1.lhr.audits['errors-in-console']?.score).toBe(0)
+    expect(r1.lhr.audits['inspector-issues']?.score).toBe(1)
+
+    const r2 = await auditor.auditUrl(page2)
+    expect(r2.lhr.audits['third-party-cookies']?.score).toBe(1)
+    expect(r2.lhr.audits['inspector-issues']?.score).toBe(0)
+
+    await auditor.close()
+  })
+
+  it('dedupes sibling SSR pages even when hydration injects dynamic scripts in Chrome', async () => {
+    const hydratedWithExtraScript = makeDoc('Docs 1', [sharedJs, `${origin}/assets/runtime-injected.js`])
+    const mock = createMockCdpTransport({
+      [page1]: { html: hydratedWithExtraScript, cls: 0, longTasks: [{ start: 450, duration: 80 }] },
+      [page2]: { html: html2 },
+    })
+
+    const auditor = createAuditor({
+      fetch: mockFetch,
+      browser: createBrowserLayer(mock.transport, { quietMs: 5 }),
+      layer: 'auto',
+    })
+
+    const r1 = await auditor.auditUrl(page1)
+    expect(r1.layer).toBe('browser')
+    const r2 = await auditor.auditUrl(page2)
+    expect(r2.layer).toBe('hybrid-deduped')
+    expect(r2.browserProvenance?.inheritedFrom).toBe(page1)
+    expect(mock.navigations).toEqual([page1])
 
     await auditor.close()
   })

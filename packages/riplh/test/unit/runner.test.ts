@@ -85,6 +85,30 @@ describe('stylesheet collection', () => {
       'p {color: #eee}',
     ])
   })
+
+  it('estimates compressed wire bytes when content-encoding is present without content-length', async () => {
+    const origin = 'https://example.com'
+    const stylesheet = `${origin}/entry.css`
+    const { inputs, api } = captureAudits([stylesheet])
+    const bigHtml = '<!doctype html><html><body>'.padEnd(200_000, 'a')
+    const bigCss = '.a{color:red}'.repeat(25_000) // ~325 KB uncompressed
+
+    const mockFetch: typeof fetch = async (request) => {
+      if (request === origin)
+        return new Response(bigHtml, { headers: { 'content-type': 'text/html', 'content-encoding': 'br' } })
+      if (request === stylesheet)
+        return new Response(bigCss, { headers: { 'content-type': 'text/css', 'content-encoding': 'br' } })
+      return new Response(null, { status: 404 })
+    }
+
+    const auditor = api.createAuditor({ fetch: mockFetch })
+    await auditor.auditUrl(origin)
+    const auditInput = inputs[0]!
+    expect(auditInput.htmlTransferBytes).toBeGreaterThan(20_000)
+    expect(auditInput.htmlTransferBytes).toBeLessThan(60_000)
+    expect(auditInput.stylesheets?.[0]?.transferBytes).toBeGreaterThan(30_000)
+    expect(auditInput.stylesheets?.[0]?.transferBytes).toBeLessThan(70_000)
+  })
 })
 
 describe('shared HTTP freshness', () => {

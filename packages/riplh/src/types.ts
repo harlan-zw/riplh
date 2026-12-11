@@ -376,6 +376,8 @@ export interface BrowserGapRunContext {
   cache: SiteAssetCache
   options: AuditOptions
   crux: CruxFieldData | null
+  /** Optional raw SSR JS fingerprint computed before Layer 2 hydration so sibling SSR pages hit the verdict cache. */
+  staticJsFingerprint?: string
   fetchSiteFile: (origin: string, path: string) => Promise<FetchedResource>
   audit: (input: AuditInput) => FullAuditOutput
   analyzeAsset: (input: AssetAnalyzeInput) => CachedAssetSummary

@@ -24,7 +24,28 @@ import type {
 import { readCachePolicy } from './cache-policy.js'
 
 const MOBILE_UA = 'Mozilla/5.0 (Linux; Android 11; moto g power (2022)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36'
-const stylesheetCacheHeaders = ['cache-control', 'date', 'age', 'expires', 'etag', 'last-modified', 'vary', 'pragma', 'content-type']
+const stylesheetCacheHeaders = ['cache-control', 'date', 'age', 'expires', 'etag', 'last-modified', 'vary', 'pragma', 'content-type', 'content-encoding']
+
+function estimateTransferBytes(
+  contentLengthHeader: string | null | undefined,
+  contentEncodingHeader: string | null | undefined,
+  decodedBytes: number,
+  kind: 'html' | 'stylesheet' | 'script' | 'other',
+): number {
+  const cl = Number(contentLengthHeader)
+  if (Number.isFinite(cl) && cl > 0)
+    return cl
+  const enc = contentEncodingHeader?.toLowerCase() ?? ''
+  if (enc.includes('br') || enc.includes('zstd')) {
+    const ratio = kind === 'stylesheet' ? 0.14 : kind === 'html' ? 0.20 : kind === 'script' ? 0.26 : 0.25
+    return Math.max(256, Math.round(decodedBytes * ratio))
+  }
+  if (enc.includes('gzip') || enc.includes('deflate')) {
+    const ratio = kind === 'stylesheet' ? 0.19 : kind === 'html' ? 0.27 : kind === 'script' ? 0.33 : 0.32
+    return Math.max(256, Math.round(decodedBytes * ratio))
+  }
+  return decodedBytes
+}
 
 /**
  * Returns true when an HTTP `Content-Type` header represents an HTML document.
@@ -212,7 +233,12 @@ export function createEngineApi(bindings: EngineBindings & {
         }
         else if (response.ok) {
           const content = await response.text()
-          const transferBytes = Number(response.headers.get('content-length')) || content.length
+          const transferBytes = estimateTransferBytes(
+            response.headers.get('content-length'),
+            response.headers.get('content-encoding'),
+            content.length,
+            'stylesheet',
+          )
           const summary = analyzeAsset({
             url: href,
             kind: 'stylesheet',
@@ -269,7 +295,7 @@ export function createEngineApi(bindings: EngineBindings & {
       if (effectiveLayer === 'browser' && !config.browser)
         throw new Error('layer \'browser\' requires a browser adapter in createAuditor({ browser }).')
 
-      async function runLayer2(resolvedCrux?: CruxFieldData | null): Promise<FullAuditOutput> {
+      async function runLayer2(resolvedCrux?: CruxFieldData | null, staticJsFingerprint?: string): Promise<FullAuditOutput> {
         const browser = config.browser
         if (!browser)
           throw new Error('layer \'browser\' requires a browser adapter in createAuditor({ browser }).')
@@ -281,6 +307,7 @@ export function createEngineApi(bindings: EngineBindings & {
           cache,
           options: mergedOptions,
           crux: cruxVal ?? null,
+          staticJsFingerprint,
           fetchSiteFile,
           audit,
           analyzeAsset,
@@ -366,7 +393,12 @@ export function createEngineApi(bindings: EngineBindings & {
             if (!r.ok)
               return
             const content = await r.text()
-            const transferBytes = Number(r.headers.get('content-length')) || content.length
+            const transferBytes = estimateTransferBytes(
+              r.headers.get('content-length'),
+              r.headers.get('content-encoding'),
+              content.length,
+              'script',
+            )
             const summary = analyzeAsset({
               url: src,
               kind: 'script',
@@ -440,6 +472,13 @@ export function createEngineApi(bindings: EngineBindings & {
         resources.push({ url: href, resourceType: 'stylesheet', transferBytes, decodedBytes: summary.decodedBytes, renderBlocking: true, statusCode: summary.statusCode, cacheControl: summary.cacheControl })
       }
 
+      const htmlTransferBytes = estimateTransferBytes(
+        headers['content-length'],
+        headers['content-encoding'],
+        html.length,
+        'html',
+      )
+
       const out = audit({
         url,
         html,
@@ -453,6 +492,7 @@ export function createEngineApi(bindings: EngineBindings & {
         resources,
         cachedAssets,
         ttfbMs,
+        htmlTransferBytes,
         fetchTime: new Date().toISOString(),
         crux: cruxResolved ?? null,
         options: mergedOptions,
@@ -472,19 +512,20 @@ export function createEngineApi(bindings: EngineBindings & {
         const jsFingerprint = config.browser.fingerprint(finalUrl, html, manifest)
         const verdictKey = `${formFactor}:${jsFingerprint}`
         const verdict = await cache.getBundleVerdict?.(verdictKey)
-        const threshold = config.browser.domRatioThreshold ?? 1.5
+        const threshold = config.browser.domRatioThreshold ?? 2.5
         if (!needsEscalation && verdict) {
           const pageEls = Math.max(1, out.stats.elementCount)
           const refEls = Math.max(1, verdict.elementCount)
           const ratio = Math.max(pageEls / refEls, refEls / pageEls)
-          if (ratio <= threshold) {
+          const lowTbtSafe = verdict.tbtMs !== null && verdict.tbtMs < 50
+          if (ratio <= threshold || lowTbtSafe) {
             config.browser.applyVerdict(out, verdict)
             out.lhr.timing.total = Math.round((performance.now() - t0) * 100) / 100
             overrides.onDocument?.(html, finalUrl)
             return out
           }
         }
-        return runLayer2(cruxResolved ?? null)
+        return runLayer2(cruxResolved ?? null, jsFingerprint)
       }
 
       out.layer = 'static'

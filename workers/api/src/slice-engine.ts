@@ -205,6 +205,20 @@ async function fetchLimited(
       offset += chunk.byteLength
     }
     const cl = Number(headers['content-length'] || 0)
+    const enc = (headers['content-encoding'] || headers['x-content-encoding-over-network'] || '').toLowerCase()
+    const mime = (headers['content-type'] || '').toLowerCase()
+    let transferBytes = cl > 0 ? cl : merged.byteLength
+    if (cl <= 0 && (enc.includes('br') || enc.includes('zstd') || enc.includes('gzip') || enc.includes('deflate'))) {
+      const isBr = enc.includes('br') || enc.includes('zstd')
+      const ratio = mime.includes('css')
+        ? (isBr ? 0.14 : 0.19)
+        : mime.includes('html')
+          ? (isBr ? 0.20 : 0.27)
+          : mime.includes('javascript')
+            ? (isBr ? 0.26 : 0.33)
+            : (isBr ? 0.25 : 0.32)
+      transferBytes = Math.max(256, Math.round(merged.byteLength * ratio))
+    }
     return {
       _tag: 'Ok',
       status: res.status,
@@ -212,7 +226,7 @@ async function fetchLimited(
       headers,
       bytes: merged,
       truncated: total > opts.maxBytes,
-      transferBytes: cl > 0 ? cl : merged.byteLength,
+      transferBytes,
       ttfbMs,
     }
   }
@@ -1022,10 +1036,13 @@ export async function runSliceAudit(
         const verdictKey = `${formFactor}:${jsFingerprint}`
         const cachedVerdict = bundleVerdicts[verdictKey]
         const domWithinRatio = cachedVerdict
-          ? Math.max(
-            Math.max(1, full.stats.elementCount) / Math.max(1, cachedVerdict.elementCount),
-            Math.max(1, cachedVerdict.elementCount) / Math.max(1, full.stats.elementCount),
-          ) <= 1.5
+          ? (
+              (cachedVerdict.tbtMs !== null && cachedVerdict.tbtMs < 50)
+              || Math.max(
+                Math.max(1, full.stats.elementCount) / Math.max(1, cachedVerdict.elementCount),
+                Math.max(1, cachedVerdict.elementCount) / Math.max(1, full.stats.elementCount),
+              ) <= 2.5
+            )
           : false
 
         const shouldRunBrowser = effectiveLayer === 'browser'
@@ -1038,6 +1055,14 @@ export async function runSliceAudit(
             crux: req.crux,
             options,
           })
+          const hydratedKey = full.browserProvenance?.jsFingerprint
+            ? `${formFactor}:${full.browserProvenance.jsFingerprint}`
+            : undefined
+          if (hydratedKey && hydratedKey !== verdictKey && bundleVerdicts[hydratedKey]) {
+            bundleVerdicts[verdictKey] = { ...bundleVerdicts[hydratedKey]!, jsFingerprint }
+            siteCache.bundleVerdicts = bundleVerdicts
+            siteCacheDirty = true
+          }
           browserEscalations++
         }
         else if (effectiveLayer === 'auto' && cachedVerdict) {
