@@ -640,8 +640,8 @@ export async function connectBrowserTarget(target: BrowserTarget): Promise<Conne
   if (isCdpTransport(target)) {
     return {
       transport: target,
-      // Real CDP CPU throttling slows renderer IPC/paint as well as JS; rate 2.5 matches Lighthouse 13's simulated 4x Moto G Power TBT.
-      defaultMobileCpuRate: 2.5,
+      // Real CDP CPU throttling slows renderer IPC/paint as well as JS; rate 3 matches Lighthouse 13's simulated 4x Moto G Power TBT.
+      defaultMobileCpuRate: 3,
       close: async () => { await target.close?.() },
     }
   }
@@ -649,7 +649,7 @@ export async function connectBrowserTarget(target: BrowserTarget): Promise<Conne
     const transport = await target.connect()
     return {
       transport,
-      defaultMobileCpuRate: target.cpuThrottleRate ?? 2.5,
+      defaultMobileCpuRate: target.cpuThrottleRate ?? 3,
       close: async () => {
         await transport.close?.()
         await target.close?.()
@@ -661,7 +661,7 @@ export async function connectBrowserTarget(target: BrowserTarget): Promise<Conne
     const transport = createWebSocketCdpTransport(ws)
     return {
       transport,
-      defaultMobileCpuRate: target.cpuThrottleRate ?? 2.5,
+      defaultMobileCpuRate: target.cpuThrottleRate ?? 3,
       close: async () => {
         await transport.close?.()
         await target.close?.()
@@ -890,7 +890,7 @@ export function applyBundleVerdict(
     setTbtAudit(lhr, verdict.tbtMs, verdict.formFactor === 'desktop', `Inherited from ${verdict.sourceUrl} (matching JS fingerprint)`)
   }
   const hasClsAlready = lhr.audits['cumulative-layout-shift']?.score !== null && lhr.audits['cumulative-layout-shift']?.score !== undefined
-  if (!hasClsAlready && verdict.cls !== null && verdict.cls !== undefined && (ratio <= threshold || verdict.cls <= 0.05) && lhr.audits['unsized-images']?.score !== 0) {
+  if (!hasClsAlready && verdict.cls !== null && verdict.cls !== undefined && (ratio <= threshold || verdict.cls <= 0.05)) {
     setClsAudit(lhr, verdict.cls, `Inherited from ${verdict.sourceUrl} (matching JS fingerprint)`)
   }
 

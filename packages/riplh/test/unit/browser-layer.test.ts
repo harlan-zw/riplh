@@ -576,7 +576,7 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     await auditor.close()
   })
 
-  it('normalizes Gatsby/Qwik/DevSite/Cloudflare scripts, defaults mobile CPU rate to 2.5, and models image LCP without non-blocking JS inflation', async () => {
+  it('normalizes Gatsby/Qwik/DevSite/Cloudflare scripts, defaults mobile CPU rate to 3, and models image LCP without non-blocking JS inflation', async () => {
     const origin = 'https://parity-cal.test'
     const page1 = `${origin}/`
     const page2 = `${origin}/pricing`
@@ -625,7 +625,7 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     })
 
     const res = await auditor.auditUrl(page1)
-    expect(mock.cpuRates).toEqual([2.5])
+    expect(mock.cpuRates).toEqual([3])
     const fcp = res.lhr.audits['first-contentful-paint']?.numericValue ?? 0
     const lcp = res.lhr.audits['largest-contentful-paint']?.numericValue ?? 0
     // 60 KB hero image over 1.6 Mbps + 150ms RTT is ~450ms above FCP, NOT +4000ms from the 1.8 MB background JS chunk
