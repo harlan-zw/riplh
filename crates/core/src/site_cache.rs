@@ -386,6 +386,8 @@ fn collect_subresource_manifest(doc: &Document, page_url: &str) -> SubresourceMa
   let mut image_urls = Vec::new();
   let mut seen = HashSet::new();
   let mut seen_stylesheets = HashSet::new();
+  let mut seen_scripts = HashSet::new();
+  let mut seen_images = HashSet::new();
 
   for id in doc.elements_by_tag("link") {
     let Some(el) = doc.element(id) else { continue };
@@ -405,14 +407,14 @@ fn collect_subresource_manifest(doc: &Document, page_url: &str) -> SubresourceMa
   for id in doc.elements_by_tag("script") {
     let Some(el) = doc.element(id) else { continue };
     if let Some(src) = el.attr("src").and_then(resolve_url)
-      && seen.insert(src.clone()) {
+      && seen_scripts.insert(src.clone()) {
         script_urls.push(src);
       }
   }
   for id in doc.elements_by_tag("img") {
     let Some(el) = doc.element(id) else { continue };
     if let Some(src) = el.attr("src").and_then(resolve_url)
-      && seen.insert(src.clone()) {
+      && seen_images.insert(src.clone()) {
         image_urls.push(src);
       }
   }
@@ -785,4 +787,33 @@ fn extract_quoted_url(s: &str) -> Option<String> {
     }
   }
   None
+}
+
+#[cfg(test)]
+mod tests {
+  use super::extract_subresource_manifest;
+
+  #[test]
+  fn modulepreload_and_preload_do_not_drop_scripts_or_images() {
+    let html = r#"<!doctype html>
+      <html>
+        <head>
+          <link rel="modulepreload" href="/app.js">
+          <link rel="preload" as="image" href="/hero.png">
+          <script type="module" src="/app.js"></script>
+          <script type="module" src="/app.js"></script>
+        </head>
+        <body>
+          <img src="/hero.png">
+          <img src="/hero.png">
+        </body>
+      </html>"#;
+    let manifest = extract_subresource_manifest("https://example.com/", html);
+    assert_eq!(manifest.script_urls, vec!["https://example.com/app.js"]);
+    assert_eq!(manifest.image_urls, vec!["https://example.com/hero.png"]);
+    assert_eq!(
+      manifest.preload_urls,
+      vec!["https://example.com/app.js", "https://example.com/hero.png"]
+    );
+  }
 }

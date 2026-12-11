@@ -115,6 +115,12 @@ export async function launchBrowser(options: LaunchBrowserOptions = {}): Promise
     '--disable-gpu',
     '--disable-dev-shm-usage',
     '--disable-background-networking',
+    '--disable-background-timer-throttling',
+    '--disable-renderer-backgrounding',
+    '--disable-backgrounding-occluded-windows',
+    '--disable-component-update',
+    '--disable-default-apps',
+    '--disable-domain-reliability',
     '--disable-extensions',
     '--disable-sync',
     '--metrics-recording-only',
@@ -123,46 +129,115 @@ export async function launchBrowser(options: LaunchBrowserOptions = {}): Promise
     'about:blank',
   ]
 
-  const proc = spawn(executablePath, args, { stdio: ['ignore', 'ignore', 'ignore'] })
-  const deadline = Date.now() + (options.timeoutMs ?? 10_000)
-  let wsUrl: string | undefined
+  const proc = spawn(executablePath, args, { stdio: ['ignore', 'ignore', 'pipe'] })
+  const timeoutMs = options.timeoutMs ?? 10_000
+  const wsUrl = await new Promise<string>((resolve, reject) => {
+    let settled = false
+    let stderrBuf = ''
+    let pollTimer: ReturnType<typeof setTimeout> | undefined
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined
+    let polling = false
+    let onExit: (code: number | null) => void
+    let onError: (err: Error) => void
+    let onStderr: (chunk: Uint8Array | string) => void
 
-  while (Date.now() < deadline) {
-    if (proc.exitCode !== null)
-      throw new Error(`Browser exited prematurely with code ${proc.exitCode}`)
-    try {
-      const res = await fetch(`http://127.0.0.1:${port}/json/version`)
-      if (res.ok) {
-        const data = await res.json() as { webSocketDebuggerUrl?: string }
-        if (data.webSocketDebuggerUrl) {
-          wsUrl = data.webSocketDebuggerUrl
-          break
+    const finish = (err: Error | null, url?: string) => {
+      if (settled)
+        return
+      settled = true
+      clearTimeout(deadlineTimer)
+      if (pollTimer)
+        clearTimeout(pollTimer)
+      proc.off('exit', onExit)
+      proc.off('error', onError)
+      if (proc.stderr) {
+        proc.stderr.off('data', onStderr)
+        // Drain stderr so Chrome never blocks on a full pipe buffer.
+        proc.stderr.resume()
+      }
+      if (err)
+        reject(err)
+      else
+        resolve(url!)
+    }
+
+    onExit = (code: number | null) => {
+      finish(new Error(`Browser exited prematurely with code ${code}`))
+    }
+
+    onError = (err: Error) => {
+      finish(err)
+    }
+
+    onStderr = (chunk: Uint8Array | string) => {
+      stderrBuf += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8')
+      if (stderrBuf.length > 8192)
+        stderrBuf = stderrBuf.slice(-4096)
+      const m = stderrBuf.match(/DevTools listening on (ws:\/\/\S+)/)
+      if (m?.[1])
+        finish(null, m[1])
+    }
+
+    const pollVersion = async () => {
+      if (settled || polling)
+        return
+      polling = true
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}/json/version`)
+        if (res.ok) {
+          const data = await res.json() as { webSocketDebuggerUrl?: string }
+          if (data.webSocketDebuggerUrl) {
+            finish(null, data.webSocketDebuggerUrl)
+            return
+          }
         }
       }
+      catch {}
+      finally {
+        polling = false
+      }
+      if (!settled)
+        pollTimer = setTimeout(pollVersion, 15)
     }
-    catch {}
-    await new Promise(r => setTimeout(r, 40))
-  }
 
-  if (!wsUrl) {
-    proc.kill('SIGKILL')
-    throw new Error(`Timed out waiting for Chrome DevTools endpoint on port ${port}`)
-  }
+    deadlineTimer = setTimeout(() => {
+      proc.kill('SIGKILL')
+      finish(new Error(`Timed out waiting for Chrome DevTools endpoint on port ${port}`))
+    }, timeoutMs)
 
-  const resolvedWsUrl = wsUrl
+    proc.once('exit', onExit)
+    proc.once('error', onError)
+    proc.stderr?.on('data', onStderr)
+    pollTimer = setTimeout(pollVersion, 15)
+  })
+
   const cpuThrottleRate = options.cpuThrottleRate ?? 3
 
   return {
-    wsUrl: resolvedWsUrl,
+    wsUrl,
     port,
     executablePath,
     cpuThrottleRate,
     async close() {
       if (proc.exitCode === null) {
-        proc.kill('SIGTERM')
-        await new Promise(r => setTimeout(r, 200))
-        if (proc.exitCode === null)
-          proc.kill('SIGKILL')
+        await new Promise<void>((resolve) => {
+          let settled = false
+          let timer: ReturnType<typeof setTimeout> | undefined
+          const done = () => {
+            if (settled)
+              return
+            settled = true
+            clearTimeout(timer)
+            resolve()
+          }
+          proc.once('exit', done)
+          timer = setTimeout(() => {
+            if (proc.exitCode === null)
+              proc.kill('SIGKILL')
+            done()
+          }, 200)
+          proc.kill('SIGTERM')
+        })
       }
     },
   }

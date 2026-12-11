@@ -4,13 +4,16 @@ export {
   connectBrowserTarget,
   createBrowserLayer,
   createWebSocketCdpTransport,
+  extractBundleProfile,
   logNormalScore,
+  matchBundleVerdict,
   recomputeCategoryScores,
   runBrowserGapAudit,
 } from './browser-layer.js'
 export type {
   BrowserGapRunParams,
   ConnectedBrowser,
+  MatchBundleVerdictOptions,
 } from './browser-layer.js'
 export type {
   AuditLayer,
@@ -21,7 +24,9 @@ export type {
   BrowserProvenance,
   BrowserTarget,
   BundleBrowserVerdict,
+  BundleScriptProfile,
   CachedHttpResponse,
+  CdpSendOptions,
   CdpSessionTransport,
   ResolvedAuditLayer,
 } from './types.js'
