@@ -13,7 +13,7 @@
   </picture>
 </a>
 
-> ⚡ Lighthouse audits in ~3 ms without Chrome. Built in Rust for Node.js and Cloudflare Workers.
+> ⚡ Lighthouse scans in ~3 ms without Chrome: 100% of SEO and Accessibility scores, 86% Agentic, 48% Best Practices, 35% Performance.
 
 <p align="center">
 <table>
@@ -35,26 +35,24 @@ Running [Lighthouse](https://github.com/GoogleChrome/lighthouse) with headless C
 
 ## Features
 
-- ⚡ **Lighthouse 13.7.0 and [axe-core](https://github.com/dequelabs/axe-core):** runs 121 of 162 audits with no browser.
+- ⚡ **~3 ms scans, no Chrome:** ~3.3 ms in Node.js and ~10.6 ms in Cloudflare Workers WASM.
+- 🎯 **Exact score coverage:** 100% of Lighthouse SEO and [axe-core](https://github.com/dequelabs/axe-core) Accessibility weights.
 - 🎨 **Real browser parsers:** [cssparser](https://github.com/servo/rust-cssparser), [selectors](https://github.com/servo/stylo), [Taffy](https://github.com/DioxusLabs/taffy) layout, and [Oxc](https://github.com/oxc-project/oxc) ASTs.
 - 🦀 **Node and Edge WASM:** [NAPI-RS](https://github.com/napi-rs/napi-rs) native bindings and ~507 KB gzipped [WASM](https://github.com/wasm-bindgen/wasm-bindgen).
 - 🗂️ **Site-wide asset cache:** analyzes shared CSS, JS, and images once per site.
 - 🔍 **Headless CLI scanner:** crawls sites, sitemaps, or URL lists with robots.txt and NDJSON.
-- 🤖 **Agentic and CrUX ready:** checks `llms.txt` and WebMCP, and accepts CrUX p75 field data.
 
 ## How it works
 
-Every audit in Lighthouse 13.7.0 is mapped in [registry.rs](./crates/core/src/registry.rs) with no wildcard fallback: 99 run deterministically, 22 use static emulation, and 41 are marked unevaluated instead of guessing.
+`riplh` scores every category using the pinned [Lighthouse](https://github.com/GoogleChrome/lighthouse) 13.7.0 weights in [registry.rs](./crates/core/src/registry.rs). Checks that need a live browser are left unevaluated instead of guessed.
 
-| Category | Weighted | Total | Emulated | Opted out |
-| --- | ---: | ---: | ---: | --- |
-| **SEO** | `10/10` | `10/11` | `0` | `1` manual (`structured-data`) |
-| **Accessibility** | `58/58` | `66/76` | `3` | `10` manual (`0` automated gaps) |
-| **Agentic Browsing** | `6/7` | `6/7` | `3` | `1` layout (`cumulative-layout-shift`\*) |
-| **Best Practices** | `7/13` | `14/21` | `5` | `5` JS runtime, `2` network |
-| **Performance** | `2/5` | `27/50` | `11` | `12` JS runtime, `4` visual, `3` network, `2` layout, `2` interaction\* |
-
-Three audits are shared across categories (`document-title`, `image-alt`, `cumulative-layout-shift`), totaling 162 unique audits. \*Optional CrUX p75 metrics upgrade these with field data.
+| Category | Score coverage | With CrUX | What stays browser-only |
+| --- | ---: | ---: | --- |
+| **SEO** | **100%** | **100%** | None (structured data is manual in Lighthouse too) |
+| **Accessibility** | **100%** | **100%** | None (5% of weight uses static CSS and layout emulation) |
+| **Agentic Browsing** | **86%** | **100%** | Cumulative Layout Shift (`cls`) |
+| **Best Practices** | **48%** | **48%** | Console errors, deprecations, third-party cookies, permission prompts |
+| **Performance** | **35%** | **60%** | Total Blocking Time, Speed Index, lab CLS (FCP and LCP are simulated) |
 
 Non-obvious static pieces:
 
