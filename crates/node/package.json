@@ -1,6 +1,6 @@
 {
   "name": "@riplh/rust-build",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "Native Rust Lighthouse & axe-core SSR auditor for riplh, built with NAPI-RS.",
   "license": "MIT",
