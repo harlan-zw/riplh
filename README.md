@@ -13,7 +13,7 @@
   </picture>
 </a>
 
-> ⚡ Lighthouse scans in ~3 ms without Chrome: 100% of SEO and Accessibility scores, 86% Agentic, 48% Best Practices, 35% Performance.
+> ⚡ Two-layer Lighthouse engine: ~3 ms static scans in Rust, plus an optional ~1 s thin Chrome layer to close the remaining gaps.
 
 <p align="center">
 <table>
@@ -31,16 +31,19 @@
 
 Running [Lighthouse](https://github.com/GoogleChrome/lighthouse) with headless Chrome requires a Chromium binary, hundreds of megabytes of RAM, and seconds per page. It also cannot run inside Cloudflare Workers.
 
-`riplh` audits HTML, CSS, JS, and subresources directly in Rust with no browser. For client-rendered SPAs or lab Core Web Vitals, escalate to headless Chrome (such as [Unlighthouse](https://github.com/harlan-zw/unlighthouse)); every report emits `needsBrowser` signals for pages that need it and accepts CrUX p75 field metrics.
+`riplh` runs as a two-layer engine:
+
+1. **Layer 1 (static Rust/WASM, `~3 ms`):** audits HTML, CSS, JS ASTs, and subresources with zero browser. Covers 100% of SEO and Accessibility scores and emits `needsBrowser` signals for CSR pages.
+2. **Layer 2 (optional thin browser gap-filler, `~1 s`):** connects to local `chrome-headless-shell` or Cloudflare Browser Rendering (`env.BROWSER`) over raw WebSocket CDP, sharing the same HTTP and asset cache so Chrome only fills the browser-only gaps (`CLS`, `TBT`, console errors, deprecations, third-party cookies) and dedupes bundle-level checks by JS fingerprint across pages.
 
 ## Features
 
-- ⚡ **~3 ms scans, no Chrome:** ~3.3 ms in Node.js and ~10.6 ms in Cloudflare Workers WASM.
-- 🎯 **Exact score coverage:** 100% of Lighthouse SEO and [axe-core](https://github.com/dequelabs/axe-core) Accessibility weights.
+- ⚡ **Two-layer speed:** ~3.3 ms static scans in Node (~10.6 ms WASM) and ~1 s Chrome gap-fills.
+- 🎯 **Exact score coverage:** 100% SEO & [axe-core](https://github.com/dequelabs/axe-core) A11y statically; 90 to 100% with Layer 2.
+- 🧠 **JS-fingerprint dedupe:** skips redundant browser runs across pages sharing the same JS bundles.
 - 🎨 **Real browser parsers:** [cssparser](https://github.com/servo/rust-cssparser), [selectors](https://github.com/servo/stylo), [Taffy](https://github.com/DioxusLabs/taffy) layout, and [Oxc](https://github.com/oxc-project/oxc) ASTs.
-- 🦀 **Node and Edge WASM:** [NAPI-RS](https://github.com/napi-rs/napi-rs) native bindings and ~507 KB gzipped [WASM](https://github.com/wasm-bindgen/wasm-bindgen).
-- 🗂️ **Site-wide asset cache:** analyzes shared CSS, JS, and images once per site.
-- 🔍 **Headless CLI scanner:** crawls sites, sitemaps, or URL lists with robots.txt and NDJSON.
+- 🦀 **Node and Edge WASM:** [NAPI-RS](https://github.com/napi-rs/napi-rs) native bindings and ~516 KB gz [WASM](https://github.com/wasm-bindgen/wasm-bindgen) with `env.BROWSER`.
+- 🗂️ **Unified site cache:** shares fetched CSS, JS, and images between Rust and Chrome across crawls.
 
 ## How it works
 
@@ -104,15 +107,46 @@ const page2 = await auditor.auditUrl('https://example.com/about')
 
 ### CLI
 
-Audit one URL or pipe HTML on stdin:
+Audit one URL, enable Layer 2 Chrome gap-filling (`--browser` or `--layer`), or pipe HTML on stdin:
 
 ```bash
 riplh https://example.com/
-riplh https://example.com/ --desktop --json
+riplh https://example.com/ --browser --json
+riplh https://example.com/ --layer browser --desktop --json
 cat page.html | riplh --origin https://example.com/ --json
 ```
 
 ## Guides
+
+### Two-layer browser auditing
+
+Target a specific layer per auditor or per URL (`static`, `auto`, `escalate`, or `browser`). Pass `launchBrowser()` from `riplh/browser` in Node.js or `env.BROWSER` directly in Cloudflare Workers:
+
+```ts
+import { createAuditor } from 'riplh'
+import { launchBrowser } from 'riplh/browser'
+
+const auditor = createAuditor({
+  browser: await launchBrowser(),
+  layer: 'auto', // dedupes identical JS bundles across pages; escalates SPAs automatically
+})
+
+try {
+  const home = await auditor.auditUrl('https://example.com/') // layer: 'browser'
+  const docs = await auditor.auditUrl('https://example.com/docs') // layer: 'hybrid-deduped' (same JS bundle)
+  const fast = await auditor.auditUrl('https://example.com/about', { layer: 'static' }) // force Layer 1
+}
+finally {
+  await auditor.close()
+}
+```
+
+| Layer | Behavior |
+| --- | --- |
+| `static` | Layer 1 Rust/WASM only (`~3 ms`, zero browser). Default when no `browser` is provided. |
+| `auto` | Runs Layer 1 first, dedupes bundle-level browser verdicts by JS fingerprint across pages, and runs Layer 2 on new bundles, large DOM jumps (`>1.5x`), or CSR pages. Default when `browser` is provided. |
+| `escalate` | Runs Layer 1 only on SSR pages; escalates to Layer 2 only when `needsBrowser` triggers. |
+| `browser` | Always runs Layer 2 thin Chrome gap-filling + Layer 1 Rust/WASM with shared HTTP/asset caching. |
 
 ### Headless site scan
 
@@ -131,6 +165,8 @@ cat pages.txt | riplh scan --urls - --desktop > scan.jsonl
 | `--concurrency <count>` | Audit up to this many pages per batch. Defaults to `2` (accepts `1` to `8`). |
 | `--delay <ms>` | Pause between batches for up to `60000` ms. Defaults to `0`. |
 | `--desktop` | Use the desktop form factor. Defaults to mobile. |
+| `--browser` | Enable Layer 2 Chrome gap-filling (shorthand for `--layer auto`). |
+| `--layer <mode>` | Target audit layer: `static` (default), `auto`, `escalate`, or `browser`. |
 | `--same-origin-assets` | Restrict auditor subrequests to the scan origin. |
 
 <details>
@@ -210,6 +246,8 @@ Use the core `riplh` crate directly in Rust projects. See [crates/core/README.md
 | `createMemoryCache()` | `riplh`, `riplh/wasm` | Create an in-memory `SiteAssetCache` for `createAuditor`. |
 | `isHtmlContentType(header)` | `riplh`, `riplh/wasm` | Return true for empty, `text/html`, or `application/xhtml+xml` content types. |
 | `readCachePolicy(headers)` | `riplh`, `riplh/wasm` | Parse HTTP cache validators and freshness headers for stylesheet reuse. |
+| `computeJsFingerprint(url, html, manifest)` | `riplh`, `riplh/wasm` | Hash external scripts, JS modulepreloads, and inline scripts for Layer 2 deduping. |
+| `launchBrowser(options?)`, `findChromeExecutable()` | `riplh/browser` | Discover and launch local `chrome-headless-shell` or Chrome for Layer 2 in Node.js. |
 | `default`, `initSync` | `riplh/wasm` | Initialize the standalone WebAssembly module outside `workerd`. |
 
 Full TypeScript types live in [packages/riplh/src/types.ts](./packages/riplh/src/types.ts).

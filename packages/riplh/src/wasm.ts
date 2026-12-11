@@ -12,6 +12,7 @@ import { wasmPanicError } from './wasm-panic.js'
 
 export type { InitInput, InitOutput, SyncInitInput } from '../wasm/riplh_edge.js'
 export { default, initSync } from '../wasm/riplh_edge.js'
+export { applyBundleVerdict, computeJsFingerprint, createWebSocketCdpTransport, recomputeCategoryScores } from './browser-layer.js'
 export { createMemoryCache, isHtmlContentType }
 export { readCachePolicy } from './cache-policy.js'
 export type * from './types.js'

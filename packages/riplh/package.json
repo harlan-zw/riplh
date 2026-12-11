@@ -34,6 +34,10 @@
       },
       "default": "./dist/index.mjs"
     },
+    "./browser": {
+      "types": "./dist/browser-node.d.mts",
+      "default": "./dist/browser-node.mjs"
+    },
     "./wasm": {
       "types": "./dist/wasm.d.mts",
       "default": "./dist/wasm.mjs"

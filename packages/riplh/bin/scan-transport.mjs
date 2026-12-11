@@ -100,6 +100,8 @@ export function scanAuditor(options, requests) {
   const assets = boundedMap(256)
   const stylesheets = boundedMap(16)
   const siteFiles = boundedMap(2)
+  const httpResponses = boundedMap(64)
+  const bundleVerdicts = boundedMap(64)
   const cache = {
     getAsset: assets.get,
     setAsset: assets.set,
@@ -108,9 +110,15 @@ export function scanAuditor(options, requests) {
     deleteStylesheet: stylesheets.delete,
     getSiteFile: (_origin, path) => siteFiles.get(path),
     setSiteFile: (_origin, path, value) => siteFiles.set(path, value),
+    getHttpResponse: httpResponses.get,
+    setHttpResponse: httpResponses.set,
+    getBundleVerdict: bundleVerdicts.get,
+    setBundleVerdict: bundleVerdicts.set,
   }
   return createAuditor({
     cache,
+    browser: options.browser,
+    layer: options.layer ?? 'static',
     options: { formFactor: options.desktop ? 'desktop' : 'mobile' },
     async fetch(url, init) {
       const page = init.redirect === 'manual'

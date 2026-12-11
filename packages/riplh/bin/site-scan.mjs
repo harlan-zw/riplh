@@ -16,12 +16,15 @@ Options:
   --concurrency <count>      Audit this many pages per batch (default 2, max 8)
   --delay <ms>               Wait between page batches (default 0, max 60000)
   --desktop                  Use the desktop form factor
+  --browser                  Enable Layer 2 Chrome gap-filling (shorthand for --layer auto)
+  --layer <mode>             Audit layer: static (default), auto, escalate, or browser
   --same-origin-assets       Restrict auditor subrequests to the scan origin
 `
 
 const MAX_DISCOVERED_PAGES = 10_000
-const optionFlags = new Set(['--desktop', '--same-origin-assets'])
-const valueFlags = new Set(['--sitemap', '--urls', '--crawl', '--limit', '--concurrency', '--delay'])
+const VALID_LAYERS = new Set(['static', 'auto', 'escalate', 'browser'])
+const optionFlags = new Set(['--desktop', '--same-origin-assets', '--browser'])
+const valueFlags = new Set(['--sitemap', '--urls', '--crawl', '--limit', '--concurrency', '--delay', '--layer'])
 
 function parseArgs(args) {
   const values = new Map()
@@ -53,12 +56,18 @@ function parseArgs(args) {
     return number
   }
 
+  const layerValue = values.get('--layer')
+  if (layerValue && !VALID_LAYERS.has(layerValue))
+    throw new Error(`--layer must be one of static, auto, escalate, or browser`)
+  const layer = layerValue || (values.has('--browser') ? 'auto' : 'static')
+
   return {
     crawl: values.has('--crawl') ? httpUrl(values.get('--crawl')) : undefined,
     sitemap: values.has('--sitemap') ? httpUrl(values.get('--sitemap')) : undefined,
     urls: values.get('--urls'),
     desktop: values.has('--desktop'),
     sameOriginAssets: values.has('--same-origin-assets'),
+    layer,
     limit: numberOption('--limit', 100, 1, 1000),
     concurrency: numberOption('--concurrency', 2, 1, 8),
     delayMs: numberOption('--delay', 0, 0, 60_000),
@@ -88,7 +97,10 @@ async function auditPage(auditor, url, crawl) {
 async function* scanRecords(options, summary, signal) {
   const discovery = createDiscovery(options)
   const requests = scanRequests(discovery, signal)
-  const auditor = scanAuditor(options, requests)
+  const browser = options.layer !== 'static'
+    ? await (await import('riplh/browser')).launchBrowser()
+    : undefined
+  const auditor = scanAuditor({ ...options, browser }, requests)
   const visitPageLinks = options.crawl && (await import('./scan-links.mjs')).visitPageLinks
   const seen = new Set()
   const finalUrls = new Set()
@@ -216,6 +228,7 @@ async function* scanRecords(options, summary, signal) {
   }
   finally {
     await seeds.return()
+    await auditor.close()
   }
   summary.complete = failed === 0 && discovery.discoveryErrors === 0
   yield `${JSON.stringify({ type: 'summary', ...discovery, selected: succeeded + failed, succeeded, failed, complete: summary.complete })}\n`

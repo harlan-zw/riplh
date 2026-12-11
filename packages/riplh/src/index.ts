@@ -8,6 +8,7 @@ import {
 } from '../napi/index.mjs'
 import { createEngineApi, createMemoryCache, isHtmlContentType } from './runner.js'
 
+export { applyBundleVerdict, computeJsFingerprint, createWebSocketCdpTransport, recomputeCategoryScores } from './browser-layer.js'
 export { createMemoryCache, isHtmlContentType }
 export { readCachePolicy } from './cache-policy.js'
 export type * from './types.js'

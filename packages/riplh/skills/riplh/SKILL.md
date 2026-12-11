@@ -30,6 +30,31 @@ const live = await auditor.auditUrl('https://example.com/')
 
 ## Common tasks
 
+### Two-layer browser auditing
+
+Control which layer runs on `createAuditor({ browser, layer })` or per call on `auditor.auditUrl(url, { layer })`:
+- `static`: Layer 1 Rust/WASM only (`~3 ms`, default with no `browser`).
+- `auto`: Layer 1 + JS-fingerprint deduped Layer 2 Chrome gap-fill (default when `browser` is supplied).
+- `escalate`: Layer 1 on SSR pages; Layer 2 only when `needsBrowser` triggers.
+- `browser`: always runs Layer 2 thin Chrome gap-fill + Layer 1 with shared HTTP/asset caching.
+
+```ts
+import { createAuditor } from 'riplh'
+import { launchBrowser } from 'riplh/browser'
+
+const auditor = createAuditor({
+  browser: await launchBrowser(), // or env.BROWSER directly in Cloudflare Workers
+  layer: 'auto',
+})
+try {
+  const page = await auditor.auditUrl('https://example.com/')
+  const staticOnly = await auditor.auditUrl('https://example.com/about', { layer: 'static' })
+}
+finally {
+  await auditor.close()
+}
+```
+
 ### Single-page audit with headers, assets, and CrUX
 
 ```ts
@@ -93,6 +118,8 @@ cat pages.txt | riplh scan --urls - --same-origin-assets > scan.jsonl
 
 ## Traps
 
+- **Always call `await auditor.close()` when passing `browser`.** It releases the pooled WebSocket CDP session or spawned `chrome-headless-shell` process.
+- **Passing `layer: 'browser'` without `browser` throws.** Configure `createAuditor({ browser })` first.
 - **Check `report.needsBrowser` on SPAs.** `riplh` does not execute client-side JavaScript. Inspect `emptySpaShell`, `usesImperativeWebmcp`, and `heavyJsTbtRisk` to decide when to escalate a page to headless Chrome (such as Unlighthouse).
 - **`score: null` means unevaluated.** 41 of 162 Lighthouse 13.7.0 audits are explicitly opted out (`notApplicable` or `manual`) rather than guessed. Read `report.coverage` and `audit.explanation`.
 - **Reuse `createAuditor()` across URLs on the same site.** Calling the top-level `auditUrl(url)` creates a fresh empty cache every time.
