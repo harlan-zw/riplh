@@ -1,28 +1,75 @@
-# riplh
+<p align="center">
+  <img src="./.github/assets/og.png" alt="riplh" width="1200">
+</p>
 
-Zero-Chrome Lighthouse and axe-core auditor written in Rust and WebAssembly for Node.js and Cloudflare Workers.
+[![npm version](https://img.shields.io/npm/v/riplh?style=flat&labelColor=0b0f17&color=ea580c)](https://npmjs.com/package/riplh)
+[![npm downloads](https://img.shields.io/npm/dm/riplh?style=flat&labelColor=0b0f17&color=ea580c)](https://npm.chart.dev/riplh)
+[![license](https://img.shields.io/github/license/harlan-zw/riplh?style=flat&labelColor=0b0f17&color=ea580c)](https://github.com/harlan-zw/riplh/blob/main/LICENSE.md)
+
+> **Zero-Chrome Lighthouse and axe-core auditor in Rust and WebAssembly.** Audit pages in Node.js, Cloudflare Workers, or Rust without launching a browser.
+
+<p align="center">
+<table>
+<tbody>
+<tr>
+<td align="center">
+<sub>Made possible by my <a href="https://github.com/sponsors/harlan-zw">Sponsor Program 💖</a><br> Follow me <a href="https://twitter.com/harlan_zw">@harlan_zw</a> 🐦 • Join <a href="https://discord.gg/275MBUBvgP">Discord</a> for help</sub>
+</td>
+</tr>
+</tbody>
+</table>
+</p>
 
 ## Why riplh
 
-- **Fast:** Runs 121 Lighthouse 13.5 and axe-core checks in ~20 ms p50 (native NAPI on Node) or ~55 ms p50 (WASM on Cloudflare Workers).
-- **Small Edge WASM:** Under 500 KB gzipped (`workerd` ready, zero browser binary).
-- **High parity:** 95.4% all-audit agreement and 97.7% axe-core A11y rule agreement against Chrome 158 across 100 live production sites.
-- **Site-wide asset caching:** Two-phase snapshot API (`extractPageSnapshot`, `analyzeAsset`, `finalizePageAudit`) deduplicates shared CSS, JS, and image probes across multi-page crawls.
-- **CrUX-ready:** Accepts optional real-user CrUX p75 field metrics (`lcpMs`, `fcpMs`, `cls`, `inpMs`) for Performance and Agentic scores.
+Running [Lighthouse](https://github.com/GoogleChrome/lighthouse) with headless Chrome requires a Chromium binary, hundreds of megabytes of memory, and seconds per page. It also cannot run inside Cloudflare Workers.
 
-## Install
+`riplh` runs 121 of the 162 pinned Lighthouse 13.7.0 audits and axe-core accessibility rules directly from HTML, CSS, JavaScript ASTs, and subresource metadata. It runs through native NAPI bindings in Node.js, WebAssembly in Cloudflare Workers, or directly as a Rust crate.
+
+Because `riplh` does not launch a browser, it does not execute client-side JavaScript or render a live frame. Use headless Chrome (such as [Unlighthouse](https://github.com/harlan-zw/unlighthouse)) when you need client-rendered DOM or lab Core Web Vitals. Every `riplh` report includes `needsBrowser` escalation signals (`emptySpaShell`, `usesImperativeWebmcp`, `heavyJsTbtRisk`) and accepts optional CrUX p75 field metrics (`lcpMs`, `fcpMs`, `cls`, `inpMs`).
+
+## Features
+
+- ⚡ **Zero-Chrome engine:** runs 121 of 162 Lighthouse 13.7.0 audits and axe-core accessibility rules using Rust HTML, CSS (`cssparser`/`selectors`), layout (`taffy`), and JS AST (`oxc`) analysis.
+- 🦀 **Native NAPI and Edge WASM:** runs natively in Node.js and ships a `workerd` WebAssembly bundle (~507 KB gzipped) for Cloudflare Workers with no manual WASM initialization.
+- 🗂️ **Site-wide asset caching:** deduplicates shared stylesheets, scripts, image header probes, `robots.txt`, and `llms.txt` across multi-page crawls through a two-phase zero-HTML snapshot API.
+- 🔍 **Headless site scanner:** audits a single URL, piped HTML, breadth-first crawls, XML sitemaps, or URL lists from the CLI with `robots.txt` enforcement and NDJSON output.
+- 🤖 **Agentic browsing and CrUX inputs:** evaluates `agentic-browsing` checks (`llms.txt`, ARD catalog, WebMCP signals) and upgrades performance scores when you supply real-user CrUX p75 metrics.
+- 🚦 **Browser escalation signals:** flags `emptySpaShell`, `usesImperativeWebmcp`, and `heavyJsTbtRisk` so crawlers know which pages still need a full browser scan.
+
+## Packages
+
+Choose the package for your runtime:
+
+| Package | Description |
+| --- | --- |
+| [riplh](./packages/riplh/README.md) | Node.js NAPI and Edge WASM SDK with the `riplh` CLI. |
+| [riplh (crate)](./crates/core/README.md) | Core Rust auditing library with optional `css`, `layout`, and `js-ast` features. |
+| [workers/api](./workers/api/) | Cloudflare Worker slice API backed by D1, R2, and Queues. |
+
+## Setup
+
+Requires Node.js 22+ for the JavaScript SDK and CLI, or Rust 1.95+ to build the crate from source.
 
 ```bash
 pnpm add riplh
 ```
 
-## Quickstart
+> [!NOTE]
+> `riplh` `0.1.0` is being prepared for its first npm release. To run directly from this repository before `0.1.0` is live on npm, install dependencies and build with `pnpm install --frozen-lockfile && pnpm build` (Node.js 24 and Rust 1.95+).
+
+### Quickstart
+
+Audit raw HTML in memory with no network requests, or reuse a shared auditor across multiple URLs:
 
 ```ts
 import { auditHtml, createAuditor } from 'riplh'
 
 // 1. Audit raw HTML in memory (zero network)
-const report = auditHtml('https://example.com/', '<!DOCTYPE html><html lang="en"><head><title>Hi</title></head><body><main><h1>Hi</h1></main></body></html>')
+const report = auditHtml(
+  'https://example.com/',
+  '<!DOCTYPE html><html lang="en"><head><title>Hi</title></head><body><main><h1>Hi</h1></main></body></html>',
+)
 console.log(report.lhr.categories.seo?.score)
 
 // 2. Audit live URLs with site-wide shared asset caching
@@ -31,7 +78,21 @@ const page1 = await auditor.auditUrl('https://example.com/')
 const page2 = await auditor.auditUrl('https://example.com/about')
 ```
 
-## Headless site scan
+### CLI
+
+Audit one URL or pipe HTML on stdin:
+
+```bash
+riplh https://example.com/
+riplh https://example.com/ --desktop --json
+cat page.html | riplh --origin https://example.com/ --json
+```
+
+## Guides
+
+### Headless site scan
+
+Scan a site from a crawl seed, an XML sitemap, or a URL list. Stdout emits one NDJSON record per page followed by a final summary record:
 
 ```bash
 riplh scan --crawl https://example.com/ --limit 50 > scan.jsonl
@@ -40,75 +101,45 @@ riplh scan --urls pages.txt --concurrency 1 --delay 500 > scan.jsonl
 cat pages.txt | riplh scan --urls - --desktop > scan.jsonl
 ```
 
-Choose one source. `--crawl` starts at a page and follows links breadth-first,
-in document order, even when several audits run concurrently. It follows
-`a[href]` and `area[href]` in the audited HTML, resolves links against the
-final page URL and its first base href, and skips download and nofollow links.
-Non-HTML responses discovered during a crawl do not spend the page limit.
-The crawler keeps at most 10,000 eligible URLs per run. Sitemap and URL-list
-scans audit only pages supplied by that source.
-
-For a URL list, supply a UTF-8 file with one absolute HTTP(S) URL per line or
-use `-` for stdin. Blank lines and lines starting with `#` are ignored.
-The seed, sitemap URL, or first valid URL in the list sets the scan's
-origin (scheme, host, and port). The scan skips URLs on other origins and
-rejects cross-origin page and sitemap redirects. It removes URL fragments,
-preserves query strings, and selects each normalized URL once.
-
-The scan accepts UTF-8 XML sitemap URL sets and indexes, including gzip files,
-and visits up to 32 sitemap documents. It avoids repeatedly visiting indexes
-that reference one another. The discovery input and each sitemap are limited to
-8 MiB after decompression, with up to 50,000 entries per sitemap.
-
-All three modes identify as `riplh` and check each origin's `/robots.txt`
-before requesting pages, sitemaps, auditor resources, and redirect targets.
-Rules use the matching user-agent groups, falling back to `*`. The longest
-matching rule wins, with Allow winning ties. A disallowed page or redirect
-does not spend the page limit. A missing robots file permits crawling. HTTP
-429, server or network failures, cross-origin robots redirects, and robots files
-over 500 KiB block requests to that origin. A policy retrieval failure on the
-scan origin is reported as a discovery error.
-
 | Option | Effect |
 | --- | --- |
-| `--limit <count>` | Select at most this many pages. Defaults to 100 and accepts 1â€“1000. |
-| `--concurrency <count>` | Audit up to this many pages per batch. Defaults to 2 and accepts 1â€“8. |
-| `--delay <ms>` | Pause between batches for up to 60,000 ms. Defaults to 0. Use `--concurrency 1 --delay 500` to space out page audits. |
-| `--desktop` | Use the desktop form factor. The default is mobile. |
-| `--same-origin-assets` | Restrict auditor subrequests to the scan origin. By default the auditor can probe resources such as CSS hosted on another origin. |
+| `--limit <count>` | Select at most this many pages. Defaults to `100` (accepts `1` to `1000`). |
+| `--concurrency <count>` | Audit up to this many pages per batch. Defaults to `2` (accepts `1` to `8`). |
+| `--delay <ms>` | Pause between batches for up to `60000` ms. Defaults to `0`. |
+| `--desktop` | Use the desktop form factor. Defaults to mobile. |
+| `--same-origin-assets` | Restrict auditor subrequests to the scan origin. |
 
-The shared auditor can probe several resources concurrently within a page
-audit. Page bodies are limited to 4 MiB and auditor subresources to 2 MiB.
-Unavailable subresources are handled by the auditor as part of the page audit.
+<details>
+<summary><b>Discovery, robots.txt, and NDJSON output rules</b></summary>
 
-Stdout is newline-delimited JSON. Each selected URL produces a record in
-discovery order with `type: "page"` and the requested `url`. Successful records
-have `status: "ok"` and a full SDK `report`. Failed records have
-`status: "error"` and an `error` message.
+- **Source selection:** choose exactly one of `--crawl <url>`, `--sitemap <url>`, or `--urls <path|->`. The seed, sitemap URL, or first valid URL sets the scan origin (scheme, host, and port). Cross-origin URLs and cross-origin page or sitemap redirects are skipped.
+- **Crawling:** `--crawl` follows `a[href]` and `area[href]` links breadth-first in document order, resolving against the final URL and its first `<base href>`. It skips `download` and `nofollow` links, ignores non-HTML responses for the page limit, and keeps at most `10,000` eligible URLs per run.
+- **URL lists and sitemaps:** URL lists expect UTF-8 with one absolute HTTP(S) URL per line (blank lines and `#` comments are ignored). Sitemaps accept UTF-8 XML URL sets and indexes (including gzip), visiting up to `32` sitemap documents (`8 MiB` decompressed max, `50,000` entries max per sitemap).
+- **Robots policy:** all modes identify as `riplh` and check `/robots.txt` before fetching pages, sitemaps, assets, and redirect targets. Matching user-agent groups take precedence over `*`, with longest rule winning and `Allow` breaking ties. Missing `robots.txt` permits crawling; HTTP 429, server or network failures, cross-origin redirects, and files over `500 KiB` block requests to that origin.
+- **Limits and exit codes:** page bodies cap at `4 MiB` and subresources at `2 MiB`. Each page record has `{ type: "page", url, status: "ok", report }` or `{ type: "page", url, status: "error", error }`. The final record has `type: "summary"` with `origin`, `selected`, `succeeded`, `failed`, `duplicates`, `skipped`, `robotsSkipped`, `discoveryErrors`, `discoveryIssues`, `limited`, and `complete`. Exit status is `0` on completion, `1` on discovery, audit, or output failure, and `2` on invalid arguments.
 
-The last record has `type: "summary"` and reports the scan `origin`,
-`selected`, `succeeded`, `failed`, duplicate page URLs (`duplicates`),
-skipped entries (`skipped`, including `robotsSkipped`), and `discoveryErrors` with up to ten
-`discoveryIssues`. `limited` is true if an additional unique page was found
-beyond the page limit. That planned limit can still yield `complete: true`.
-Exit status is 0 for a complete scan, 1 for discovery, audit, or output
-failures, and 2 for invalid command-line arguments.
+</details>
 
-## Two-Phase Zero-HTML Crawler Flow
+### Two-phase zero-HTML crawler flow
 
-For queue-based crawlers that discard raw HTML after crawl:
+For queue-based crawlers that discard raw HTML after fetching, extract a compact `PageSnapshot` in memory, analyze each shared subresource URL once per site, and merge them without retaining HTML:
 
 ```ts
 import { analyzeAsset, extractPageSnapshot, finalizePageAudit } from 'riplh'
 
 // Stage 1: while HTML is in RAM
 const snapshot = extractPageSnapshot({ url: 'https://example.com/', html })
-// Discard raw HTML, keep compact `snapshot` (~6 KB)
+// Discard raw HTML and keep the compact snapshot
 
 // Stage 2: analyze each unique subresource URL once per site
-const asset = analyzeAsset({ url: 'https://example.com/app.js', kind: 'script', content: jsCode, transferBytes: 12000 })
+const asset = analyzeAsset({
+  url: 'https://example.com/app.js',
+  kind: 'script',
+  content: jsCode,
+  transferBytes: 12000,
+})
 
-// Stage 3: zero-HTML merge
+// Stage 3: merge cached assets without HTML
 const finalReport = finalizePageAudit({
   snapshot,
   cachedAssets: [asset],
@@ -117,11 +148,11 @@ const finalReport = finalizePageAudit({
 })
 ```
 
-Use `extractSubresourceManifest({ url, html, finalUrl })` to discover the same URLs as `snapshot.manifest` before running an audit. Pass `finalUrl` when the HTML came from a redirected URL.
+Call `extractSubresourceManifest({ url, html, finalUrl })` when you only need the subresource URLs (`stylesheetUrls`, `scriptUrls`, `imageUrls`, `preloadUrls`) before running an audit.
 
-## Cloudflare Workers
+### Cloudflare Workers and WebAssembly
 
-`riplh` ships a `workerd` export condition. Import directly with no manual WASM init:
+`riplh` exports a `workerd` condition for Cloudflare Workers with no manual WASM initialization:
 
 ```ts
 import { auditHtml } from 'riplh'
@@ -134,9 +165,36 @@ export default {
 }
 ```
 
-## Worker slice benchmark
+For browsers or runtimes without `workerd` bundler WASM imports, use `riplh/wasm` and initialize it with `default()` or `initSync()`.
 
-With Node.js 24 and the repository toolchain, run the benchmark from the repository root:
+### Rust crate
+
+Use the core `riplh` crate directly in Rust projects. See [crates/core/README.md](./crates/core/README.md) for feature flags (`css`, `layout`, `js-ast`) and examples.
+
+## API Reference
+
+| Export | Entry | Purpose |
+| --- | --- | --- |
+| `auditHtml(url, html)` | `riplh`, `riplh/wasm` | Synchronously audit raw HTML with default options. |
+| `audit(input)` | `riplh`, `riplh/wasm` | Synchronously audit HTML with headers, assets, CrUX, and `AuditOptions`. |
+| `auditUrl(url, options?)` | `riplh`, `riplh/wasm` | Fetch a live URL, probe subresources, and return a `FullAuditOutput`. |
+| `createAuditor(config?)` | `riplh`, `riplh/wasm` | Create a reusable auditor with a `SiteAssetCache`, custom `fetch`, and CrUX resolver. |
+| `extractPageSnapshot(input)` | `riplh`, `riplh/wasm` | Extract a compact zero-HTML `PageSnapshot` and subresource manifest. |
+| `extractSubresourceManifest(input)` | `riplh`, `riplh/wasm` | Discover unique stylesheet, script, image, and preload URLs from HTML. |
+| `analyzeAsset(input)` | `riplh`, `riplh/wasm` | Analyze one stylesheet, script, or image into a reusable `CachedAssetSummary`. |
+| `finalizePageAudit(input)` | `riplh`, `riplh/wasm` | Merge a `PageSnapshot` with cached assets, site files, and optional CrUX data. |
+| `createMemoryCache()` | `riplh`, `riplh/wasm` | Create an in-memory `SiteAssetCache` for `createAuditor`. |
+| `isHtmlContentType(header)` | `riplh`, `riplh/wasm` | Return true for empty, `text/html`, or `application/xhtml+xml` content types. |
+| `readCachePolicy(headers)` | `riplh`, `riplh/wasm` | Parse HTTP cache validators and freshness headers for stylesheet reuse. |
+| `default`, `initSync` | `riplh/wasm` | Initialize the standalone WebAssembly module outside `workerd`. |
+
+Full TypeScript types live in [packages/riplh/src/types.ts](./packages/riplh/src/types.ts).
+
+## Benchmarks and Verification
+
+### Worker slice benchmark
+
+From the repository root with Node.js 24 and Rust 1.95+, run the 25-page Cloudflare Worker slice benchmark against a fresh local `workerd` instance with D1 and R2:
 
 ```bash
 pnpm install --frozen-lockfile
@@ -144,7 +202,7 @@ pnpm build
 pnpm bench:worker --reps 10 --out .tmp/worker-slice-25/report.json --profile-dir .tmp/worker-slice-25
 ```
 
-`pnpm bench:worker` runs one repetition. Each repetition starts a fresh local workerd instance with empty D1 and R2 and applies the API migrations. The runner calls `POST /v1/slices` over HTTP, and the production Worker fetches a loopback origin serving 25 documentation pages. All pages share a base stylesheet and script. Five also use a stylesheet whose update fixes a contrast failure without changing any HTML.
+All 25 pages share a base stylesheet and script; 5 also load a stylesheet whose update fixes a contrast failure without changing HTML:
 
 | Phase | Pages audited | Pages unchanged | D1 audit writes | R2 puts | HTML bodies | Shared CSS bodies |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -152,23 +210,16 @@ pnpm bench:worker --reps 10 --out .tmp/worker-slice-25/report.json --profile-dir
 | Unchanged | 0 | 25 | 0 | 0 | 0 | 0 |
 | Changed CSS | 5 | 20 | 5 | 6 | 5 | 1 |
 
-R2 puts include one report per audit and one site cache write in the cold and changed phases. The benchmark checks the persisted audits and reports, the exact origin requests and ETags, and the number of retained HTML bytes. Retained bytes measure the peak ASCII HTML payload in the page candidates. The report includes per-run counts and wall times plus nearest-rank p50 and p95 per phase. Wall time covers the HTTP request through JSON response parsing and excludes setup and verification.
+`pnpm bench` runs the local single-page performance suite (`bench/perf-ci.mjs`), and `pnpm bench:rust` runs Criterion benchmarks on `crates/core`.
 
-`--profile-dir` adds one separate diagnostic repetition. It saves a workerd CPU profile for each phase and records WebAssembly linear memory in the report. CI uploads the JSON report and profiles in the `worker-slice-25` artifact. Audit, cache, and fetch assertions gate the build. Timings and WASM memory are diagnostic.
+### Chrome and Lighthouse comparison
 
-## CLI
+See [scripts/chrome-oracle/README.md](./scripts/chrome-oracle/README.md) to compare `riplh` against pinned Lighthouse 13.7.0, axe-core 4.14.1, and Chrome for Testing 161.0.8200.0 (`pnpm test:chrome`, `pnpm test:chrome:a11y`, and `pnpm test:redirects`).
 
-```bash
-riplh https://example.com/
-cat page.html | riplh --origin https://example.com/ --json
-```
+### Updating Lighthouse
 
-## Updating Lighthouse
-
-The exact Lighthouse version in `pnpm-workspace.yaml` supplies the audit IDs and category references for the Rust report. After changing the pin, run `pnpm install` and `pnpm schema:sync`, then review the generated diff. The Rust registry requires a disposition for each new audit. CI runs `pnpm schema:check` to detect drift.
-
-To replay `redirects-http` locally, run `pnpm build` and set `CHROME_PATH` to the Chrome for Testing executable matching `node scripts/chrome-oracle/redirects.mjs --chrome-version`. Run `pnpm test:redirects` with OpenSSL on your path, or set `OPENSSL_PATH` to its executable. The comparison starts local HTTP and HTTPS servers and checks the score and display mode for each navigation.
+`pnpm-workspace.yaml` pins the exact `lighthouse` version used to generate the Rust audit schema. After updating the pin, run `pnpm install && pnpm schema:sync` and review the diff. The Rust registry (`crates/core/src/registry.rs`) requires an explicit disposition for every audit, and CI runs `pnpm schema:check` to catch drift.
 
 ## License
 
-MIT
+Licensed under the [MIT license](https://github.com/harlan-zw/riplh/blob/main/LICENSE.md).
