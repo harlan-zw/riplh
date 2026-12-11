@@ -12,7 +12,7 @@ export interface LaunchBrowserOptions {
   args?: string[]
   /** Startup timeout in ms (default: 10000). */
   timeoutMs?: number
-  /** Mobile CPU throttle rate (default: 4 for local desktop CPUs). */
+  /** Mobile CPU throttle rate (default: 2.5 to match Lighthouse 13's simulated 4x Moto G Power TBT). */
   cpuThrottleRate?: number
 }
 
@@ -150,7 +150,7 @@ export async function launchBrowser(options: LaunchBrowserOptions = {}): Promise
   }
 
   const resolvedWsUrl = wsUrl
-  const cpuThrottleRate = options.cpuThrottleRate ?? 4
+  const cpuThrottleRate = options.cpuThrottleRate ?? 2.5
 
   return {
     wsUrl: resolvedWsUrl,
