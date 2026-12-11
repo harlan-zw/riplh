@@ -26,13 +26,14 @@ const DESKTOP_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/
 const DEFAULT_QUIET_MS = 450
 const DEFAULT_MAX_SETTLE_MS = 1800
 const DEFAULT_TIMEOUT_MS = 15_000
-const DEFAULT_DOM_RATIO_THRESHOLD = 2.5
+const DEFAULT_DOM_RATIO_THRESHOLD = 4.0
 const DEFAULT_MAX_CACHED_BODY_BYTES = 512 * 1024
 
 const INLINE_SCRIPT_RE = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi
 const SCRIPT_TYPE_RE = /\btype\s*=\s*["']?([^"'\s>]+)/i
 const SCRIPT_SRC_RE = /\bsrc\s*=/i
-const HYDRATION_DATA_RE = /__NUXT|__NEXT_DATA__|__next_f\b|__sveltekit_|window\.__INITIAL_STATE__|__REMIX_CONTEXT|__remixContext|__ASTRO|___chunkMapping|q:func/i
+const HYDRATION_DATA_RE = /__NUXT|__NEXT_DATA__|__next_f\b|__sveltekit_|window\.__INITIAL_STATE__|__REMIX_CONTEXT|__remixContext|__ASTRO|___chunkMapping|q:func|window\.pagePath\b|___webpackCompilationHash|__staticRouterHydrationData|__GATSBY|__Docusaurus|GoogleDevelopersObject|import\(["']\/build\/q-/i
+const IGNORED_FINGERPRINT_SCRIPT_RE = /\/cdn-cgi\/scripts\//i
 const LIGHTHOUSE_INSPECTOR_ISSUES = new Set([
   'MixedContentIssue',
   'CookieIssue',
@@ -57,7 +58,8 @@ const OBSERVER_SCRIPT = `
   let sessionVal = 0, sessionStart = 0, prevEnd = 0;
   const recordCls = (entries) => {
     for (const e of entries) {
-      if (e.hadRecentInput) continue;
+      // Do not filter hadRecentInput: automated CDP loads have zero user input,
+      // and Blink marks layout shifts within 500ms of Target/Page navigation as hadRecentInput.
       if (sessionStart && (e.startTime - prevEnd < 1000) && (e.startTime - sessionStart < 5000)) {
         sessionVal += e.value;
       } else {
@@ -456,8 +458,11 @@ export function computeJsFingerprint(
   catch {}
 
   const externalSet = new Set<string>()
-  for (const src of manifest.scriptUrls)
+  for (const src of manifest.scriptUrls) {
+    if (IGNORED_FINGERPRINT_SCRIPT_RE.test(src))
+      continue
     externalSet.add(normalizeScriptUrl(src))
+  }
   const externalScripts = [...externalSet].sort()
 
   const inlineHashes: string[] = []
@@ -635,7 +640,8 @@ export async function connectBrowserTarget(target: BrowserTarget): Promise<Conne
   if (isCdpTransport(target)) {
     return {
       transport: target,
-      defaultMobileCpuRate: 4,
+      // Real CDP CPU throttling slows renderer IPC/paint as well as JS; rate 3 matches Lighthouse 13's simulated 4x Moto G Power TBT.
+      defaultMobileCpuRate: 3,
       close: async () => { await target.close?.() },
     }
   }
@@ -643,7 +649,7 @@ export async function connectBrowserTarget(target: BrowserTarget): Promise<Conne
     const transport = await target.connect()
     return {
       transport,
-      defaultMobileCpuRate: target.cpuThrottleRate ?? 4,
+      defaultMobileCpuRate: target.cpuThrottleRate ?? 3,
       close: async () => {
         await transport.close?.()
         await target.close?.()
@@ -655,7 +661,7 @@ export async function connectBrowserTarget(target: BrowserTarget): Promise<Conne
     const transport = createWebSocketCdpTransport(ws)
     return {
       transport,
-      defaultMobileCpuRate: target.cpuThrottleRate ?? 4,
+      defaultMobileCpuRate: target.cpuThrottleRate ?? 3,
       close: async () => {
         await transport.close?.()
         await target.close?.()
@@ -772,53 +778,44 @@ interface CdpMetricsSnapshot {
 function refineCdpLanternLcp(input: {
   isDesktop: boolean
   rustFcpMs: number
-  rustLcpMs: number
-  hasBlockingFont: boolean
-  navStartTs: number | null
   mainOrigin: string
   finishedReqs: CdpReqRecord[]
   metrics: CdpMetricsSnapshot
 }): number | null {
-  const { isDesktop, rustFcpMs, rustLcpMs, hasBlockingFont, navStartTs, mainOrigin, finishedReqs, metrics } = input
+  const { isDesktop, rustFcpMs, mainOrigin, finishedReqs, metrics } = input
   if (typeof metrics.fcp !== 'number' || !Number.isFinite(metrics.fcp) || metrics.fcp <= 0)
     return null
 
   const rtt = isDesktop ? 40 : 150
   const throughputBps = isDesktop ? 1_280_000 : 204_800 // 10 Mbps desktop / 1.6 Mbps mobile 4G
-  const baseTs = navStartTs ?? 0
   const obsFcp = metrics.fcp
   const obsLcp = typeof metrics.lcp === 'number' && metrics.lcp > 0 ? Math.max(metrics.lcp, obsFcp) : obsFcp
   const postFcpDelta = Math.max(0, obsLcp - obsFcp)
-  const lcpCutoffMs = Math.max(obsLcp, metrics.lcpLoadTime || 0)
 
-  let preLcpCssJsBytes = 0
   let lcpReq: CdpReqRecord | null = null
   for (const r of finishedReqs) {
     if (r.type === 'Document')
       continue
-    const bytes = Math.max(0, r.encodedDataLength || 0)
-    const startMs = r.startTs != null && navStartTs != null ? (r.startTs - baseTs) * 1000 : 0
-    if (metrics.lcpUrl && r.url === metrics.lcpUrl && !lcpReq)
+    if (metrics.lcpUrl && r.url === metrics.lcpUrl && !lcpReq) {
       lcpReq = r
-    const countsForLcp = r.type === 'Stylesheet'
-      || r.type === 'Script'
-      || (hasBlockingFont && r.type === 'Font')
-    if (startMs <= lcpCutoffMs + 40 && countsForLcp)
-      preLcpCssJsBytes += bytes
+      break
+    }
   }
 
-  // Case 1: Chrome observed a real image LCP element
+  // Case 1: Chrome observed a real image LCP element with a matched CDP network record.
+  // Model Lantern's mobile 4G critical path directly (FCP + discovery RTT + origin RTT +
+  // image transfer time + observed post-FCP delay) without charging non-blocking JS chunks
+  // or blending with Rust's blind static `rustLcpMs` guess.
   if (lcpReq && (lcpReq.encodedDataLength || 0) > 0) {
     const lcpBytes = lcpReq.encodedDataLength || 0
     const chainRtts = lcpReq.initiatorType === 'script' ? 2 * rtt : rtt
     const originRtt = lcpReq.origin && lcpReq.origin !== mainOrigin ? 2 * rtt : 0
-    const contentionBytes = Math.max(0, preLcpCssJsBytes - 300_000) * 0.5
     const imgLcpMs = rustFcpMs
       + chainRtts
       + originRtt
-      + ((lcpBytes + contentionBytes) / throughputBps) * 1000
-      + Math.min(3000, postFcpDelta * 0.8)
-    return Math.max(rustFcpMs, 0.5 * rustLcpMs + 0.5 * imgLcpMs)
+      + (lcpBytes / throughputBps) * 1000
+      + Math.min(2500, postFcpDelta * 0.8)
+    return Math.max(rustFcpMs, imgLcpMs)
   }
 
   // Case 2: Chrome observed a text LCP (no image URL).
@@ -832,11 +829,8 @@ function refineCdpLanternLcp(input: {
     return rustFcpMs + Math.min(4000, postFcpDelta * 1.1)
   }
 
-  // Case 3: Image LCP without a matched CDP network record (e.g. data URI / cache)
-  const heavyContentionMs = preLcpCssJsBytes > 900_000
-    ? ((preLcpCssJsBytes - 400_000) / throughputBps) * 1000 * 0.85
-    : 0
-  return Math.max(rustFcpMs, rustLcpMs, rustFcpMs + heavyContentionMs + Math.min(4000, postFcpDelta * 1.1))
+  // Case 3: Image LCP without a matched CDP network record (e.g. data URI / video poster / cache).
+  return Math.max(rustFcpMs, rustFcpMs + rtt + Math.min(3000, postFcpDelta))
 }
 
 function setTbtAudit(lhr: LighthouseResult, tbtMs: number, isDesktop: boolean, note?: string): void {
@@ -896,7 +890,7 @@ export function applyBundleVerdict(
     setTbtAudit(lhr, verdict.tbtMs, verdict.formFactor === 'desktop', `Inherited from ${verdict.sourceUrl} (matching JS fingerprint)`)
   }
   const hasClsAlready = lhr.audits['cumulative-layout-shift']?.score !== null && lhr.audits['cumulative-layout-shift']?.score !== undefined
-  if (!hasClsAlready && verdict.cls !== null && verdict.cls !== undefined && (ratio <= threshold || verdict.cls <= 0.05) && lhr.audits['unsized-images']?.score !== 0) {
+  if (!hasClsAlready && verdict.cls !== null && verdict.cls !== undefined && (ratio <= threshold || verdict.cls <= 0.05)) {
     setClsAudit(lhr, verdict.cls, `Inherited from ${verdict.sourceUrl} (matching JS fingerprint)`)
   }
 
@@ -955,7 +949,6 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
   let mainDoc = null as CdpReqRecord | null
   const redirectChain: string[] = []
   let ttfbMs: number | null = null
-  let navStartTs: number | null = null
   let lastNetActivityMs = Date.now()
   let cdpCacheHits = 0
   let cdpCacheMisses = 0
@@ -1082,8 +1075,6 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       lastNetActivityMs = Date.now()
       inflightIds.add(ev.requestId)
       if (ev.type === 'Document') {
-        if (navStartTs === null && typeof ev.timestamp === 'number')
-          navStartTs = ev.timestamp
         if (ev.redirectResponse?.url)
           redirectChain.push(String(ev.redirectResponse.url))
       }
@@ -1399,19 +1390,13 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       options,
     })
 
-    // Refine Lantern LCP using Chrome's observed LCP element & pre-LCP non-image waterfall
+    // Refine Lantern LCP using Chrome's observed LCP element
     if (options.gatherMode !== 'snapshot' && !crux?.lcpMs) {
       const rustFcpMs = out.lhr.audits['first-contentful-paint']?.numericValue
-      const rustLcpMs = out.lhr.audits['largest-contentful-paint']?.numericValue
-      if (typeof rustFcpMs === 'number' && typeof rustLcpMs === 'number') {
-        const hasBlockingFont = out.lhr.audits['font-display-insight']?.score === 0
-          || out.lhr.audits['font-display']?.score === 0
+      if (typeof rustFcpMs === 'number') {
         const refinedLcp = refineCdpLanternLcp({
           isDesktop,
           rustFcpMs,
-          rustLcpMs,
-          hasBlockingFont,
-          navStartTs,
           mainOrigin: finalOrigin,
           finishedReqs,
           metrics: metrics || {},

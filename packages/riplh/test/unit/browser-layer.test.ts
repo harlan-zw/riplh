@@ -575,4 +575,63 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
 
     await auditor.close()
   })
+
+  it('normalizes Gatsby/Qwik/DevSite/Cloudflare scripts, defaults mobile CPU rate to 3, and models image LCP without non-blocking JS inflation', async () => {
+    const origin = 'https://parity-cal.test'
+    const page1 = `${origin}/`
+    const page2 = `${origin}/pricing`
+    const heroUrl = `${origin}/assets/hero.webp`
+
+    const html1 = `${makeDoc('Home', [`${origin}/assets/app.js`])}<script>/*<![CDATA[*/window.pagePath="/";window.___webpackCompilationHash="abc";/*]]>*/</script>`
+    const html2 = `${makeDoc('Pricing', [`${origin}/assets/app.js`])}<script>/*<![CDATA[*/window.pagePath="/pricing";window.___webpackCompilationHash="abc";/*]]>*/</script><script>window.addEventListener('load',()=>import("/build/q-123.js"))</script>`
+
+    const fp1 = computeJsFingerprint(page1, html1, {
+      stylesheetUrls: [],
+      scriptUrls: [`${origin}/assets/app.js`],
+      imageUrls: [],
+      preloadUrls: [],
+    })
+    const fp2 = computeJsFingerprint(page2, html2, {
+      stylesheetUrls: [],
+      scriptUrls: [`${origin}/assets/app.js`, `${origin}/cdn-cgi/scripts/5c5dd728/cloudflare-static/email-decode.min.js`],
+      imageUrls: [],
+      preloadUrls: [],
+    })
+    expect(fp1).toBe(fp2)
+
+    const imgFetch: typeof fetch = async (input) => {
+      const url = String(input)
+      if (url === page1)
+        return new Response(html1, { status: 200, headers: { 'content-type': 'text/html' } })
+      return new Response('', { status: 404 })
+    }
+    const mock = createMockCdpTransport({
+      [page1]: {
+        html: html1,
+        fcp: 400,
+        lcp: 410,
+        lcpUrl: heroUrl,
+        subresources: [
+          { url: heroUrl, type: 'Image', body: 'img', contentType: 'image/webp', encodedDataLength: 60_000 },
+          { url: `${origin}/assets/app.js`, type: 'Script', body: 'console.log(1)', contentType: 'application/javascript', encodedDataLength: 1_800_000 },
+        ],
+      },
+    })
+
+    const auditor = createAuditor({
+      fetch: imgFetch,
+      browser: createBrowserLayer(mock.transport, { quietMs: 0 }),
+      layer: 'browser',
+    })
+
+    const res = await auditor.auditUrl(page1)
+    expect(mock.cpuRates).toEqual([3])
+    const fcp = res.lhr.audits['first-contentful-paint']?.numericValue ?? 0
+    const lcp = res.lhr.audits['largest-contentful-paint']?.numericValue ?? 0
+    // 60 KB hero image over 1.6 Mbps + 150ms RTT is ~450ms above FCP, NOT +4000ms from the 1.8 MB background JS chunk
+    expect(lcp).toBeGreaterThanOrEqual(fcp + 300)
+    expect(lcp).toBeLessThan(fcp + 1000)
+
+    await auditor.close()
+  })
 })
