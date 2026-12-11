@@ -348,6 +348,7 @@ export interface BundleBrowserVerdict {
   geoOnStart: boolean
   notifOnStart: boolean
   tbtMs: number | null
+  cls?: number | null
 }
 
 export interface CdpSessionTransport {

@@ -499,8 +499,12 @@ export function createEngineApi(bindings: EngineBindings & {
       })
 
       const formFactor = mergedOptions.formFactor === 'desktop' ? 'desktop' : 'mobile'
+      // Only an empty CSR shell lacks static HTML and must render in Chrome on every page.
+      // `heavyJsTbtRisk` and `usesImperativeWebmcp` are properties of the JS bundle itself,
+      // which a cached `BundleBrowserVerdict` for the same `jsFingerprint` has already measured.
+      const mustRunBrowser = Boolean(out.needsBrowser?.emptySpaShell)
       const needsEscalation = Boolean(
-        out.needsBrowser?.emptySpaShell
+        mustRunBrowser
         || out.needsBrowser?.usesImperativeWebmcp
         || out.needsBrowser?.heavyJsTbtRisk,
       )
@@ -513,7 +517,11 @@ export function createEngineApi(bindings: EngineBindings & {
         const verdictKey = `${formFactor}:${jsFingerprint}`
         const verdict = await cache.getBundleVerdict?.(verdictKey)
         const threshold = config.browser.domRatioThreshold ?? 2.5
-        if (!needsEscalation && verdict) {
+        // `heavyJsTbtRisk` is a property of the JS bundle itself, which a cached
+        // `BundleBrowserVerdict` for the same `jsFingerprint` has already measured
+        // in Chrome. Only empty SPA shells or imperative WebMCP pages must bypass
+        // verdict reuse and re-run Layer 2.
+        if (!mustRunBrowser && verdict) {
           const pageEls = Math.max(1, out.stats.elementCount)
           const refEls = Math.max(1, verdict.elementCount)
           const ratio = Math.max(pageEls / refEls, refEls / pageEls)

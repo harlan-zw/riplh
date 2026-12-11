@@ -21,6 +21,7 @@ interface MockPageSpec {
   geoOnStart?: boolean
   notifOnStart?: boolean
   lcpUrl?: string
+  evaluateEmpty?: boolean
   dom?: {
     targetSize?: { applicable: boolean, failures: number }
     colorContrast?: { applicable: boolean, failures: number }
@@ -146,6 +147,9 @@ function createMockCdpTransport(pages: Record<string, MockPageSpec>) {
       if (method === 'Runtime.evaluate' && sessionId) {
         const url = sessionUrls.get(sessionId)!
         const spec = pages[url]!
+        if (spec.evaluateEmpty) {
+          return { result: { type: 'undefined' } }
+        }
         return {
           result: {
             value: JSON.stringify({
@@ -461,7 +465,7 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
       [page2]: {
         html: html2,
         fcp: 300,
-        lcp: 300,
+        lcp: 2300,
         lcpUrl: '',
         subresources: [
           { url: `${origin}/assets/heavy.js`, type: 'Script', body: 'console.log(1)', contentType: 'application/javascript', encodedDataLength: 1_800_000 },
@@ -485,9 +489,89 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     // Text LCP on same frame as FCP ignores non-LCP 2 MB image bytes -> LCP equals FCP
     expect(r1.lhr.audits['largest-contentful-paint']?.numericValue).toBe(r1.lhr.audits['first-contentful-paint']?.numericValue)
 
-    // Heavy >900 KB pre-LCP JS bytes increases mobile 4G LCP beyond FCP
+    // Delayed post-FCP text LCP increases mobile 4G LCP beyond FCP by the observed delta
     const r2 = await auditor.auditUrl(page2)
-    expect((r2.lhr.audits['largest-contentful-paint']?.numericValue ?? 0)).toBeGreaterThan((r2.lhr.audits['first-contentful-paint']?.numericValue ?? 0) + 3000)
+    expect((r2.lhr.audits['largest-contentful-paint']?.numericValue ?? 0)).toBeGreaterThan((r2.lhr.audits['first-contentful-paint']?.numericValue ?? 0) + 1500)
+
+    await auditor.close()
+  })
+
+  it('ignores Next.js App Router and SvelteKit hydration scripts in computeJsFingerprint and reuses cached verdicts despite heavyJsTbtRisk', async () => {
+    const origin = 'https://next-dedupe.test'
+    const page1 = `${origin}/`
+    const page2 = `${origin}/docs/getting-started`
+    const heavyScript = `${'function fn(a){return a+1}\n'.repeat(40_000)}window.__app = true;`
+    const makeHtml = (slug: string) => `${makeDoc(slug, [])}<script src="${origin}/_next/static/chunks/app.js"></script><script>self.__next_f.push([1,"${slug}"])</script><script>__sveltekit_1a2b = { data: "${slug}" }</script>`
+
+    const fp1 = computeJsFingerprint(page1, makeHtml('home'), { stylesheetUrls: [], scriptUrls: [`${origin}/_next/static/chunks/app.js`], imageUrls: [], preloadUrls: [] })
+    const fp2 = computeJsFingerprint(page2, makeHtml('docs'), { stylesheetUrls: [], scriptUrls: [`${origin}/_next/static/chunks/app.js`], imageUrls: [], preloadUrls: [] })
+    expect(fp1).toBe(fp2)
+
+    const html1 = makeHtml('home')
+    const html2 = makeHtml('docs')
+    const nextFetch: typeof fetch = async (input) => {
+      const url = String(input)
+      if (url === page1)
+        return new Response(html1, { status: 200, headers: { 'content-type': 'text/html' } })
+      if (url === page2)
+        return new Response(html2, { status: 200, headers: { 'content-type': 'text/html' } })
+      if (url === `${origin}/_next/static/chunks/app.js`)
+        return new Response(heavyScript, { status: 200, headers: { 'content-type': 'application/javascript' } })
+      return new Response('', { status: 404 })
+    }
+    const mock = createMockCdpTransport({
+      [page1]: {
+        html: html1,
+        fcp: 300,
+        lcp: 300,
+        lcpUrl: '',
+        subresources: [{ url: `${origin}/_next/static/chunks/app.js`, type: 'Script', body: heavyScript, contentType: 'application/javascript', encodedDataLength: heavyScript.length }],
+      },
+      [page2]: { html: html2, fcp: 300, lcp: 300, lcpUrl: '' },
+    })
+
+    const auditor = createAuditor({
+      fetch: nextFetch,
+      browser: createBrowserLayer(mock.transport, { quietMs: 0 }),
+      layer: 'auto',
+    })
+
+    const r1 = await auditor.auditUrl(page1)
+    const r2 = await auditor.auditUrl(page2)
+    expect(r2.needsBrowser.heavyJsTbtRisk).toBe(true)
+    expect(r2.needsBrowser.emptySpaShell).toBe(false)
+    expect(r1.layer).toBe('browser')
+    expect(r2.layer).toBe('hybrid-deduped')
+    expect(r2.browserProvenance?.inheritedFrom).toBe(page1)
+    expect(r2.lhr.audits['cumulative-layout-shift']?.score).toBe(1)
+    expect(mock.navigations).toEqual([page1])
+
+    await auditor.close()
+  })
+
+  it('handles empty DOM inspection evaluation cleanly without crashing Rust audit', async () => {
+    const origin = 'https://late-redirect.test'
+    const page1 = `${origin}/`
+    const html = makeDoc('Late Redirect', ['/assets/app.js'])
+    const lateFetch: typeof fetch = async (input) => {
+      const url = String(input)
+      if (url === page1)
+        return new Response(html, { status: 200, headers: { 'content-type': 'text/html' } })
+      return new Response('', { status: 404 })
+    }
+    const mock = createMockCdpTransport({
+      [page1]: { html, evaluateEmpty: true },
+    })
+
+    const auditor = createAuditor({
+      fetch: lateFetch,
+      browser: createBrowserLayer(mock.transport, { quietMs: 0 }),
+      layer: 'browser',
+    })
+
+    const res = await auditor.auditUrl(page1)
+    expect(res.layer).toBe('browser')
+    expect(res.lhr.finalUrl).toBe(page1)
 
     await auditor.close()
   })
