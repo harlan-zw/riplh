@@ -13,7 +13,7 @@
   </picture>
 </a>
 
-> ⚡ Two-layer Lighthouse engine: ~3 ms static scans in Rust, plus an optional ~1 s thin Chrome layer to close the remaining gaps.
+> ⚡ Two-layer Lighthouse engine in Rust & WASM: ~3 ms static scans, plus a treeshakable ~1 s thin Chrome layer to close the remaining gaps.
 
 <p align="center">
 <table>
@@ -29,33 +29,33 @@
 
 ## Why riplh
 
-Running [Lighthouse](https://github.com/GoogleChrome/lighthouse) with headless Chrome requires a Chromium binary, hundreds of megabytes of RAM, and seconds per page. It also cannot run inside Cloudflare Workers.
+Running [Lighthouse](https://github.com/GoogleChrome/lighthouse) with headless Chrome requires a Chromium binary, hundreds of megabytes of RAM, and 5 to 15 seconds per page. It also cannot run inside Cloudflare Workers.
 
-`riplh` runs as a two-layer engine:
+`riplh` is a low-level, treeshakable two-layer engine built to run standalone or power higher-level UX tools like [Unlighthouse](https://github.com/harlan-zw/unlighthouse):
 
-1. **Layer 1 (static Rust/WASM, `~3 ms`):** audits HTML, CSS, JS ASTs, and subresources with zero browser. Covers 100% of SEO and Accessibility scores and emits `needsBrowser` signals for CSR pages.
-2. **Layer 2 (optional thin browser gap-filler, `~1 s`):** connects to local `chrome-headless-shell` or Cloudflare Browser Rendering (`env.BROWSER`) over raw WebSocket CDP, sharing the same HTTP and asset cache so Chrome only fills the browser-only gaps (`CLS`, `TBT`, console errors, deprecations, third-party cookies) and dedupes bundle-level checks by JS fingerprint across pages.
+1. **Layer 1 (`riplh`, static Rust/WASM, `~3 ms`):** audits HTML, CSS, JS ASTs, and subresources with zero browser. Covers 100% of SEO and Accessibility scores and emits `needsBrowser` signals for CSR pages.
+2. **Layer 2 (`riplh/browser`, optional thin Chrome layer, `~1 s`):** connects to local `chrome-headless-shell` (`riplh/browser/node`) or Cloudflare Browser Rendering (`env.BROWSER`) over raw WebSocket CDP. Shares the same HTTP and asset cache so Chrome fills only the browser-only gaps (`CLS`, `TBT`, console errors, deprecations, third-party cookies) and dedupes bundle-level checks by JS fingerprint across pages.
 
 ## Features
 
 - ⚡ **Two-layer speed:** ~3.3 ms static scans in Node (~10.6 ms WASM) and ~1 s Chrome gap-fills.
 - 🎯 **Exact score coverage:** 100% SEO & [axe-core](https://github.com/dequelabs/axe-core) A11y statically; 90 to 100% with Layer 2.
+- 🌲 **Treeshakable layers:** `riplh` (`~4 kB gz` JS), `riplh/browser` (`~6.8 kB`), `riplh/browser/node` (`~1.3 kB`).
 - 🧠 **JS-fingerprint dedupe:** skips redundant browser runs across pages sharing the same JS bundles.
 - 🎨 **Real browser parsers:** [cssparser](https://github.com/servo/rust-cssparser), [selectors](https://github.com/servo/stylo), [Taffy](https://github.com/DioxusLabs/taffy) layout, and [Oxc](https://github.com/oxc-project/oxc) ASTs.
-- 🦀 **Node and Edge WASM:** [NAPI-RS](https://github.com/napi-rs/napi-rs) native bindings and ~516 KB gz [WASM](https://github.com/wasm-bindgen/wasm-bindgen) with `env.BROWSER`.
 - 🗂️ **Unified site cache:** shares fetched CSS, JS, and images between Rust and Chrome across crawls.
 
 ## How it works
 
-`riplh` scores every category using the pinned [Lighthouse](https://github.com/GoogleChrome/lighthouse) 13.7.0 weights in [registry.rs](./crates/core/src/registry.rs). Checks that need a live browser are left unevaluated instead of guessed.
+`riplh` scores every category using the pinned [Lighthouse](https://github.com/GoogleChrome/lighthouse) 13.7.0 weights in [registry.rs](./crates/core/src/registry.rs). Checks that need a live browser stay unevaluated in Layer 1 instead of guessing, and fill in when you add CrUX or Layer 2:
 
-| Category | Score coverage | With CrUX | What stays browser-only |
-| --- | ---: | ---: | --- |
-| **SEO** | **100%** | **100%** | None (structured data is manual in Lighthouse too) |
-| **Accessibility** | **100%** | **100%** | None (5% of weight uses static CSS and layout emulation) |
-| **Agentic Browsing** | **86%** | **100%** | Cumulative Layout Shift (`cls`) |
-| **Best Practices** | **48%** | **48%** | Console errors, deprecations, third-party cookies, permission prompts |
-| **Performance** | **35%** | **60%** | Total Blocking Time, Speed Index, lab CLS (FCP and LCP are simulated) |
+| Category | Layer 1 (static) | + CrUX | + Layer 2 (Chrome) | What stays browser-only |
+| --- | ---: | ---: | ---: | --- |
+| **SEO** | **100%** | **100%** | **100%** | None (structured data is manual in Lighthouse too) |
+| **Accessibility** | **100%** | **100%** | **100%** | None (5% of static weight uses CSS/Taffy emulation) |
+| **Agentic Browsing** | **86%** | **100%** | **100%** | Cumulative Layout Shift (`cls`) |
+| **Best Practices** | **48%** | **48%** | **100%** | Console errors, deprecations, third-party cookies, permission prompts |
+| **Performance** | **35%** | **60%** | **90%** | Total Blocking Time, lab CLS, Speed Index (filmstrip stays Chrome-only) |
 
 Non-obvious static pieces:
 

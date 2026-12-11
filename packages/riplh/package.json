@@ -2,7 +2,7 @@
   "name": "riplh",
   "type": "module",
   "version": "0.1.0",
-  "description": "Zero-Chrome Lighthouse and axe-core auditor in Rust and WebAssembly for Node.js and Cloudflare Workers.",
+  "description": "Two-layer Lighthouse and axe-core engine in Rust and WebAssembly: ~3 ms static scans plus a treeshakable thin Chrome layer.",
   "author": {
     "name": "Harlan Wilton",
     "email": "harlan@harlanzw.com",
