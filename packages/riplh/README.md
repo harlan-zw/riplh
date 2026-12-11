@@ -16,7 +16,7 @@ pnpm add riplh
 
 ### Bundler compatibility
 
-The Node.js entry loads native NAPI platform binaries (`riplh-*`). If a server bundler fails to resolve native `.node` addons, mark `riplh` as external (for example, `serverExternalPackages: ['riplh']` in Next.js or `externals: ['riplh']` in Webpack). Cloudflare Workers automatically resolve the `workerd` WebAssembly entry with no native dependencies.
+The Node.js entry loads native NAPI platform binaries (`@riplh/rust-*`). If a server bundler fails to resolve native `.node` addons, mark `riplh` as external (for example, `serverExternalPackages: ['riplh']` in Next.js or `externals: ['riplh']` in Webpack). Cloudflare Workers automatically resolve the `workerd` WebAssembly entry with no native dependencies.
 
 ## Quickstart
 

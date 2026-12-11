@@ -1,5 +1,5 @@
 {
-  "name": "riplh-darwin-x64",
+  "name": "@riplh/rust-darwin-x64",
   "version": "0.1.0",
   "license": "MIT",
   "repository": {
