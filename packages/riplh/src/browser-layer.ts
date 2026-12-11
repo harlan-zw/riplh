@@ -25,15 +25,20 @@ const MOBILE_UA = 'Mozilla/5.0 (Linux; Android 11; moto g power (2022)) AppleWeb
 const DESKTOP_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36'
 const DEFAULT_QUIET_MS = 350
 const DEFAULT_TIMEOUT_MS = 10_000
-const DEFAULT_DOM_RATIO_THRESHOLD = 1.5
+const DEFAULT_DOM_RATIO_THRESHOLD = 2.5
 const DEFAULT_MAX_CACHED_BODY_BYTES = 512 * 1024
 
 const INLINE_SCRIPT_RE = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi
 const SCRIPT_TYPE_RE = /\btype\s*=\s*["']?([^"'\s>]+)/i
 const SCRIPT_SRC_RE = /\bsrc\s*=/i
 const HYDRATION_DATA_RE = /__NUXT|__NEXT_DATA__|window\.__INITIAL_STATE__|__REMIX_CONTEXT/i
-const JS_EXT_RE = /\.(?:m?js|cjs)(?:$|\?)/i
-const THIRD_PARTY_COOKIE_RE = /ThirdParty|SameSite|Phaseout/i
+const LIGHTHOUSE_INSPECTOR_ISSUES = new Set([
+  'MixedContentIssue',
+  'CookieIssue',
+  'BlockedByResponseIssue',
+  'HeavyAdIssue',
+  'ContentSecurityPolicyIssue',
+])
 
 const OBSERVER_SCRIPT = `
 (() => {
@@ -146,8 +151,8 @@ function normalizeScriptUrl(url: string): string {
 }
 
 /**
- * Computes a deterministic JS bundle fingerprint for a page from its external script URLs,
- * JS modulepreloads, and executable inline scripts (excluding JSON/hydration state blobs).
+ * Computes a deterministic JS bundle fingerprint for a page from its `<script src>` entries
+ * and executable inline scripts (excluding JSON/hydration state blobs and per-page modulepreload hints).
  */
 export function computeJsFingerprint(
   url: string,
@@ -163,10 +168,6 @@ export function computeJsFingerprint(
   const externalSet = new Set<string>()
   for (const src of manifest.scriptUrls)
     externalSet.add(normalizeScriptUrl(src))
-  for (const pre of manifest.preloadUrls) {
-    if (JS_EXT_RE.test(pre))
-      externalSet.add(normalizeScriptUrl(pre))
-  }
   const externalScripts = [...externalSet].sort()
 
   const inlineHashes: string[] = []
@@ -461,7 +462,8 @@ export function applyBundleVerdict(
   const pageEls = Math.max(1, output.stats.elementCount)
   const refEls = Math.max(1, verdict.elementCount)
   const ratio = Math.max(pageEls / refEls, refEls / pageEls)
-  if (verdict.tbtMs !== null && ratio <= threshold) {
+  const lowTbtSafe = verdict.tbtMs !== null && verdict.tbtMs < 50 && !output.needsBrowser.heavyJsTbtRisk
+  if (verdict.tbtMs !== null && (ratio <= threshold || lowTbtSafe)) {
     setTbtAudit(lhr, verdict.tbtMs, verdict.formFactor === 'desktop', `Inherited from ${verdict.sourceUrl} (matching JS fingerprint)`)
   }
 
@@ -481,6 +483,7 @@ export interface BrowserGapRunParams {
   cache: SiteAssetCache
   options: AuditOptions
   crux: CruxFieldData | null
+  staticJsFingerprint?: string
   browserOptions: BrowserAuditOptions
   defaultMobileCpuRate: number
   fetchSiteFile: (origin: string, path: string) => Promise<FetchedResource>
@@ -491,7 +494,7 @@ export interface BrowserGapRunParams {
 }
 
 export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<FullAuditOutput> {
-  const { cdp, url, cache, options, crux, browserOptions, defaultMobileCpuRate, fetchSiteFile, audit, analyzeAsset, extractSubresourceManifest, onDocument } = params
+  const { cdp, url, cache, options, crux, staticJsFingerprint, browserOptions, defaultMobileCpuRate, fetchSiteFile, audit, analyzeAsset, extractSubresourceManifest, onDocument } = params
   const isDesktop = options.formFactor === 'desktop'
   const cpuRate = browserOptions.cpuThrottleRate ?? (isDesktop ? 1 : defaultMobileCpuRate)
   const quietMs = browserOptions.quietMs ?? DEFAULT_QUIET_MS
@@ -530,6 +533,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       cdp.send('Page.enable', {}, sessionId),
       cdp.send('Network.enable', {}, sessionId),
       cdp.send('Runtime.enable', {}, sessionId),
+      cdp.send('Log.enable', {}, sessionId),
       cdp.send('Audits.enable', {}, sessionId),
       cdp.send('Emulation.setDeviceMetricsOverride', isDesktop
         ? { width: 1350, height: 940, deviceScaleFactor: 1, mobile: false }
@@ -581,21 +585,34 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       if (ev.type === 'error')
         consoleErrors.push(String(ev.args?.[0]?.value ?? ev.args?.[0]?.description ?? 'console.error'))
     }, sessionId)
+    cdp.on('Log.entryAdded', (ev) => {
+      const entry = ev?.entry
+      if (entry?.level !== 'error')
+        return
+      const text = String(entry.text ?? 'Console error')
+      if (text.includes('ERR_BLOCKED_BY_CLIENT.Inspector'))
+        return
+      consoleErrors.push(text)
+    }, sessionId)
     cdp.on('Audits.issueAdded', ({ issue }) => {
       if (!issue)
         return
-      if (issue.code === 'DeprecationIssue') {
+      const code = String(issue.code ?? '')
+      if (code === 'DeprecationIssue') {
         deprecations.push(issue.details?.deprecationIssueDetails?.type || 'deprecation')
+        return
       }
-      else if (issue.code === 'CookieIssue') {
+      if (code === 'CookieIssue') {
         const d = issue.details?.cookieIssueDetails
-        const reasons: string[] = [...(d?.cookieWarningReasons || []), ...(d?.cookieExclusionReasons || [])]
-        if (reasons.some(r => THIRD_PARTY_COOKIE_RE.test(r)))
-          thirdPartyCookies.push(d?.cookie?.name || 'cookie')
+        const warns: string[] = d?.cookieWarningReasons || []
+        const excl: string[] = d?.cookieExclusionReasons || []
+        inspectorIssues.push(code)
+        if (warns.includes('WarnThirdPartyPhaseout') || excl.includes('ExcludeThirdPartyPhaseout'))
+          thirdPartyCookies.push(d?.cookie?.name || d?.rawCookieLine || 'cookie')
+        return
       }
-      else {
-        inspectorIssues.push(String(issue.code))
-      }
+      if (LIGHTHOUSE_INSPECTOR_ISSUES.has(code))
+        inspectorIssues.push(code)
     }, sessionId)
 
     cdp.on('Network.requestWillBeSent', (ev) => {
@@ -783,6 +800,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       resources,
       cachedAssets,
       ttfbMs: ttfbMs ?? (Date.now() - navStart),
+      htmlTransferBytes: mainDoc?.encodedDataLength || undefined,
       fetchTime: new Date().toISOString(),
       httpProtocol: mainDoc?.protocol || 'h2',
       crux: mergedCrux,
@@ -819,6 +837,12 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       tbtMs: Math.round(tbtMs),
     }
     await cache.setBundleVerdict?.(`${formFactor}:${jsFingerprint}`, verdict)
+    if (staticJsFingerprint && staticJsFingerprint !== jsFingerprint) {
+      await cache.setBundleVerdict?.(`${formFactor}:${staticJsFingerprint}`, {
+        ...verdict,
+        jsFingerprint: staticJsFingerprint,
+      })
+    }
 
     out.layer = 'browser'
     out.browserProvenance = {
@@ -868,6 +892,7 @@ export function createBrowserLayer(
         cache: ctx.cache,
         options: ctx.options,
         crux: ctx.crux,
+        staticJsFingerprint: ctx.staticJsFingerprint,
         browserOptions,
         defaultMobileCpuRate: conn.defaultMobileCpuRate,
         fetchSiteFile: ctx.fetchSiteFile,
