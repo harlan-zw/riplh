@@ -817,10 +817,7 @@ fn target_pair_collides(
     }
   // Skip bogus (0,0) collisions between unpositioned `position: absolute|fixed` widgets with different parents
   let other_oof = styles.styles.get(other_id).is_some_and(|s| s.is_out_of_flow);
-  if (nid_oof || other_oof) && nid_parent != doc.nodes[other_id].parent {
-    return false;
-  }
-  true
+  !((nid_oof || other_oof) && nid_parent != doc.nodes[other_id].parent)
 }
 
 /// Exact WCAG 2.2 AA 2.5.8 24px spacing circle check over 2D target rects (with axe-core 0.05 rounding margin,
