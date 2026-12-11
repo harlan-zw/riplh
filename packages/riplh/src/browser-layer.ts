@@ -32,7 +32,7 @@ const DEFAULT_MAX_CACHED_BODY_BYTES = 512 * 1024
 const INLINE_SCRIPT_RE = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi
 const SCRIPT_TYPE_RE = /\btype\s*=\s*["']?([^"'\s>]+)/i
 const SCRIPT_SRC_RE = /\bsrc\s*=/i
-const HYDRATION_DATA_RE = /__NUXT|__NEXT_DATA__|window\.__INITIAL_STATE__|__REMIX_CONTEXT/i
+const HYDRATION_DATA_RE = /__NUXT|__NEXT_DATA__|__next_f\b|__sveltekit_|window\.__INITIAL_STATE__|__REMIX_CONTEXT|__remixContext|__ASTRO|___chunkMapping|q:func/i
 const LIGHTHOUSE_INSPECTOR_ISSUES = new Set([
   'MixedContentIssue',
   'CookieIssue',
@@ -821,11 +821,18 @@ function refineCdpLanternLcp(input: {
     return Math.max(rustFcpMs, 0.5 * rustLcpMs + 0.5 * imgLcpMs)
   }
 
-  // Case 2: Text LCP painted on the exact same frame as FCP with modest CSS/JS payload -> LCP === FCP
-  if (!metrics.lcpUrl && postFcpDelta <= 50 && preLcpCssJsBytes <= 900_000)
-    return rustFcpMs
+  // Case 2: Chrome observed a text LCP (no image URL).
+  // When text LCP painted on the same frame as FCP (`postFcpDelta <= 50`), Lantern
+  // gives `LCP === FCP` regardless of non-blocking background JS bundle size.
+  // When text LCP painted later (e.g. webfont or post-hydration hero text), add
+  // the observed post-FCP delta without pulling in a static `<img>` `rustLcpMs` guess.
+  if (!metrics.lcpUrl) {
+    if (postFcpDelta <= 50)
+      return rustFcpMs
+    return rustFcpMs + Math.min(4000, postFcpDelta * 1.1)
+  }
 
-  // Case 3: Heavy pre-LCP CSS/JS contention (>900 KB) or late post-FCP text/font LCP
+  // Case 3: Image LCP without a matched CDP network record (e.g. data URI / cache)
   const heavyContentionMs = preLcpCssJsBytes > 900_000
     ? ((preLcpCssJsBytes - 400_000) / throughputBps) * 1000 * 0.85
     : 0
@@ -849,6 +856,24 @@ function setTbtAudit(lhr: LighthouseResult, tbtMs: number, isDesktop: boolean, n
   }
 }
 
+function setClsAudit(lhr: LighthouseResult, cls: number, note?: string): void {
+  const score = cls <= 0.0001
+    ? 1
+    : Math.round(logNormalScore(cls, 0.1, 0.25) * 100) / 100
+  const rounded = Math.round(cls * 1000) / 1000
+  lhr.audits['cumulative-layout-shift'] = {
+    id: 'cumulative-layout-shift',
+    title: 'Cumulative Layout Shift',
+    description: 'Cumulative Layout Shift measures the movement of visible elements within the viewport.',
+    score,
+    scoreDisplayMode: 'numeric',
+    numericValue: rounded,
+    numericUnit: 'unitless',
+    displayValue: rounded.toFixed(3),
+    explanation: note,
+  }
+}
+
 export function applyBundleVerdict(
   output: FullAuditOutput,
   verdict: BundleBrowserVerdict,
@@ -866,9 +891,13 @@ export function applyBundleVerdict(
   const pageEls = Math.max(1, output.stats.elementCount)
   const refEls = Math.max(1, verdict.elementCount)
   const ratio = Math.max(pageEls / refEls, refEls / pageEls)
-  const lowTbtSafe = verdict.tbtMs !== null && verdict.tbtMs < 50 && !output.needsBrowser.heavyJsTbtRisk
+  const lowTbtSafe = verdict.tbtMs !== null && verdict.tbtMs < 50
   if (verdict.tbtMs !== null && (ratio <= threshold || lowTbtSafe)) {
     setTbtAudit(lhr, verdict.tbtMs, verdict.formFactor === 'desktop', `Inherited from ${verdict.sourceUrl} (matching JS fingerprint)`)
+  }
+  const hasClsAlready = lhr.audits['cumulative-layout-shift']?.score !== null && lhr.audits['cumulative-layout-shift']?.score !== undefined
+  if (!hasClsAlready && verdict.cls !== null && verdict.cls !== undefined && (ratio <= threshold || verdict.cls <= 0.05) && lhr.audits['unsized-images']?.score !== 0) {
+    setClsAudit(lhr, verdict.cls, `Inherited from ${verdict.sourceUrl} (matching JS fingerprint)`)
   }
 
   recomputeCategoryScores(lhr)
@@ -1143,21 +1172,49 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       }
     }
 
-    const evalRes = await cdp.send('Runtime.evaluate', {
-      expression: DOM_INSPECT_EXPRESSION,
-      returnByValue: true,
-    }, sessionId)
-    const { html, finalUrl, metrics, dom } = JSON.parse(String(evalRes.result?.value || '{}')) as {
-      html: string
-      finalUrl: string
-      metrics: CdpMetricsSnapshot
-      dom?: {
-        targetSize?: { applicable: boolean, failures: number }
-        colorContrast?: { applicable: boolean, failures: number }
-        imageAspectRatio?: { failures: number }
-        imageSizeResponsive?: { failures: number }
+    const evaluateDomInspect = async () => {
+      try {
+        const res = await cdp.send('Runtime.evaluate', {
+          expression: DOM_INSPECT_EXPRESSION,
+          returnByValue: true,
+        }, sessionId)
+        return JSON.parse(String(res.result?.value || '{}')) as {
+          html?: string
+          finalUrl?: string
+          metrics?: CdpMetricsSnapshot
+          dom?: {
+            targetSize?: { applicable: boolean, failures: number }
+            colorContrast?: { applicable: boolean, failures: number }
+            imageAspectRatio?: { failures: number }
+            imageSizeResponsive?: { failures: number }
+          }
+        }
+      }
+      catch {
+        return {}
       }
     }
+
+    let inspected = await evaluateDomInspect()
+    if (typeof inspected.html !== 'string') {
+      await new Promise(r => setTimeout(r, 200))
+      inspected = await evaluateDomInspect()
+    }
+    let html = typeof inspected.html === 'string' ? inspected.html : ''
+    if (!html) {
+      try {
+        const fallback = await cdp.send('Runtime.evaluate', {
+          expression: 'document.documentElement ? document.documentElement.outerHTML : ""',
+          returnByValue: true,
+        }, sessionId)
+        if (typeof fallback.result?.value === 'string')
+          html = fallback.result.value
+      }
+      catch {}
+    }
+    const finalUrl = typeof inspected.finalUrl === 'string' ? inspected.finalUrl : ''
+    const metrics: CdpMetricsSnapshot = inspected.metrics ?? {}
+    const dom = inspected.dom
 
     const resolvedFinalUrl = finalUrl || url
     const finalOrigin = new URL(resolvedFinalUrl).origin
@@ -1442,6 +1499,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       geoOnStart: Boolean(metrics?.geoOnStart),
       notifOnStart: Boolean(metrics?.notifOnStart),
       tbtMs: Math.round(tbtMs),
+      cls: Math.round((metrics?.cls ?? 0) * 1000) / 1000,
     }
     await cache.setBundleVerdict?.(`${formFactor}:${jsFingerprint}`, verdict)
     if (staticJsFingerprint && staticJsFingerprint !== jsFingerprint) {
