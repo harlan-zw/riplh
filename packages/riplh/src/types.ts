@@ -336,6 +336,14 @@ export interface CachedHttpResponse {
   protocol: string
 }
 
+export interface BundleScriptProfile {
+  firstPartyScripts: string[]
+  thirdPartyScripts: string[]
+  inlineHashes: string[]
+  inlineBytes: number
+  inlineDetails?: Record<string, { bytes: number, risky: boolean }>
+}
+
 export interface BundleBrowserVerdict {
   jsFingerprint: string
   sourceUrl: string
@@ -349,10 +357,16 @@ export interface BundleBrowserVerdict {
   notifOnStart: boolean
   tbtMs: number | null
   cls?: number | null
+  profile?: BundleScriptProfile
+}
+
+export interface CdpSendOptions {
+  timeoutMs?: number
+  signal?: AbortSignal
 }
 
 export interface CdpSessionTransport {
-  send: (method: string, params?: Record<string, unknown>, sessionId?: string) => Promise<any>
+  send: (method: string, params?: Record<string, unknown>, sessionId?: string, options?: CdpSendOptions) => Promise<any>
   on: (method: string, handler: (params: any) => void, sessionId?: string) => void
   clearSession: (sessionId: string) => void
   close?: () => Promise<void> | void
@@ -379,6 +393,10 @@ export interface BrowserGapRunContext {
   crux: CruxFieldData | null
   /** Optional raw SSR JS fingerprint computed before Layer 2 hydration so sibling SSR pages hit the verdict cache. */
   staticJsFingerprint?: string
+  /** Optional raw SSR bundle script profile computed before Layer 2 hydration for core-bundle fuzzy matching. */
+  staticProfile?: BundleScriptProfile
+  /** Optional AbortSignal to cancel in-flight navigation and CDP commands. */
+  signal?: AbortSignal
   fetchSiteFile: (origin: string, path: string) => Promise<FetchedResource>
   audit: (input: AuditInput) => FullAuditOutput
   analyzeAsset: (input: AssetAnalyzeInput) => CachedAssetSummary
@@ -394,19 +412,25 @@ export interface BrowserLayerAdapter {
   readonly domRatioThreshold?: number
   readonly maxCachedBodyBytes?: number
   fingerprint: (url: string, html: string, manifest: SubresourceManifest) => string
+  extractProfile?: (url: string, html: string, manifest: SubresourceManifest) => BundleScriptProfile
+  matchVerdict?: (
+    profile: BundleScriptProfile,
+    candidates: BundleBrowserVerdict[],
+    options?: { elementCount?: number, domRatioThreshold?: number },
+  ) => BundleBrowserVerdict | undefined
   run: (ctx: BrowserGapRunContext) => Promise<FullAuditOutput>
   applyVerdict: (output: FullAuditOutput, verdict: BundleBrowserVerdict) => FullAuditOutput
   close: () => Promise<void>
 }
 
 export interface BrowserAuditOptions {
-  /** CPU throttling multiplier for mobile TBT (defaults to 4 locally, 2 on Cloudflare Browser Rendering, 1 on desktop). */
+  /** CPU throttling multiplier for mobile TBT (defaults to 3 locally, 2 on Cloudflare Browser Rendering, 1 on desktop). */
   cpuThrottleRate?: number
-  /** Post-load settle window in ms for CLS and long tasks (default: 350). */
+  /** Post-load settle window in ms for CLS and long tasks (default: 300). */
   quietMs?: number
-  /** Navigation timeout in ms (default: 10000). */
+  /** Navigation timeout in ms (default: 15000). */
   timeoutMs?: number
-  /** Max DOM element count ratio before re-running browser for a matching JS fingerprint (default: 1.5). */
+  /** Max DOM element count ratio before re-running browser for a matching JS fingerprint (default: 4.0). */
   domRatioThreshold?: number
   /** Max single response body size cached for CDP Fetch fulfillment in bytes (default: 524288). */
   maxCachedBodyBytes?: number
@@ -423,9 +447,14 @@ export interface SiteAssetCache {
   /** Optional raw HTTP response cache shared with Layer 2 browser Fetch interception. */
   getHttpResponse?: (url: string) => Promise<CachedHttpResponse | undefined> | CachedHttpResponse | undefined
   setHttpResponse?: (url: string, response: CachedHttpResponse) => Promise<void> | void
+  /** Optional iterator over cached HTTP response URLs used to skip or scope Layer 2 Fetch interception. */
+  listHttpResponseUrls?: () => Iterable<string> | Promise<Iterable<string>>
   /** Optional JS-fingerprint browser verdict cache for multi-page deduplication. */
   getBundleVerdict?: (key: string) => Promise<BundleBrowserVerdict | undefined> | BundleBrowserVerdict | undefined
   setBundleVerdict?: (key: string, verdict: BundleBrowserVerdict) => Promise<void> | void
+  /** Optional origin-level multi-verdict pool for core-bundle fuzzy matching. */
+  getOriginVerdicts?: (originKey: string) => Promise<BundleBrowserVerdict[] | undefined> | BundleBrowserVerdict[] | undefined
+  addOriginVerdict?: (originKey: string, verdict: BundleBrowserVerdict) => Promise<void> | void
 }
 
 export interface AuditUrlOptions {
@@ -433,6 +462,8 @@ export interface AuditUrlOptions {
   crux?: CruxFieldData | null
   /** Target execution layer override for this URL (`static`, `auto`, `escalate`, or `browser`). */
   layer?: AuditLayer
+  /** Optional AbortSignal to cancel in-flight fetches and Layer 2 browser audits. */
+  signal?: AbortSignal
   /** Read the audited HTML and its final URL without another request. */
   onDocument?: (html: string, finalUrl: string) => void
 }

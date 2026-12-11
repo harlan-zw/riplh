@@ -8,8 +8,10 @@ import type {
   BrowserLayerAdapter,
   BrowserTarget,
   BundleBrowserVerdict,
+  BundleScriptProfile,
   CachedAssetSummary,
   CachedHttpResponse,
+  CdpSendOptions,
   CdpSessionTransport,
   CruxFieldData,
   FetchedResource,
@@ -23,17 +25,58 @@ import type {
 
 const MOBILE_UA = 'Mozilla/5.0 (Linux; Android 11; moto g power (2022)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36'
 const DESKTOP_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36'
-const DEFAULT_QUIET_MS = 450
-const DEFAULT_MAX_SETTLE_MS = 1800
+const DEFAULT_QUIET_MS = 300
+const DEFAULT_MAX_SETTLE_MS = 1200
 const DEFAULT_TIMEOUT_MS = 15_000
 const DEFAULT_DOM_RATIO_THRESHOLD = 4.0
 const DEFAULT_MAX_CACHED_BODY_BYTES = 512 * 1024
+const MAX_SCRIPT_BODY_BYTES = 1_048_576
 
 const INLINE_SCRIPT_RE = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi
 const SCRIPT_TYPE_RE = /\btype\s*=\s*["']?([^"'\s>]+)/i
 const SCRIPT_SRC_RE = /\bsrc\s*=/i
-const HYDRATION_DATA_RE = /__NUXT|__NEXT_DATA__|__next_f\b|__sveltekit_|window\.__INITIAL_STATE__|__REMIX_CONTEXT|__remixContext|__ASTRO|___chunkMapping|q:func|window\.pagePath\b|___webpackCompilationHash|__staticRouterHydrationData|__GATSBY|__Docusaurus|GoogleDevelopersObject|import\(["']\/build\/q-/i
+const HYDRATION_DATA_RE = /__NUXT|__NEXT_DATA__|__next_f\b|__sveltekit_|window\.__INITIAL_STATE__|__REMIX_CONTEXT|__remixContext|__ASTRO|___chunkMapping|q:func|window\.pagePath\b|___webpackCompilationHash|__staticRouterHydrationData|__GATSBY|__Docusaurus|GoogleDevelopersObject|import\(["']\/build\/q-|__CF\$cv\$params|\$RC\(|\$RB=\[\];\$RV=|\$RX\(|\$RT=performance\.now|vinext\.navigationRuntime|__reactRouterContext|__reactRouterManifest|\$_TSR\b|__TSR_|qFuncs_|qwikevents|Drupal\.settings|mw\.config\.set|ShopifyAnalytics|Shopify\.theme|web-pixels-manager|window\.hubConfig|window\.digitalData|window\._googlesitekit|window\.__INITIAL_DATA__|window\.__WEBAPP_CONFIG__/i
 const IGNORED_FINGERPRINT_SCRIPT_RE = /\/cdn-cgi\/scripts\//i
+const FRAMEWORK_CHUNK_PATH_RE = /\/(?:_next\/static\/(?:immutable\/)?chunks\/|_astro\/|_nuxt\/)/
+const RISKY_INLINE_RE = /createElement|https?:|document\.write|geolocation|Notification/i
+const INLINE_TOKEN_RE = /(['"])(?:\\[\s\S]|(?!\1)[^\\])*\1|`(?:\\[\s\S]|[^\\`$])*`|\b\d+(?:\.\d+)?\b/g
+const KEEP_STRING_RE = /https?:\/\/|\.js(?:[?#"'\s]|$)/i
+const IGNORED_SETTLE_TYPES = new Set(['EventSource', 'WebSocket', 'Ping', 'Media'])
+const CRITICAL_INFLIGHT_TYPES = new Set(['Document', 'Stylesheet', 'Script', 'Font', 'XHR', 'Fetch'])
+const MULTI_PART_TLDS = new Set([
+  'co.uk',
+  'org.uk',
+  'ac.uk',
+  'gov.uk',
+  'me.uk',
+  'com.au',
+  'net.au',
+  'org.au',
+  'edu.au',
+  'gov.au',
+  'co.nz',
+  'co.jp',
+  'ne.jp',
+  'or.jp',
+  'co.kr',
+  'com.br',
+  'com.mx',
+  'com.cn',
+  'com.tw',
+  'com.hk',
+  'com.sg',
+  'co.in',
+  'co.za',
+  'co.il',
+  'com.tr',
+  'com.ar',
+  'com.pl',
+  'co.id',
+  'com.my',
+  'com.ph',
+  'com.vn',
+  'com.ua',
+])
 const LIGHTHOUSE_INSPECTOR_ISSUES = new Set([
   'MixedContentIssue',
   'CookieIssue',
@@ -186,23 +229,64 @@ const DOM_INSPECT_EXPRESSION = `(() => {
     if (r.left >= vw + 4) return true;
     return false;
   };
-  const isHiddenChain = (el) => {
-    let cur = el;
-    let op = 1;
-    while (cur && cur.nodeType === 1) {
-      const cs = getComputedStyle(cur);
-      if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return { hidden: true, opacity: 0 };
-      if (cur.getAttribute('aria-hidden') === 'true') return { hidden: true, opacity: 0 };
-      const o = parseFloat(cs.opacity);
-      if (!Number.isNaN(o)) op *= o;
-      if (op <= 0.01) return { hidden: true, opacity: 0 };
-      if ((cs.overflow === 'hidden' || cs.overflow === 'clip') && cur !== el) {
-        const cr = cur.getBoundingClientRect();
-        if (cr.width <= 1 && cr.height <= 1) return { hidden: true, opacity: 0 };
-      }
-      cur = cur.parentElement;
+  const csCache = new Map();
+  const getCS = (el) => {
+    let cs = csCache.get(el);
+    if (!cs) {
+      cs = getComputedStyle(el);
+      csCache.set(el, cs);
     }
-    return { hidden: false, opacity: op };
+    return cs;
+  };
+  const clipHiddenCache = new Map();
+  const isClipHiddenAncestor = (el) => {
+    let res = clipHiddenCache.get(el);
+    if (res !== undefined) return res;
+    const cs = getCS(el);
+    if (cs.overflow === 'hidden' || cs.overflow === 'clip') {
+      const cr = el.getBoundingClientRect();
+      res = cr.width <= 1 && cr.height <= 1;
+    } else {
+      res = false;
+    }
+    clipHiddenCache.set(el, res);
+    return res;
+  };
+  const hiddenCache = new Map();
+  const HIDDEN_RES = { hidden: true, opacity: 0 };
+  const isHiddenChain = (el) => {
+    const cached = hiddenCache.get(el);
+    if (cached) return cached;
+    const cs = getCS(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse' || el.getAttribute('aria-hidden') === 'true') {
+      hiddenCache.set(el, HIDDEN_RES);
+      return HIDDEN_RES;
+    }
+    const o = parseFloat(cs.opacity);
+    const selfOp = Number.isNaN(o) ? 1 : o;
+    if (selfOp <= 0.01) {
+      hiddenCache.set(el, HIDDEN_RES);
+      return HIDDEN_RES;
+    }
+    const parent = el.parentElement;
+    if (!parent || parent.nodeType !== 1) {
+      const res = { hidden: false, opacity: selfOp };
+      hiddenCache.set(el, res);
+      return res;
+    }
+    if (isClipHiddenAncestor(parent)) {
+      hiddenCache.set(el, HIDDEN_RES);
+      return HIDDEN_RES;
+    }
+    const parentRes = isHiddenChain(parent);
+    if (parentRes.hidden) {
+      hiddenCache.set(el, HIDDEN_RES);
+      return HIDDEN_RES;
+    }
+    const op = parentRes.opacity * selfOp;
+    const res = op <= 0.01 ? HIDDEN_RES : { hidden: false, opacity: op };
+    hiddenCache.set(el, res);
+    return res;
   };
 
   // 1. Blink-exact WCAG 2.5.8 target-size
@@ -216,14 +300,14 @@ const DOM_INSPECT_EXPRESSION = `(() => {
       if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
       const r = el.getBoundingClientRect();
       if (r.width <= 0 || r.height <= 0) continue;
-      const cs = getComputedStyle(el);
+      const cs = getCS(el);
       if (isVisuallyHidden(el, cs, r)) continue;
       if (isHiddenChain(el).hidden) continue;
       // Inline link in prose exemption (WCAG 2.5.8 / axe-core)
       let inlineExempt = false;
       if (cs.display === 'inline') {
         let blk = el.parentElement;
-        while (blk && getComputedStyle(blk).display === 'inline') blk = blk.parentElement;
+        while (blk && getCS(blk).display === 'inline') blk = blk.parentElement;
         if (blk) {
           let nonLinkText = false;
           for (const n of blk.childNodes) {
@@ -238,6 +322,13 @@ const DOM_INSPECT_EXPRESSION = `(() => {
       targets.push({ el, r, inlineExempt });
     }
     tsApplicable = targets.some(t => !t.inlineExempt);
+    targets.sort((a, b) => a.r.top - b.r.top);
+    const maxBottom = new Array(targets.length);
+    let runningMaxBottom = -Infinity;
+    for (let i = 0; i < targets.length; i++) {
+      if (targets[i].r.bottom > runningMaxBottom) runningMaxBottom = targets[i].r.bottom;
+      maxBottom[i] = runningMaxBottom;
+    }
     for (let i = 0; i < targets.length; i++) {
       const a = targets[i];
       if (a.inlineExempt) continue;
@@ -245,16 +336,26 @@ const DOM_INSPECT_EXPRESSION = `(() => {
       const cx = (a.r.left + a.r.right) / 2;
       const cy = (a.r.top + a.r.bottom) / 2;
       let underspaced = false;
-      for (let j = 0; j < targets.length; j++) {
-        if (i === j) continue;
+      for (let j = i + 1; j < targets.length; j++) {
         const b = targets[j];
-        if (a.el.contains(b.el) || b.el.contains(a.el)) continue;
-        // Distance from center (cx, cy) to rect b; if < 12px (24px circle) -> fails spacing
+        if (b.r.top - cy >= 12) break;
         const dx = Math.max(b.r.left - cx, 0, cx - b.r.right);
         const dy = Math.max(b.r.top - cy, 0, cy - b.r.bottom);
-        if (dx * dx + dy * dy < 144 - 0.5) {
+        if (dx * dx + dy * dy < 143.5 && !a.el.contains(b.el) && !b.el.contains(a.el)) {
           underspaced = true;
           break;
+        }
+      }
+      if (!underspaced) {
+        for (let j = i - 1; j >= 0; j--) {
+          if (cy - maxBottom[j] >= 12) break;
+          const b = targets[j];
+          const dx = Math.max(b.r.left - cx, 0, cx - b.r.right);
+          const dy = Math.max(b.r.top - cy, 0, cy - b.r.bottom);
+          if (dx * dx + dy * dy < 143.5 && !a.el.contains(b.el) && !b.el.contains(a.el)) {
+            underspaced = true;
+            break;
+          }
         }
       }
       if (underspaced) tsFailures++;
@@ -270,19 +371,37 @@ const DOM_INSPECT_EXPRESSION = `(() => {
       const mr = m.getBoundingClientRect();
       if (mr.width >= 24 && mr.height >= 24) mediaRects.push({ el: m, r: mr });
     }
-    const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'CANVAS', 'VIDEO', 'AUDIO', 'OPTION', 'IFRAME', 'OBJECT']);
+    const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'CANVAS', 'VIDEO', 'AUDIO', 'OPTION', 'IFRAME', 'OBJECT', 'SELECT']);
     const checkedEls = new Set();
-    const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+    const ccRoot = document.body || document.documentElement;
+    const walker = document.createTreeWalker(
+      ccRoot,
+      NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+      {
+        acceptNode(n) {
+          if (n.nodeType === 1) {
+            if (
+              skipTags.has(n.tagName)
+              || n.getAttribute('aria-hidden') === 'true'
+              || n.hasAttribute('disabled')
+              || n.getAttribute('aria-disabled') === 'true'
+            ) {
+              return NodeFilter.FILTER_REJECT;
+            }
+            return NodeFilter.FILTER_SKIP;
+          }
+          return n.nodeValue && n.nodeValue.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+        },
+      },
+    );
     let node;
     while ((node = walker.nextNode()) && checkedEls.size < 400) {
-      if (!node.nodeValue || !node.nodeValue.trim()) continue;
       const el = node.parentElement;
       if (!el || checkedEls.has(el) || skipTags.has(el.tagName)) continue;
-      if (el.closest('svg,noscript,template,select,[aria-hidden="true"],[disabled],[aria-disabled="true"]')) continue;
       checkedEls.add(el);
       const r = el.getBoundingClientRect();
       if (r.width < 1 || r.height < 1) continue;
-      const cs = getComputedStyle(el);
+      const cs = getCS(el);
       if (isVisuallyHidden(el, cs, r)) continue;
       const hc = isHiddenChain(el);
       if (hc.hidden) continue;
@@ -299,7 +418,7 @@ const DOM_INSPECT_EXPRESSION = `(() => {
       let cur = el;
       let opaque = false;
       while (cur && cur.nodeType === 1) {
-        const ccs = cur === el ? cs : getComputedStyle(cur);
+        const ccs = getCS(cur);
         if (ccs.mixBlendMode && ccs.mixBlendMode !== 'normal') { incomplete = true; break; }
         if (ccs.backdropFilter && ccs.backdropFilter !== 'none') { incomplete = true; break; }
         if (ccs.filter && ccs.filter !== 'none') { incomplete = true; break; }
@@ -319,8 +438,8 @@ const DOM_INSPECT_EXPRESSION = `(() => {
       if (!opaque || bgLayers.length === 0) {
         let overlapsMedia = false;
         for (const mr of mediaRects) {
-          if (mr.el.contains(el) || el.contains(mr.el)) continue;
           if (r.left < mr.r.right && r.right > mr.r.left && r.top < mr.r.bottom && r.bottom > mr.r.top) {
+            if (mr.el.contains(el) || el.contains(mr.el)) continue;
             overlapsMedia = true;
             break;
           }
@@ -341,9 +460,10 @@ const DOM_INSPECT_EXPRESSION = `(() => {
     }
   } catch {}
 
-  // 3. Lighthouse-exact image-aspect-ratio & image-size-responsive
+  // 3. Lighthouse-exact image-aspect-ratio & image-size-responsive (+ natural dimensions map)
   let iarFailures = 0;
   let isrFailures = 0;
+  const images = {};
   try {
     const dpr = window.devicePixelRatio || 1;
     const vw = window.innerWidth || 412;
@@ -354,11 +474,13 @@ const DOM_INSPECT_EXPRESSION = `(() => {
       const nw = img.naturalWidth, nh = img.naturalHeight;
       if (!nw || !nh) continue;
       const src = img.currentSrc || img.src || '';
+      if (src && !src.startsWith('data:') && !images[src]) images[src] = [nw, nh];
+      if (img.src && img.src !== src && !img.src.startsWith('data:') && !images[img.src]) images[img.src] = [nw, nh];
       if (/\\.svg(?:[?#]|$)/i.test(src) || src.startsWith('data:image/svg')) continue;
       const r = img.getBoundingClientRect();
       const dw = r.width, dh = r.height;
       if (dw <= 1 || dh <= 1) continue;
-      const cs = getComputedStyle(img);
+      const cs = getCS(img);
       if (cs.objectFit !== 'fill') continue;
 
       // image-aspect-ratio (LH THRESHOLD_PX = 2, naturalWidth/Height > 5)
@@ -388,7 +510,7 @@ const DOM_INSPECT_EXPRESSION = `(() => {
     }
   } catch {}
 
-  return JSON.stringify({
+  return {
     html,
     finalUrl: location.href,
     metrics: window.__riplhCdp || {},
@@ -397,8 +519,9 @@ const DOM_INSPECT_EXPRESSION = `(() => {
       colorContrast: { applicable: ccApplicable, failures: ccFailures },
       imageAspectRatio: { failures: iarFailures },
       imageSizeResponsive: { failures: isrFailures },
+      images,
     },
-  });
+  };
 })()`
 
 function fnv1a64Hex(input: string): string {
@@ -413,6 +536,8 @@ function fnv1a64Hex(input: string): string {
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
+  if (typeof Buffer !== 'undefined')
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64')
   let binary = ''
   const chunk = 0x8000
   for (let i = 0; i < bytes.length; i += chunk) {
@@ -422,6 +547,10 @@ function bytesToBase64(bytes: Uint8Array): string {
 }
 
 function base64ToBytes(b64: string): Uint8Array {
+  if (typeof Buffer !== 'undefined') {
+    const buf = Buffer.from(b64, 'base64')
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+  }
   const binary = atob(b64)
   const out = new Uint8Array(binary.length)
   for (let i = 0; i < binary.length; i++)
@@ -431,6 +560,28 @@ function base64ToBytes(b64: string): Uint8Array {
 
 const textEncoder = new TextEncoder()
 const textDecoder = new TextDecoder('utf-8', { fatal: false })
+
+function getRegistrableDomain(urlOrHost: string): string {
+  let host = urlOrHost
+  if (host.includes('://')) {
+    try {
+      host = new URL(host).hostname
+    }
+    catch {
+      return ''
+    }
+  }
+  host = host.toLowerCase().replace(/\.$/, '')
+  if (!host || host === 'localhost' || /^\d+(?:\.\d+){3}$/.test(host) || host.includes(':'))
+    return host
+  const parts = host.split('.')
+  if (parts.length <= 2)
+    return host
+  const lastTwo = `${parts[parts.length - 2]}.${parts[parts.length - 1]}`
+  if (MULTI_PART_TLDS.has(lastTwo) && parts.length >= 3)
+    return `${parts[parts.length - 3]}.${lastTwo}`
+  return lastTwo
+}
 
 function normalizeScriptUrl(url: string): string {
   try {
@@ -442,30 +593,85 @@ function normalizeScriptUrl(url: string): string {
   }
 }
 
+function isCommentOnlyScript(body: string): boolean {
+  let i = 0
+  const n = body.length
+  while (i < n) {
+    const ch = body.charCodeAt(i)
+    if (ch === 32 || ch === 9 || ch === 10 || ch === 13) {
+      i++
+      continue
+    }
+    if (ch === 47 && i + 1 < n) {
+      const next = body.charCodeAt(i + 1)
+      if (next === 47) {
+        const nl = body.indexOf('\n', i + 2)
+        i = nl === -1 ? n : nl + 1
+        continue
+      }
+      if (next === 42) {
+        const end = body.indexOf('*/', i + 2)
+        if (end === -1)
+          return true
+        i = end + 2
+        continue
+      }
+    }
+    if (ch === 60 && body.startsWith('<!--', i)) {
+      const end = body.indexOf('-->', i + 4)
+      if (end === -1)
+        return true
+      i = end + 3
+      continue
+    }
+    return false
+  }
+  return true
+}
+
+function normalizeInlineScript(code: string): string {
+  const normalized = code.replace(INLINE_TOKEN_RE, (tok) => {
+    const first = tok.charCodeAt(0)
+    if (first === 34 || first === 39 || first === 96)
+      return KEEP_STRING_RE.test(tok) ? tok : '""'
+    return '0'
+  })
+  return normalized.replace(/\s+/g, ' ').trim()
+}
+
+function fingerprintFromProfile(origin: string, profile: BundleScriptProfile): string {
+  const externalScripts = [...profile.firstPartyScripts, ...profile.thirdPartyScripts].sort()
+  return fnv1a64Hex(JSON.stringify({ origin, externalScripts, inlineHashes: profile.inlineHashes }))
+}
+
 /**
- * Computes a deterministic JS bundle fingerprint for a page from its `<script src>` entries
- * and executable inline scripts (excluding JSON/hydration state blobs and per-page modulepreload hints).
+ * Extracts a normalized script bundle profile (first-party scripts, third-party scripts,
+ * and structurally normalized executable inline script hashes) for exact and fuzzy deduplication.
  */
-export function computeJsFingerprint(
+export function extractBundleProfile(
   url: string,
   html: string,
   manifest: SubresourceManifest,
-): string {
-  let origin = ''
-  try {
-    origin = new URL(url).origin
-  }
-  catch {}
-
-  const externalSet = new Set<string>()
+): BundleScriptProfile {
+  const pageDomain = getRegistrableDomain(url)
+  const fpSet = new Set<string>()
+  const tpSet = new Set<string>()
   for (const src of manifest.scriptUrls) {
     if (IGNORED_FINGERPRINT_SCRIPT_RE.test(src))
       continue
-    externalSet.add(normalizeScriptUrl(src))
+    const norm = normalizeScriptUrl(src)
+    const srcDomain = getRegistrableDomain(norm)
+    if (!pageDomain || !srcDomain || srcDomain === pageDomain)
+      fpSet.add(norm)
+    else
+      tpSet.add(norm)
   }
-  const externalScripts = [...externalSet].sort()
+  const firstPartyScripts = [...fpSet].sort()
+  const thirdPartyScripts = [...tpSet].sort()
 
-  const inlineHashes: string[] = []
+  const inlineHashSet = new Set<string>()
+  const inlineDetails: Record<string, { bytes: number, risky: boolean }> = {}
+  let inlineBytes = 0
   INLINE_SCRIPT_RE.lastIndex = 0
   let match = INLINE_SCRIPT_RE.exec(html)
   while (match !== null) {
@@ -478,13 +684,183 @@ export function computeJsFingerprint(
     const mime = typeMatch ? typeMatch[1]!.toLowerCase() : ''
     if (mime && mime !== 'text/javascript' && mime !== 'application/javascript' && mime !== 'module')
       continue
-    if (HYDRATION_DATA_RE.test(body.slice(0, 140)))
+    if (isCommentOnlyScript(body))
       continue
-    inlineHashes.push(fnv1a64Hex(body))
+    if (HYDRATION_DATA_RE.test(body.slice(0, 512)))
+      continue
+    const normalized = normalizeInlineScript(body)
+    const hash = fnv1a64Hex(normalized)
+    if (!inlineHashSet.has(hash)) {
+      inlineHashSet.add(hash)
+      const bytes = body.length
+      inlineBytes += bytes
+      inlineDetails[hash] = { bytes, risky: RISKY_INLINE_RE.test(body) }
+    }
   }
-  inlineHashes.sort()
+  const inlineHashes = [...inlineHashSet].sort()
 
-  return fnv1a64Hex(JSON.stringify({ origin, externalScripts, inlineHashes }))
+  return {
+    firstPartyScripts,
+    thirdPartyScripts,
+    inlineHashes,
+    inlineBytes,
+    inlineDetails,
+  }
+}
+
+export interface MatchBundleVerdictOptions {
+  elementCount?: number
+  domRatioThreshold?: number
+}
+
+/**
+ * Matches a page's `BundleScriptProfile` against an origin pool of cached Layer 2 verdicts
+ * using strict third-party parity, bounded first-party chunk Jaccard overlap, tiny non-risky
+ * inline tolerance, and DOM element ratio safety.
+ */
+export function matchBundleVerdict(
+  profile: BundleScriptProfile,
+  candidates: BundleBrowserVerdict[],
+  options: MatchBundleVerdictOptions = {},
+): BundleBrowserVerdict | undefined {
+  const threshold = options.domRatioThreshold ?? DEFAULT_DOM_RATIO_THRESHOLD
+  const pageFp = new Set(profile.firstPartyScripts)
+  const pageTp = profile.thirdPartyScripts
+  const pageInlines = new Set(profile.inlineHashes)
+
+  let best: { verdict: BundleBrowserVerdict, jaccard: number, ratio: number } | undefined
+
+  for (const cand of candidates) {
+    const cp = cand.profile
+    if (!cp)
+      continue
+
+    // 1. 100% third-party parity
+    if (cp.thirdPartyScripts.length !== pageTp.length)
+      continue
+    let tpSame = true
+    for (let i = 0; i < pageTp.length; i++) {
+      if (cp.thirdPartyScripts[i] !== pageTp[i]) {
+        tpSame = false
+        break
+      }
+    }
+    if (!tpSame)
+      continue
+
+    // 2. First-party overlap + bounded additions
+    const candFp = new Set(cp.firstPartyScripts)
+    let shared = 0
+    let newCount = 0
+    let allDiffAreFrameworkChunks = true
+    for (const s of pageFp) {
+      if (candFp.has(s)) {
+        shared++
+      }
+      else {
+        newCount++
+        if (!FRAMEWORK_CHUNK_PATH_RE.test(s))
+          allDiffAreFrameworkChunks = false
+      }
+    }
+    let removedCount = 0
+    for (const s of candFp) {
+      if (!pageFp.has(s)) {
+        removedCount++
+        if (!FRAMEWORK_CHUNK_PATH_RE.test(s))
+          allDiffAreFrameworkChunks = false
+      }
+    }
+
+    const union = shared + newCount + removedCount
+    const exactFp = newCount === 0 && removedCount === 0
+    let jaccard = union === 0 ? 1 : shared / union
+
+    if (!exactFp) {
+      const minJaccard = allDiffAreFrameworkChunks ? 0.60 : 0.65
+      if (shared < 2 || jaccard < minJaccard)
+        continue
+      if (newCount > 6 || newCount > 0.35 * Math.max(1, pageFp.size))
+        continue
+    }
+
+    // 3. Tiny inline tolerance
+    const candInlines = new Set(cp.inlineHashes)
+    let inlinesDiffer = false
+    let diffBytes = 0
+    let hasRiskyInline = false
+    for (const h of pageInlines) {
+      if (!candInlines.has(h)) {
+        inlinesDiffer = true
+        const detail = profile.inlineDetails?.[h]
+        if (detail) {
+          diffBytes += detail.bytes
+          if (detail.risky)
+            hasRiskyInline = true
+        }
+        else {
+          diffBytes += profile.inlineBytes
+        }
+      }
+    }
+    for (const h of candInlines) {
+      if (!pageInlines.has(h)) {
+        inlinesDiffer = true
+        const detail = cp.inlineDetails?.[h]
+        if (detail) {
+          diffBytes += detail.bytes
+          if (detail.risky)
+            hasRiskyInline = true
+        }
+        else {
+          diffBytes += cp.inlineBytes
+        }
+      }
+    }
+    if (inlinesDiffer && (hasRiskyInline || diffBytes > 4096))
+      continue
+
+    // 4. DOM ratio check (when page elementCount is known)
+    let ratio = 1
+    if (options.elementCount !== undefined) {
+      const pageEls = Math.max(1, options.elementCount)
+      const refEls = Math.max(1, cand.elementCount)
+      ratio = Math.max(pageEls / refEls, refEls / pageEls)
+      const lowTbtSafe = cand.tbtMs !== null && cand.tbtMs < 50
+      if (ratio > threshold && !lowTbtSafe)
+        continue
+    }
+
+    if (inlinesDiffer)
+      jaccard -= 0.0001
+
+    if (
+      !best
+      || jaccard > best.jaccard
+      || (jaccard === best.jaccard && ratio < best.ratio)
+    ) {
+      best = { verdict: cand, jaccard, ratio }
+    }
+  }
+
+  return best?.verdict
+}
+
+/**
+ * Computes a deterministic JS bundle fingerprint for a page from its `<script src>` entries
+ * and structurally normalized executable inline scripts (excluding JSON/hydration state blobs).
+ */
+export function computeJsFingerprint(
+  url: string,
+  html: string,
+  manifest: SubresourceManifest,
+): string {
+  let origin = ''
+  try {
+    origin = new URL(url).origin
+  }
+  catch {}
+  return fingerprintFromProfile(origin, extractBundleProfile(url, html, manifest))
 }
 
 export function logNormalScore(val: number, p10: number, med: number): number {
@@ -572,22 +948,41 @@ export function createWebSocketCdpTransport(
   })
 
   return {
-    async send(method, params = {}, sessionId) {
+    async send(method, params = {}, sessionId, sendOptions?: CdpSendOptions) {
+      if (sendOptions?.signal?.aborted)
+        throw sendOptions.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
       await ready
+      if (sendOptions?.signal?.aborted)
+        throw sendOptions.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
       const id = nextId++
       const payload = sessionId ? { id, method, params, sessionId } : { id, method, params }
+      const effectiveTimeout = sendOptions?.timeoutMs ?? cmdTimeout
       return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          if (pending.delete(id))
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const onAbort = () => {
+          if (pending.delete(id)) {
+            clearTimeout(timer)
+            reject(sendOptions?.signal?.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
+          }
+        }
+        const cleanup = () => {
+          clearTimeout(timer)
+          sendOptions?.signal?.removeEventListener('abort', onAbort)
+        }
+        timer = setTimeout(() => {
+          if (pending.delete(id)) {
+            cleanup()
             reject(new Error(`CDP command timed out: ${method}`))
-        }, cmdTimeout)
+          }
+        }, effectiveTimeout)
+        sendOptions?.signal?.addEventListener('abort', onAbort, { once: true })
         pending.set(id, {
           resolve: (v) => {
-            clearTimeout(timer)
+            cleanup()
             resolve(v)
           },
           reject: (e) => {
-            clearTimeout(timer)
+            cleanup()
             reject(e)
           },
         })
@@ -904,6 +1299,95 @@ export function applyBundleVerdict(
   return output
 }
 
+function createAbortError(signal?: AbortSignal): unknown {
+  return signal?.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+}
+
+function delayWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted)
+    return Promise.reject(createAbortError(signal))
+  return new Promise((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(createAbortError(signal))
+    }
+    timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+async function raceWithTimeoutAndSignal<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  signal?: AbortSignal,
+  timeoutMessage = 'Operation timed out',
+): Promise<T> {
+  if (signal?.aborted)
+    throw createAbortError(signal)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let onAbort: (() => void) | undefined
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        onAbort = () => reject(createAbortError(signal))
+        timer = setTimeout(() => reject(new Error(timeoutMessage)), timeoutMs)
+        signal?.addEventListener('abort', onAbort, { once: true })
+      }),
+    ])
+  }
+  finally {
+    if (timer)
+      clearTimeout(timer)
+    if (onAbort)
+      signal?.removeEventListener('abort', onAbort)
+  }
+}
+
+function escapeCdpUrlPattern(url: string): string {
+  return url.replace(/[\\*?]/g, '\\$&')
+}
+
+function inferImageFormat(
+  contentType: string | null | undefined,
+  url: string,
+): 'png' | 'jpeg' | 'gif' | 'webp' | 'avif' | 'svg' | undefined {
+  const ct = contentType?.toLowerCase() ?? ''
+  if (ct.includes('avif'))
+    return 'avif'
+  if (ct.includes('webp'))
+    return 'webp'
+  if (ct.includes('png'))
+    return 'png'
+  if (ct.includes('jpeg') || ct.includes('jpg'))
+    return 'jpeg'
+  if (ct.includes('gif'))
+    return 'gif'
+  if (ct.includes('svg'))
+    return 'svg'
+  try {
+    const pathname = new URL(url).pathname.toLowerCase()
+    if (pathname.endsWith('.avif'))
+      return 'avif'
+    if (pathname.endsWith('.webp'))
+      return 'webp'
+    if (pathname.endsWith('.png'))
+      return 'png'
+    if (pathname.endsWith('.jpg') || pathname.endsWith('.jpeg'))
+      return 'jpeg'
+    if (pathname.endsWith('.gif'))
+      return 'gif'
+    if (pathname.endsWith('.svg'))
+      return 'svg'
+  }
+  catch {}
+  return undefined
+}
+
 export interface BrowserGapRunParams {
   cdp: CdpSessionTransport
   url: string
@@ -911,6 +1395,8 @@ export interface BrowserGapRunParams {
   options: AuditOptions
   crux: CruxFieldData | null
   staticJsFingerprint?: string
+  staticProfile?: BundleScriptProfile
+  signal?: AbortSignal
   browserOptions: BrowserAuditOptions
   defaultMobileCpuRate: number
   fetchSiteFile: (origin: string, path: string) => Promise<FetchedResource>
@@ -921,22 +1407,29 @@ export interface BrowserGapRunParams {
 }
 
 export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<FullAuditOutput> {
-  const { cdp, url, cache, options, crux, staticJsFingerprint, browserOptions, defaultMobileCpuRate, fetchSiteFile, audit, analyzeAsset, extractSubresourceManifest, onDocument } = params
+  const { cdp, url, cache, options, crux, staticJsFingerprint, staticProfile, signal, browserOptions, defaultMobileCpuRate, fetchSiteFile, audit, analyzeAsset, extractSubresourceManifest, onDocument } = params
+  if (signal?.aborted)
+    throw createAbortError(signal)
+
   const isDesktop = options.formFactor === 'desktop'
   const cpuRate = browserOptions.cpuThrottleRate ?? (isDesktop ? 1 : defaultMobileCpuRate)
   const quietMs = browserOptions.quietMs ?? DEFAULT_QUIET_MS
   const navTimeoutMs = browserOptions.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const maxCachedBodyBytes = browserOptions.maxCachedBodyBytes ?? DEFAULT_MAX_CACHED_BODY_BYTES
 
-  const { browserContextId } = await cdp.send('Target.createBrowserContext', { disposeOnDetach: true })
-  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', browserContextId })
-  const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true })
-
   const origin0 = new URL(url).origin
   const siteFilesPromise = Promise.all([
     fetchSiteFile(origin0, '/robots.txt'),
     fetchSiteFile(origin0, '/llms.txt'),
   ])
+
+  const cachedUrlListPromise = cache.getHttpResponse && cache.listHttpResponseUrls
+    ? Promise.resolve(cache.listHttpResponseUrls()).then(iter => [...iter]).catch(() => undefined)
+    : Promise.resolve(undefined)
+
+  const { browserContextId } = await cdp.send('Target.createBrowserContext', { disposeOnDetach: true }, undefined, { signal })
+  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', browserContextId }, undefined, { signal })
+  const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true }, undefined, { signal })
 
   const consoleErrors: string[] = []
   const deprecations: string[] = []
@@ -952,11 +1445,24 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
   let lastNetActivityMs = Date.now()
   let cdpCacheHits = 0
   let cdpCacheMisses = 0
+  let sessionClosed = false
 
+  let loadFired = false
+  let dclAt: number | null = null
   let loadResolve!: () => void
   const loadDone = new Promise<void>((r) => {
     loadResolve = r
   })
+
+  const countCriticalInflight = (): number => {
+    let count = 0
+    for (const id of inflightIds) {
+      const t = reqMeta.get(id)?.type
+      if (!t || CRITICAL_INFLIGHT_TYPES.has(t))
+        count++
+    }
+    return count
+  }
 
   const bindDiagnosticListeners = (sid: string): void => {
     cdp.on('Runtime.exceptionThrown', (ev) => {
@@ -1008,35 +1514,51 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       cdp.send('Audits.enable', {}, childSid).catch(() => {}),
       cdp.send('Log.enable', {}, childSid).catch(() => {}),
       cdp.send('Runtime.enable', {}, childSid).catch(() => {}),
-      cdp.send('Network.enable', {}, childSid).catch(() => {}),
       cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, childSid).catch(() => {}),
     ])
   }
 
   try {
-    const setupCalls: Array<Promise<any>> = [
-      cdp.send('Page.enable', {}, sessionId),
-      cdp.send('Network.enable', {}, sessionId),
-      cdp.send('Runtime.enable', {}, sessionId),
-      cdp.send('Log.enable', {}, sessionId),
-      cdp.send('Audits.enable', {}, sessionId),
-      cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, sessionId).catch(() => {}),
-      cdp.send('Emulation.setDeviceMetricsOverride', isDesktop
-        ? { width: 1350, height: 940, deviceScaleFactor: 1, mobile: false }
-        : { width: 412, height: 823, deviceScaleFactor: 1.75, mobile: true }, sessionId),
-      cdp.send('Emulation.setUserAgentOverride', { userAgent: isDesktop ? DESKTOP_UA : MOBILE_UA }, sessionId),
-      cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: OBSERVER_SCRIPT }, sessionId),
-      cdp.send('Fetch.enable', {
-        patterns: [
+    const cachedUrls = await cachedUrlListPromise
+    let fetchPatterns: Array<{ urlPattern?: string, resourceType?: string, requestStage: 'Request' }> | undefined
+    if (cache.getHttpResponse) {
+      if (cachedUrls !== undefined) {
+        if (cachedUrls.length > 0 && cachedUrls.length <= 100) {
+          fetchPatterns = cachedUrls.map(u => ({ urlPattern: escapeCdpUrlPattern(u), requestStage: 'Request' }))
+        }
+        else if (cachedUrls.length > 100) {
+          fetchPatterns = [
+            { resourceType: 'Stylesheet', requestStage: 'Request' },
+            { resourceType: 'Script', requestStage: 'Request' },
+          ]
+        }
+      }
+      else {
+        fetchPatterns = [
           { resourceType: 'Stylesheet', requestStage: 'Request' },
           { resourceType: 'Script', requestStage: 'Request' },
-          { resourceType: 'Font', requestStage: 'Request' },
-          { resourceType: 'Image', requestStage: 'Request' },
-        ],
-      }, sessionId),
+        ]
+      }
+    }
+
+    const setupCalls: Array<Promise<any>> = [
+      cdp.send('Page.enable', {}, sessionId, { signal }),
+      cdp.send('Network.enable', {}, sessionId, { signal }),
+      cdp.send('Runtime.enable', {}, sessionId, { signal }),
+      cdp.send('Log.enable', {}, sessionId, { signal }),
+      cdp.send('Audits.enable', {}, sessionId, { signal }),
+      cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, sessionId, { signal }).catch(() => {}),
+      cdp.send('Emulation.setDeviceMetricsOverride', isDesktop
+        ? { width: 1350, height: 940, deviceScaleFactor: 1, mobile: false }
+        : { width: 412, height: 823, deviceScaleFactor: 1.75, mobile: true }, sessionId, { signal }),
+      cdp.send('Emulation.setUserAgentOverride', { userAgent: isDesktop ? DESKTOP_UA : MOBILE_UA }, sessionId, { signal }),
+      cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: OBSERVER_SCRIPT }, sessionId, { signal }),
     ]
+    if (fetchPatterns) {
+      setupCalls.push(cdp.send('Fetch.enable', { patterns: fetchPatterns }, sessionId, { signal }))
+    }
     if (cpuRate > 1)
-      setupCalls.push(cdp.send('Emulation.setCPUThrottlingRate', { rate: cpuRate }, sessionId))
+      setupCalls.push(cdp.send('Emulation.setCPUThrottlingRate', { rate: cpuRate }, sessionId, { signal }))
     await Promise.all(setupCalls)
 
     cdp.on('Target.attachedToTarget', (ev) => {
@@ -1044,36 +1566,47 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
         attachChildSession(String(ev.sessionId))
     }, sessionId)
 
-    cdp.on('Fetch.requestPaused', async (ev) => {
-      const reqUrl = String(ev.request?.url ?? '')
-      if (ev.request?.method === 'GET' && cache.getHttpResponse) {
-        const cached = await cache.getHttpResponse(reqUrl)
-        if (cached) {
-          cdpCacheHits++
-          try {
-            await cdp.send('Fetch.fulfillRequest', {
-              requestId: ev.requestId,
-              responseCode: cached.status,
-              responseHeaders: cached.responseHeaders,
-              body: cached.bodyBase64,
-            }, sessionId)
+    if (fetchPatterns) {
+      cdp.on('Fetch.requestPaused', async (ev) => {
+        if (sessionClosed || signal?.aborted)
+          return
+        const reqUrl = String(ev.request?.url ?? '')
+        if (ev.request?.method === 'GET' && cache.getHttpResponse) {
+          const cached = await cache.getHttpResponse(reqUrl)
+          if (sessionClosed || signal?.aborted)
             return
+          if (cached) {
+            cdpCacheHits++
+            try {
+              await cdp.send('Fetch.fulfillRequest', {
+                requestId: ev.requestId,
+                responseCode: cached.status,
+                responseHeaders: cached.responseHeaders,
+                body: cached.bodyBase64,
+              }, sessionId)
+              return
+            }
+            catch {}
           }
-          catch {}
         }
-      }
-      cdpCacheMisses++
-      try {
-        await cdp.send('Fetch.continueRequest', { requestId: ev.requestId }, sessionId)
-      }
-      catch {}
-    }, sessionId)
+        if (sessionClosed || signal?.aborted)
+          return
+        cdpCacheMisses++
+        try {
+          await cdp.send('Fetch.continueRequest', { requestId: ev.requestId }, sessionId)
+        }
+        catch {}
+      }, sessionId)
+    }
 
     bindDiagnosticListeners(sessionId)
 
     cdp.on('Network.requestWillBeSent', (ev) => {
-      lastNetActivityMs = Date.now()
-      inflightIds.add(ev.requestId)
+      const reqType = String(ev.type ?? '')
+      if (!IGNORED_SETTLE_TYPES.has(reqType)) {
+        lastNetActivityMs = Date.now()
+        inflightIds.add(ev.requestId)
+      }
       if (ev.type === 'Document') {
         if (ev.redirectResponse?.url)
           redirectChain.push(String(ev.redirectResponse.url))
@@ -1095,8 +1628,10 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
     }, sessionId)
 
     cdp.on('Network.responseReceived', (ev) => {
-      lastNetActivityMs = Date.now()
       const meta: CdpReqRecord = reqMeta.get(ev.requestId) || { requestId: ev.requestId, url: ev.response?.url, type: ev.type }
+      const reqType = String(ev.type ?? meta.type ?? '')
+      if (!IGNORED_SETTLE_TYPES.has(reqType))
+        lastNetActivityMs = Date.now()
       const headers: Record<string, string> = {}
       for (const [k, v] of Object.entries(ev.response?.headers || {}))
         headers[k.toLowerCase()] = String(v)
@@ -1120,38 +1655,107 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
     }, sessionId)
 
     cdp.on('Network.loadingFinished', (ev) => {
-      lastNetActivityMs = Date.now()
       inflightIds.delete(ev.requestId)
       const meta = reqMeta.get(ev.requestId)
       if (!meta)
         return
+      if (!IGNORED_SETTLE_TYPES.has(String(meta.type ?? '')))
+        lastNetActivityMs = Date.now()
       meta.encodedDataLength = ev.encodedDataLength
       meta.endTs = typeof ev.timestamp === 'number' ? ev.timestamp : undefined
       finishedReqs.push({ ...meta })
     }, sessionId)
 
     cdp.on('Network.loadingFailed', (ev) => {
-      lastNetActivityMs = Date.now()
       inflightIds.delete(ev.requestId)
+      const meta = reqMeta.get(ev.requestId)
+      if (!IGNORED_SETTLE_TYPES.has(String(meta?.type ?? '')))
+        lastNetActivityMs = Date.now()
     }, sessionId)
 
-    cdp.on('Page.loadEventFired', () => loadResolve(), sessionId)
+    cdp.on('Page.domContentEventFired', () => {
+      if (dclAt === null)
+        dclAt = Date.now()
+    }, sessionId)
+
+    cdp.on('Page.loadEventFired', () => {
+      loadFired = true
+      loadResolve()
+    }, sessionId)
 
     const navStart = Date.now()
-    await cdp.send('Page.navigate', { url }, sessionId)
-    await Promise.race([loadDone, new Promise(r => setTimeout(r, navTimeoutMs))])
+    await cdp.send('Page.navigate', { url }, sessionId, { timeoutMs: navTimeoutMs, signal })
+
+    await new Promise<void>((resolve, reject) => {
+      let settled = false
+      let navTimer: ReturnType<typeof setTimeout> | undefined
+      let dclPoll: ReturnType<typeof setInterval> | undefined
+      let onAbort: (() => void) | undefined
+      const cleanup = () => {
+        clearTimeout(navTimer)
+        if (dclPoll)
+          clearInterval(dclPoll)
+        if (onAbort)
+          signal?.removeEventListener('abort', onAbort)
+      }
+      const done = () => {
+        if (settled)
+          return
+        settled = true
+        cleanup()
+        resolve()
+      }
+      onAbort = () => {
+        if (settled)
+          return
+        settled = true
+        cleanup()
+        reject(createAbortError(signal))
+      }
+      if (signal?.aborted) {
+        onAbort()
+        return
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
+      navTimer = setTimeout(done, navTimeoutMs)
+      dclPoll = setInterval(() => {
+        if (dclAt === null)
+          return
+        const now = Date.now()
+        const sinceDcl = now - dclAt
+        const idleFor = now - lastNetActivityMs
+        if (sinceDcl >= 6000 || (sinceDcl >= 1000 && idleFor >= 1000 && countCriticalInflight() <= 1))
+          done()
+      }, 100)
+      void loadDone.then(done)
+    })
+
+    if (!loadFired && !signal?.aborted)
+      await cdp.send('Page.stopLoading', {}, sessionId, { timeoutMs: 1000 }).catch(() => {})
 
     if (quietMs > 0) {
+      if (signal?.aborted)
+        throw createAbortError(signal)
       const settleStart = Date.now()
-      const maxSettleMs = Math.max(quietMs, DEFAULT_MAX_SETTLE_MS)
-      await Promise.race([
-        cdp.send('Runtime.evaluate', { expression: 'document.fonts ? document.fonts.ready : Promise.resolve()', awaitPromise: true }, sessionId).catch(() => {}),
-        new Promise(r => setTimeout(r, Math.min(500, maxSettleMs))),
-      ])
-      const docOrigin = mainDoc?.origin || origin0
-      const hasThirdPartyScript = finishedReqs.some(r => r.type === 'Script' && r.origin && r.origin !== docOrigin)
-      const minSettleMs = hasThirdPartyScript ? Math.min(1250, maxSettleMs) : 0
+      const hasCallerQuiet = browserOptions.quietMs !== undefined
+      const maxSettleMs = Math.max(quietMs, hasCallerQuiet ? Math.min(DEFAULT_MAX_SETTLE_MS, quietMs * 4) : DEFAULT_MAX_SETTLE_MS)
+      const fontsCapMs = Math.min(300, maxSettleMs)
+      await raceWithTimeoutAndSignal(
+        cdp.send('Runtime.evaluate', { expression: 'document.fonts ? document.fonts.ready : Promise.resolve()', awaitPromise: true }, sessionId, { timeoutMs: fontsCapMs, signal }).catch(() => {}),
+        fontsCapMs,
+        signal,
+      ).catch((err) => {
+        if (signal?.aborted)
+          throw err
+      })
+      const docDomain = getRegistrableDomain(mainDoc?.origin || origin0)
+      const hasThirdPartyScript = finishedReqs.some(r => r.type === 'Script' && r.origin && getRegistrableDomain(r.origin) !== docDomain)
+      const minSettleMs = hasThirdPartyScript
+        ? Math.min(600, maxSettleMs, hasCallerQuiet ? quietMs : 600)
+        : 0
       while (Date.now() - settleStart < maxSettleMs) {
+        if (signal?.aborted)
+          throw createAbortError(signal)
         const elapsed = Date.now() - settleStart
         const idleFor = Date.now() - lastNetActivityMs
         if (elapsed >= minSettleMs && inflightIds.size <= 2 && idleFor >= quietMs)
@@ -1159,61 +1763,89 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
         const remaining = maxSettleMs - elapsed
         if (remaining <= 0)
           break
-        await new Promise(r => setTimeout(r, Math.min(80, remaining)))
+        await delayWithSignal(Math.min(80, remaining), signal)
       }
     }
 
-    const evaluateDomInspect = async () => {
-      try {
-        const res = await cdp.send('Runtime.evaluate', {
-          expression: DOM_INSPECT_EXPRESSION,
-          returnByValue: true,
-        }, sessionId)
-        return JSON.parse(String(res.result?.value || '{}')) as {
-          html?: string
-          finalUrl?: string
-          metrics?: CdpMetricsSnapshot
-          dom?: {
-            targetSize?: { applicable: boolean, failures: number }
-            colorContrast?: { applicable: boolean, failures: number }
-            imageAspectRatio?: { failures: number }
-            imageSizeResponsive?: { failures: number }
-          }
-        }
+    if (signal?.aborted)
+      throw createAbortError(signal)
+
+    // Reset CPU throttle to 1 before DOM inspection so large DOMs run at full speed.
+    if (cpuRate > 1)
+      await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 }, sessionId, { timeoutMs: 2000, signal }).catch(() => {})
+
+    interface DomInspectPayload {
+      html?: string
+      finalUrl?: string
+      metrics?: CdpMetricsSnapshot
+      dom?: {
+        targetSize?: { applicable: boolean, failures: number }
+        colorContrast?: { applicable: boolean, failures: number }
+        imageAspectRatio?: { failures: number }
+        imageSizeResponsive?: { failures: number }
+        images?: Record<string, [number, number]>
       }
-      catch {
+    }
+
+    const evaluateDomInspect = async (): Promise<DomInspectPayload> => {
+      try {
+        const res = await raceWithTimeoutAndSignal(
+          cdp.send('Runtime.evaluate', {
+            expression: DOM_INSPECT_EXPRESSION,
+            returnByValue: true,
+          }, sessionId, { timeoutMs: 6000, signal }),
+          6000,
+          signal,
+          'DOM inspection timed out',
+        )
+        const val = res?.result?.value
+        if (typeof val === 'string')
+          return JSON.parse(val || '{}') as DomInspectPayload
+        if (val && typeof val === 'object')
+          return val as DomInspectPayload
+        return {}
+      }
+      catch (err) {
+        if (signal?.aborted)
+          throw err
         return {}
       }
     }
 
-    let inspected = await evaluateDomInspect()
-    if (typeof inspected.html !== 'string') {
-      await new Promise(r => setTimeout(r, 200))
-      inspected = await evaluateDomInspect()
-    }
+    const inspected = await evaluateDomInspect()
     let html = typeof inspected.html === 'string' ? inspected.html : ''
-    if (!html) {
+    if (!html && !signal?.aborted) {
       try {
-        const fallback = await cdp.send('Runtime.evaluate', {
-          expression: 'document.documentElement ? document.documentElement.outerHTML : ""',
-          returnByValue: true,
-        }, sessionId)
-        if (typeof fallback.result?.value === 'string')
+        const fallback = await raceWithTimeoutAndSignal(
+          cdp.send('Runtime.evaluate', {
+            expression: 'document.documentElement ? document.documentElement.outerHTML : ""',
+            returnByValue: true,
+          }, sessionId, { timeoutMs: 3000, signal }),
+          3000,
+          signal,
+          'Fallback outerHTML timed out',
+        )
+        if (typeof fallback?.result?.value === 'string')
           html = fallback.result.value
       }
-      catch {}
+      catch (err) {
+        if (signal?.aborted)
+          throw err
+      }
     }
     const finalUrl = typeof inspected.finalUrl === 'string' ? inspected.finalUrl : ''
     const metrics: CdpMetricsSnapshot = inspected.metrics ?? {}
     const dom = inspected.dom
+    const domImages = dom?.images
 
     const resolvedFinalUrl = finalUrl || url
     const finalOrigin = new URL(resolvedFinalUrl).origin
+    const finalDomain = getRegistrableDomain(finalOrigin)
     const stylesheets: StylesheetInput[] = []
     const cachedAssets: CachedAssetSummary[] = []
     const resources: ResourceTimingInput[] = []
     const seenUrls = new Set<string>()
-    const toFetchBody: Array<{ req: CdpReqRecord, kind: 'stylesheet' | 'script' | 'image' | 'font' }> = []
+    const uniqueReqs: Array<{ req: CdpReqRecord, kind: 'stylesheet' | 'script' | 'image' | 'font' | 'other' }> = []
     const lcpUrl = metrics?.lcpUrl || ''
 
     for (const req of finishedReqs) {
@@ -1227,15 +1859,29 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
           : req.type === 'Image'
             ? 'image'
             : req.type === 'Font' ? 'font' : 'other'
-      const isHero = Boolean(lcpUrl && req.url === lcpUrl)
-      const cachedSummary = await cache.getAsset(req.url)
-      const cachedHttp = await cache.getHttpResponse?.(req.url)
+      uniqueReqs.push({ req, kind })
+    }
+
+    const cacheLookups = await Promise.all(uniqueReqs.map(async ({ req, kind }) => {
+      const reqUrl = req.url!
+      const [cachedSummary, cachedHttp] = await Promise.all([
+        cache.getAsset(reqUrl),
+        kind === 'stylesheet' ? cache.getHttpResponse?.(reqUrl) : undefined,
+      ])
+      return { req, kind, cachedSummary, cachedHttp }
+    }))
+
+    const toFetchBody: Array<{ req: CdpReqRecord, kind: 'stylesheet' | 'script' }> = []
+
+    for (const { req, kind, cachedSummary, cachedHttp } of cacheLookups) {
+      const reqUrl = req.url!
+      const isHero = Boolean(lcpUrl && reqUrl === lcpUrl)
       if (cachedSummary && (kind !== 'stylesheet' || cachedHttp)) {
         cachedAssets.push(cachedSummary)
         if (kind === 'stylesheet' && cachedHttp)
-          stylesheets.push({ href: req.url, content: cachedHttp.bodyText, transferBytes: cachedSummary.transferBytes })
+          stylesheets.push({ href: reqUrl, content: cachedHttp.bodyText, transferBytes: cachedSummary.transferBytes })
         resources.push({
-          url: req.url,
+          url: reqUrl,
           resourceType: kind,
           transferBytes: cachedSummary.transferBytes,
           decodedBytes: cachedSummary.decodedBytes,
@@ -1246,15 +1892,68 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
           protocol: cachedSummary.protocol,
         })
       }
-      else if (kind === 'stylesheet' || kind === 'script' || kind === 'image' || kind === 'font') {
+      else if (kind === 'stylesheet') {
         toFetchBody.push({ req, kind })
+      }
+      else if (kind === 'script') {
+        if ((req.encodedDataLength || 0) > MAX_SCRIPT_BODY_BYTES) {
+          resources.push({
+            url: reqUrl,
+            resourceType: kind,
+            transferBytes: req.encodedDataLength || 0,
+            decodedBytes: req.encodedDataLength || 0,
+            isHeroCandidate: isHero,
+            statusCode: req.status || 200,
+            cacheControl: req.headers?.['cache-control'] || null,
+            contentType: req.headers?.['content-type'] || req.mimeType || null,
+            protocol: req.protocol || null,
+          })
+        }
+        else {
+          toFetchBody.push({ req, kind })
+        }
+      }
+      else if (kind === 'image') {
+        const contentType = req.headers?.['content-type'] || req.mimeType || undefined
+        const dims = domImages?.[reqUrl]
+        const format = inferImageFormat(contentType, reqUrl)
+        const transferBytes = req.encodedDataLength || 0
+        const summary: CachedAssetSummary = {
+          url: reqUrl,
+          kind: 'image',
+          transferBytes,
+          decodedBytes: transferBytes,
+          statusCode: req.status || 200,
+          cacheControl: req.headers?.['cache-control'] || undefined,
+          expires: req.headers?.expires || undefined,
+          pragma: req.headers?.pragma || undefined,
+          contentType,
+          protocol: req.protocol || undefined,
+          ...(dims && dims[0] > 0 && dims[1] > 0 && format
+            ? { imageMeta: { width: dims[0], height: dims[1], format } }
+            : {}),
+        }
+        await cache.setAsset(reqUrl, summary)
+        cachedAssets.push(summary)
+        resources.push({
+          url: reqUrl,
+          resourceType: 'image',
+          transferBytes,
+          decodedBytes: transferBytes,
+          isHeroCandidate: isHero,
+          statusCode: req.status || 200,
+          cacheControl: req.headers?.['cache-control'] || null,
+          contentType: contentType || null,
+          protocol: req.protocol || null,
+        })
       }
       else {
         resources.push({
-          url: req.url,
+          url: reqUrl,
           resourceType: kind,
           transferBytes: req.encodedDataLength || 0,
           decodedBytes: req.encodedDataLength || 0,
+          isHeroCandidate: isHero,
           statusCode: req.status || 200,
           cacheControl: req.headers?.['cache-control'] || null,
           contentType: req.headers?.['content-type'] || req.mimeType || null,
@@ -1263,6 +1962,17 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       }
     }
 
+    // Prioritize stylesheets first, then first-party scripts, then third-party scripts.
+    toFetchBody.sort((a, b) => {
+      const rank = (item: { req: CdpReqRecord, kind: 'stylesheet' | 'script' }): number => {
+        if (item.kind === 'stylesheet')
+          return 0
+        const d = item.req.origin ? getRegistrableDomain(item.req.origin) : ''
+        return d && d === finalDomain ? 1 : 2
+      }
+      return rank(a) - rank(b)
+    })
+
     const bodyBatch = toFetchBody.slice(0, 28)
     const overflowBatch = toFetchBody.slice(28)
 
@@ -1270,16 +1980,16 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       const reqUrl = req.url!
       const isHero = Boolean(lcpUrl && reqUrl === lcpUrl)
       try {
-        const b = await cdp.send('Network.getResponseBody', { requestId: req.requestId }, sessionId)
-        const rawBytes = b.base64Encoded ? base64ToBytes(b.body) : textEncoder.encode(b.body)
-        const bodyBase64 = b.base64Encoded ? b.body : bytesToBase64(rawBytes)
-        const bodyText = b.base64Encoded ? '' : b.body
+        const b = await cdp.send('Network.getResponseBody', { requestId: req.requestId }, sessionId, { timeoutMs: 4000, signal })
+        const bodyText = b.base64Encoded ? '' : String(b.body ?? '')
+        const rawBytes = b.base64Encoded ? base64ToBytes(b.body) : textEncoder.encode(bodyText)
         const transferBytes = req.encodedDataLength || rawBytes.byteLength
-        const responseHeaders = Object.entries(req.headers || {})
-          .filter(([k]) => !k.startsWith(':') && k !== 'content-encoding' && k !== 'content-length' && k !== 'transfer-encoding')
-          .map(([name, value]) => ({ name, value: String(value) }))
 
-        if (rawBytes.byteLength <= maxCachedBodyBytes && cache.setHttpResponse) {
+        if (cache.setHttpResponse && rawBytes.byteLength <= maxCachedBodyBytes) {
+          const bodyBase64 = b.base64Encoded ? b.body : bytesToBase64(rawBytes)
+          const responseHeaders = Object.entries(req.headers || {})
+            .filter(([k]) => !k.startsWith(':') && k !== 'content-encoding' && k !== 'content-length' && k !== 'transfer-encoding')
+            .map(([name, value]) => ({ name, value: String(value) }))
           const httpEntry: CachedHttpResponse = {
             status: req.status || 200,
             headers: req.headers || {},
@@ -1293,34 +2003,32 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
           await cache.setHttpResponse(reqUrl, httpEntry)
         }
 
-        if (kind === 'stylesheet' || kind === 'script' || kind === 'image') {
-          const summary = analyzeAsset({
-            url: reqUrl,
-            kind,
-            content: kind === 'image' ? null : bodyText,
-            headerBytesB64: kind === 'image' ? bytesToBase64(rawBytes.subarray(0, 4096)) : null,
+        const summary = analyzeAsset({
+          url: reqUrl,
+          kind,
+          content: bodyText,
+          headerBytesB64: null,
+          transferBytes,
+          decodedBytes: rawBytes.byteLength,
+          statusCode: req.status || 200,
+          cacheControl: req.headers?.['cache-control'] || null,
+          expires: req.headers?.expires || null,
+          pragma: req.headers?.pragma || null,
+          contentType: req.headers?.['content-type'] || req.mimeType || null,
+          protocol: req.protocol || null,
+          isFirstParty: new URL(reqUrl).origin === finalOrigin,
+        })
+        await cache.setAsset(reqUrl, summary)
+        cachedAssets.push(summary)
+        if (kind === 'stylesheet') {
+          stylesheets.push({ href: reqUrl, content: bodyText, transferBytes })
+          await cache.setStylesheet?.(reqUrl, {
+            content: bodyText,
             transferBytes,
-            decodedBytes: rawBytes.byteLength,
-            statusCode: req.status || 200,
-            cacheControl: req.headers?.['cache-control'] || null,
-            expires: req.headers?.expires || null,
-            pragma: req.headers?.pragma || null,
-            contentType: req.headers?.['content-type'] || req.mimeType || null,
-            protocol: req.protocol || null,
-            isFirstParty: new URL(reqUrl).origin === finalOrigin,
+            summary,
+            responseHeaders: req.headers || {},
+            cachedAt: Date.now(),
           })
-          await cache.setAsset(reqUrl, summary)
-          cachedAssets.push(summary)
-          if (kind === 'stylesheet') {
-            stylesheets.push({ href: reqUrl, content: bodyText, transferBytes })
-            await cache.setStylesheet?.(reqUrl, {
-              content: bodyText,
-              transferBytes,
-              summary,
-              responseHeaders: req.headers || {},
-              cachedAt: Date.now(),
-            })
-          }
         }
         resources.push({
           url: reqUrl,
@@ -1470,8 +2178,10 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
     recomputeCategoryScores(out.lhr)
 
     const manifest = extractSubresourceManifest({ url, html, finalUrl: resolvedFinalUrl })
-    const jsFingerprint = computeJsFingerprint(resolvedFinalUrl, html, manifest)
+    const hydratedProfile = extractBundleProfile(resolvedFinalUrl, html, manifest)
+    const jsFingerprint = fingerprintFromProfile(finalOrigin, hydratedProfile)
     const formFactor = isDesktop ? 'desktop' : 'mobile'
+    const originKey = `${formFactor}:${finalOrigin}`
     const verdict: BundleBrowserVerdict = {
       jsFingerprint,
       sourceUrl: resolvedFinalUrl,
@@ -1485,13 +2195,18 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       notifOnStart: Boolean(metrics?.notifOnStart),
       tbtMs: Math.round(tbtMs),
       cls: Math.round((metrics?.cls ?? 0) * 1000) / 1000,
+      profile: hydratedProfile,
     }
     await cache.setBundleVerdict?.(`${formFactor}:${jsFingerprint}`, verdict)
+    await cache.addOriginVerdict?.(originKey, verdict)
     if (staticJsFingerprint && staticJsFingerprint !== jsFingerprint) {
-      await cache.setBundleVerdict?.(`${formFactor}:${staticJsFingerprint}`, {
+      const staticVerdict: BundleBrowserVerdict = {
         ...verdict,
         jsFingerprint: staticJsFingerprint,
-      })
+        profile: staticProfile ?? hydratedProfile,
+      }
+      await cache.setBundleVerdict?.(`${formFactor}:${staticJsFingerprint}`, staticVerdict)
+      await cache.addOriginVerdict?.(originKey, staticVerdict)
     }
 
     out.layer = 'browser'
@@ -1506,11 +2221,14 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
     return out
   }
   finally {
+    sessionClosed = true
     for (const childSid of attachedChildSessions)
       cdp.clearSession(childSid)
     cdp.clearSession(sessionId)
-    await cdp.send('Target.closeTarget', { targetId }).catch(() => {})
-    await cdp.send('Target.disposeBrowserContext', { browserContextId }).catch(() => {})
+    await raceWithTimeoutAndSignal(
+      cdp.send('Target.disposeBrowserContext', { browserContextId }, undefined, { timeoutMs: 2000 }).catch(() => {}),
+      2000,
+    ).catch(() => {})
   }
 }
 
@@ -1536,6 +2254,10 @@ export function createBrowserLayer(
     domRatioThreshold,
     maxCachedBodyBytes,
     fingerprint: computeJsFingerprint,
+    extractProfile: extractBundleProfile,
+    matchVerdict(profile, candidates, opts) {
+      return matchBundleVerdict(profile, candidates, { domRatioThreshold, ...opts })
+    },
     async run(ctx: BrowserGapRunContext): Promise<FullAuditOutput> {
       const conn = await getConnection()
       return runBrowserGapAudit({
@@ -1545,6 +2267,8 @@ export function createBrowserLayer(
         options: ctx.options,
         crux: ctx.crux,
         staticJsFingerprint: ctx.staticJsFingerprint,
+        staticProfile: ctx.staticProfile,
+        signal: ctx.signal,
         browserOptions,
         defaultMobileCpuRate: conn.defaultMobileCpuRate,
         fetchSiteFile: ctx.fetchSiteFile,

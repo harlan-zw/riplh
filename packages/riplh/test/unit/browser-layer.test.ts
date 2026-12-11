@@ -1,6 +1,6 @@
 import type { CdpSessionTransport } from '../../src/types.js'
 import { describe, expect, it } from 'vitest'
-import { computeJsFingerprint, createBrowserLayer } from '../../src/browser.js'
+import { computeJsFingerprint, createBrowserLayer, extractBundleProfile, matchBundleVerdict } from '../../src/browser.js'
 import { createAuditor } from '../../src/index.js'
 
 interface MockPageSpec {
@@ -37,6 +37,7 @@ function createMockCdpTransport(pages: Record<string, MockPageSpec>) {
   const fulfilledFromCache: string[] = []
   const continuedToNetwork: string[] = []
   const cpuRates: number[] = []
+  const fetchEnableCalls: Array<Record<string, unknown>> = []
   let closed = false
   let sessionCounter = 0
 
@@ -59,6 +60,10 @@ function createMockCdpTransport(pages: Record<string, MockPageSpec>) {
         return { sessionId: `sess-${sessionCounter}` }
       if (method === 'Emulation.setCPUThrottlingRate') {
         cpuRates.push(Number(params.rate))
+        return {}
+      }
+      if (method === 'Fetch.enable') {
+        fetchEnableCalls.push(params)
         return {}
       }
       if (method === 'Fetch.fulfillRequest') {
@@ -200,6 +205,7 @@ function createMockCdpTransport(pages: Record<string, MockPageSpec>) {
     fulfilledFromCache,
     continuedToNetwork,
     cpuRates,
+    fetchEnableCalls,
     isClosed: () => closed,
   }
 }
@@ -625,7 +631,7 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     })
 
     const res = await auditor.auditUrl(page1)
-    expect(mock.cpuRates).toEqual([3])
+    expect(mock.cpuRates).toEqual([3, 1])
     const fcp = res.lhr.audits['first-contentful-paint']?.numericValue ?? 0
     const lcp = res.lhr.audits['largest-contentful-paint']?.numericValue ?? 0
     // 60 KB hero image over 1.6 Mbps + 150ms RTT is ~450ms above FCP, NOT +4000ms from the 1.8 MB background JS chunk
@@ -633,5 +639,201 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     expect(lcp).toBeLessThan(fcp + 1000)
 
     await auditor.close()
+  })
+
+  it('coalesces 5 concurrent identical pages on cold cache into 1 Chrome navigation via pendingVerdicts', async () => {
+    const origin = 'https://coalesce.test'
+    const urls = Array.from({ length: 5 }, (_, i) => `${origin}/page-${i + 1}`)
+    const sharedJs = `${origin}/assets/app.js`
+    const htmlByUrl = Object.fromEntries(urls.map((u, i) => [u, makeDoc(`Page ${i + 1}`, [sharedJs])]))
+
+    const mockFetch: typeof fetch = async (input) => {
+      const u = String(input)
+      if (htmlByUrl[u])
+        return new Response(htmlByUrl[u], { headers: { 'content-type': 'text/html' } })
+      if (u === sharedJs)
+        return new Response('console.log("app")', { headers: { 'content-type': 'application/javascript' } })
+      return new Response('', { status: 404 })
+    }
+
+    const pages: Record<string, MockPageSpec> = Object.fromEntries(urls.map(u => [u, {
+      html: htmlByUrl[u]!,
+      cls: 0.02,
+      longTasks: [{ start: 450, duration: 95 }],
+      subresources: [{ url: sharedJs, type: 'Script', body: 'console.log("app")', contentType: 'application/javascript' }],
+    }]))
+    const mock = createMockCdpTransport(pages)
+    const auditor = createAuditor({
+      fetch: mockFetch,
+      browser: createBrowserLayer(mock.transport, { quietMs: 5 }),
+      layer: 'auto',
+    })
+
+    const results = await Promise.all(urls.map(u => auditor.auditUrl(u)))
+    expect(mock.navigations).toHaveLength(1)
+    expect(results.filter(r => r.layer === 'browser')).toHaveLength(1)
+    expect(results.filter(r => r.layer === 'hybrid-deduped')).toHaveLength(4)
+    for (const r of results)
+      expect(r.lhr.audits['total-blocking-time']?.numericValue).toBe(45)
+
+    await auditor.close()
+  })
+
+  it('short-circuits cold auto misses straight to Layer 2 with zero Layer 1 subresource fetches and skips Fetch.enable on cold cache', async () => {
+    const origin = 'https://short-circuit.test'
+    const page1 = `${origin}/first`
+    const page2 = `${origin}/second`
+    const cssUrl = `${origin}/assets/app.css`
+    const jsUrl = `${origin}/assets/app.js`
+    const imgUrl = `${origin}/assets/hero.png`
+    const makeHtml = (t: string) => `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>${t}</title><link rel="stylesheet" href="${cssUrl}"><script type="module" src="${jsUrl}"></script></head><body><main><h1>${t}</h1><p>This server-rendered page includes enough visible editorial content, headings, and documentation paragraphs so that static analysis recognizes it as a complete SSR document rather than an empty client-side shell.</p><img src="${imgUrl}" width="100" height="100" alt="hero"></main></body></html>`
+
+    const fetchedUrls: string[] = []
+    const mockFetch: typeof fetch = async (input) => {
+      const u = String(input)
+      fetchedUrls.push(u)
+      if (u === page1)
+        return new Response(makeHtml('First'), { headers: { 'content-type': 'text/html' } })
+      if (u === page2)
+        return new Response(makeHtml('Second'), { headers: { 'content-type': 'text/html' } })
+      if (u === cssUrl)
+        return new Response('body{color:#111}', { headers: { 'content-type': 'text/css' } })
+      if (u === jsUrl)
+        return new Response('console.log(1)', { headers: { 'content-type': 'application/javascript' } })
+      return new Response('', { status: 404 })
+    }
+
+    const mock = createMockCdpTransport({
+      [page1]: {
+        html: makeHtml('First'),
+        subresources: [
+          { url: cssUrl, type: 'Stylesheet', body: 'body{color:#111}', contentType: 'text/css' },
+          { url: jsUrl, type: 'Script', body: 'console.log(1)', contentType: 'application/javascript' },
+        ],
+      },
+      [page2]: { html: makeHtml('Second') },
+    })
+
+    const auditor = createAuditor({
+      fetch: mockFetch,
+      browser: createBrowserLayer(mock.transport, { quietMs: 0 }),
+      layer: 'auto',
+    })
+
+    const r1 = await auditor.auditUrl(page1)
+    expect(r1.layer).toBe('browser')
+    // Only the initial HTML + Layer 2's robots.txt/llms.txt were fetched via HTTP; 0 Layer 1 stylesheet/script/image fetches!
+    expect(fetchedUrls).not.toContain(cssUrl)
+    expect(fetchedUrls).not.toContain(jsUrl)
+    expect(fetchedUrls).not.toContain(imgUrl)
+    // Smart Fetch.enable skipped completely when HTTP response cache is empty.
+    expect(mock.fetchEnableCalls).toHaveLength(0)
+
+    // Subsequent browser run with warm HTTP cache uses exact urlPattern Fetch.enable.
+    const r2 = await auditor.auditUrl(page2, { layer: 'browser' })
+    expect(r2.layer).toBe('browser')
+    expect(mock.fetchEnableCalls).toHaveLength(1)
+    expect((mock.fetchEnableCalls[0]?.patterns as Array<{ urlPattern?: string }>)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ urlPattern: cssUrl }),
+        expect.objectContaining({ urlPattern: jsUrl }),
+      ]),
+    )
+
+    await auditor.close()
+  })
+
+  it('structurally normalizes inline scripts (requestId, __CF$cv$params, vinext, comment-only) while preserving API calls and URLs', () => {
+    const manifest = { stylesheetUrls: [], scriptUrls: ['https://example.com/app.js'], imageUrls: [], preloadUrls: [] }
+    const baseA = `${makeDoc('A', ['/app.js'])}<script>/**/</script><script>window.cfg = { requestId: "req-111", postID: 1001, nonce: 'aaa' };</script><script>(function(){var c=window.__CF$cv$params={r:'abc123',t:'1'};})();</script><script>window.vinext.navigationRuntime({route:"/a"})</script>`
+    const baseB = `${makeDoc('B', ['/app.js'])}<script>window.cfg = { requestId: "req-999", postID: 9999, nonce: 'zzz' };</script><script>(function(){var c=window.__CF$cv$params={r:'xyz789',t:'2'};})();</script><script>window.vinext.navigationRuntime({route:"/b"})</script>`
+    const withGeo = `${makeDoc('C', ['/app.js'])}<script>window.cfg = { requestId: "req-111", postID: 1001, nonce: 'aaa' }; navigator.geolocation.getCurrentPosition(()=>{})</script>`
+    const withDiffUrl = `${makeDoc('D', ['/app.js'])}<script>load("https://cdn.example.com/other.js")</script>`
+    const withOrigUrl = `${makeDoc('E', ['/app.js'])}<script>load("https://cdn.example.com/orig.js")</script>`
+
+    expect(computeJsFingerprint('https://example.com/a', baseA, manifest))
+      .toBe(computeJsFingerprint('https://example.com/b', baseB, manifest))
+    expect(computeJsFingerprint('https://example.com/c', withGeo, manifest))
+      .not
+      .toBe(computeJsFingerprint('https://example.com/a', baseA, manifest))
+    expect(computeJsFingerprint('https://example.com/d', withDiffUrl, manifest))
+      .not
+      .toBe(computeJsFingerprint('https://example.com/e', withOrigUrl, manifest))
+  })
+
+  it('matches Next.js core-bundle route chunks via fuzzy overlap while rejecting 3P mismatches and +29 chunk spikes', () => {
+    const origin = 'https://next-fuzzy.test'
+    const sharedChunks = Array.from({ length: 6 }, (_, i) => `${origin}/_next/static/chunks/shared-${i}.js`)
+    const homeManifest = { stylesheetUrls: [], scriptUrls: [...sharedChunks, `${origin}/_next/static/chunks/home.js`], imageUrls: [], preloadUrls: [] }
+    const docsManifest = { stylesheetUrls: [], scriptUrls: [...sharedChunks, `${origin}/_next/static/chunks/docs.js`], imageUrls: [], preloadUrls: [] }
+    const adTechManifest = { stylesheetUrls: [], scriptUrls: [...sharedChunks, `${origin}/_next/static/chunks/docs.js`, 'https://cdn.carbonads.com/carbon.js'], imageUrls: [], preloadUrls: [] }
+    const spikeManifest = {
+      stylesheetUrls: [],
+      scriptUrls: [...sharedChunks, ...Array.from({ length: 29 }, (_, i) => `${origin}/_next/static/chunks/extra-${i}.js`)],
+      imageUrls: [],
+      preloadUrls: [],
+    }
+
+    const homeProfile = extractBundleProfile(`${origin}/`, makeDoc('Home', []), homeManifest)
+    const docsProfile = extractBundleProfile(`${origin}/docs`, makeDoc('Docs', []), docsManifest)
+    const adTechProfile = extractBundleProfile(`${origin}/blog`, makeDoc('Blog', []), adTechManifest)
+    const spikeProfile = extractBundleProfile(`${origin}/ai-gateway`, makeDoc('AI', []), spikeManifest)
+
+    const homeVerdict = {
+      jsFingerprint: 'fp-home',
+      sourceUrl: `${origin}/`,
+      elementCount: 120,
+      formFactor: 'mobile' as const,
+      deprecations: [],
+      thirdPartyCookies: [],
+      consoleErrors: [],
+      inspectorIssues: [],
+      geoOnStart: false,
+      notifOnStart: false,
+      tbtMs: 80,
+      cls: 0,
+      profile: homeProfile,
+    }
+
+    // Matches Next.js route chunk diff (6/8 = 0.75 Jaccard, 1 new chunk)
+    expect(matchBundleVerdict(docsProfile, [homeVerdict], { elementCount: 140 })).toBe(homeVerdict)
+    // Rejects third-party ad-tech script addition
+    expect(matchBundleVerdict(adTechProfile, [homeVerdict], { elementCount: 140 })).toBeUndefined()
+    // Rejects +29 chunk spike
+    expect(matchBundleVerdict(spikeProfile, [homeVerdict], { elementCount: 140 })).toBeUndefined()
+  })
+
+  it('cancels auditUrl immediately when AbortSignal is aborted', async () => {
+    const origin = 'https://abort.test'
+    const page = `${origin}/slow`
+    const ctrl = new AbortController()
+
+    const slowFetch: typeof fetch = async (_input, init) => {
+      return new Promise((_resolve, reject) => {
+        if (init?.signal?.aborted) {
+          reject(init.signal.reason ?? new DOMException('Aborted', 'AbortError'))
+          return
+        }
+        init?.signal?.addEventListener('abort', () => {
+          reject(init.signal?.reason ?? new DOMException('Aborted', 'AbortError'))
+        }, { once: true })
+      })
+    }
+
+    const auditor = createAuditor({ fetch: slowFetch })
+    const promise = auditor.auditUrl(page, { signal: ctrl.signal })
+    ctrl.abort(new Error('cancelled-by-caller'))
+    await expect(promise).rejects.toThrow('cancelled-by-caller')
+
+    // Pre-aborted signal rejects immediately without calling fetch
+    let fetchCalled = false
+    const auditor2 = createAuditor({
+      fetch: async () => {
+        fetchCalled = true
+        return new Response('', { headers: { 'content-type': 'text/html' } })
+      },
+    })
+    await expect(auditor2.auditUrl(page, { signal: ctrl.signal })).rejects.toThrow('cancelled-by-caller')
+    expect(fetchCalled).toBe(false)
   })
 })

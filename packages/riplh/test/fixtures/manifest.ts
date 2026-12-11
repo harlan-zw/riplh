@@ -29,8 +29,12 @@ export const expectedManifest = {
     'https://example.com/section/styles/z.css',
     'https://example.com/section/styles/a.css?theme=compact&variant=1',
   ],
-  scriptUrls: ['https://example.com/section/app.js'],
+  scriptUrls: [
+    'https://example.com/runtime.js',
+    'https://example.com/section/app.js',
+  ],
   imageUrls: [
+    'https://example.com/section/app.js',
     'https://example.com/photo.png?width=100&height=100',
     'https://static.example.org/image.svg',
   ],
