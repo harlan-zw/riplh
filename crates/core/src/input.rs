@@ -176,6 +176,8 @@ pub struct AuditOptions {
   pub include_layout: bool,
   #[serde(default = "default_true")]
   pub include_agentic: bool,
+  #[serde(default = "default_true")]
+  pub include_axe: bool,
   #[serde(default)]
   pub include_semantic: bool,
   /// Opt-in experimental static AST TBT prediction (strict LHR default keeps TBT `notApplicable`).
@@ -197,6 +199,7 @@ impl Default for AuditOptions {
       include_css: true,
       include_layout: true,
       include_agentic: true,
+      include_axe: true,
       include_semantic: false,
       experimental_tbt: false,
       form_factor: "mobile".to_string(),

@@ -778,6 +778,51 @@ fn target_destination(doc: &Document, id: NodeId) -> Option<&str> {
   Some(href)
 }
 
+fn target_pair_collides(
+  doc: &Document,
+  styles: &StyleEngine,
+  nid: NodeId,
+  cx: f32,
+  cy: f32,
+  nid_oof: bool,
+  nid_parent: Option<NodeId>,
+  other_id: NodeId,
+  other: Rect,
+) -> bool {
+  // Check Euclidean distance FIRST before walking ancestors or checking destination/styles.
+  let closest_x = cx.clamp(other.x, other.x + other.width);
+  let closest_y = cy.clamp(other.y, other.y + other.height);
+  let dx = cx - closest_x;
+  let dy = cy - closest_y;
+  let fails_box = dx * dx + dy * dy < 11.95 * 11.95;
+  let fails_center = !fails_box
+    && (other.width + 0.05 < 24.0 || other.height + 0.05 < 24.0)
+    && {
+      let (ox, oy) = other.center();
+      let cdx = cx - ox;
+      let cdy = cy - oy;
+      cdx * cdx + cdy * cdy < 23.95 * 23.95
+    };
+  if !fails_box && !fails_center {
+    return false;
+  }
+  // Skip ancestor/descendant pairs
+  if doc.ancestors(nid).any(|a| a == other_id) || doc.ancestors(other_id).any(|a| a == nid) {
+    return false;
+  }
+  // Exact axe-core `_hasSameDestination`: two links to the same URL are not separate targets
+  if let (Some(da), Some(db)) = (target_destination(doc, nid), target_destination(doc, other_id))
+    && da == db {
+      return false;
+    }
+  // Skip bogus (0,0) collisions between unpositioned `position: absolute|fixed` widgets with different parents
+  let other_oof = styles.styles.get(other_id).is_some_and(|s| s.is_out_of_flow);
+  if (nid_oof || other_oof) && nid_parent != doc.nodes[other_id].parent {
+    return false;
+  }
+  true
+}
+
 /// Exact WCAG 2.2 AA 2.5.8 24px spacing circle check over 2D target rects (with axe-core 0.05 rounding margin,
 /// ancestor/descendant filter, `_hasSameDestination` exemption, and out-of-flow `(0,0)` pileup guard).
 pub fn fails_24px_target_spacing(
@@ -800,33 +845,68 @@ pub fn fails_24px_target_spacing(
     if i == target_idx {
       continue;
     }
-    // Skip ancestor/descendant pairs
-    if doc.ancestors(nid).any(|a| a == other_id) || doc.ancestors(other_id).any(|a| a == nid) {
-      continue;
-    }
-    // Exact axe-core `_hasSameDestination`: two links to the same URL are not separate targets
-    if let (Some(da), Some(db)) = (target_destination(doc, nid), target_destination(doc, other_id))
-      && da == db {
-        continue;
-      }
-    // Skip bogus (0,0) collisions between unpositioned `position: absolute|fixed` widgets with different parents
-    let other_oof = styles.styles.get(other_id).is_some_and(|s| s.is_out_of_flow);
-    if (nid_oof || other_oof) && nid_parent != doc.nodes[other_id].parent {
-      continue;
-    }
-    let closest_x = cx.clamp(other.x, other.x + other.width);
-    let closest_y = cy.clamp(other.y, other.y + other.height);
-    let dist = ((cx - closest_x).powi(2) + (cy - closest_y).powi(2)).sqrt();
-    if dist + 0.05 < 12.0 {
+    if target_pair_collides(doc, styles, nid, cx, cy, nid_oof, nid_parent, other_id, other) {
       return true;
-    }
-    if other.width + 0.05 < 24.0 || other.height + 0.05 < 24.0 {
-      let (ox, oy) = other.center();
-      let center_dist = ((cx - ox).powi(2) + (cy - oy).powi(2)).sqrt();
-      if center_dist + 0.05 < 24.0 {
-        return true;
-      }
     }
   }
   false
+}
+
+/// Sweep-line WCAG 2.2 AA 2.5.8 24px spacing check: sorts `targets` by `rect.y`, maintains running `max_bottom`,
+/// and checks only spatially adjacent targets within 24px (avoiding O(N^2) scans on large DOMs).
+pub fn find_failing_24px_targets(
+  doc: &Document,
+  styles: &StyleEngine,
+  targets: &mut [(NodeId, Rect)],
+) -> Vec<(NodeId, Rect)> {
+  targets.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+  let mut max_bottom = Vec::with_capacity(targets.len());
+  let mut running_max = f32::NEG_INFINITY;
+  for &(_, r) in targets.iter() {
+    let bottom = r.y + r.height;
+    if bottom > running_max {
+      running_max = bottom;
+    }
+    max_bottom.push(running_max);
+  }
+
+  let mut failing = Vec::new();
+  for i in 0..targets.len() {
+    let (nid, r) = targets[i];
+    if (r.width + 0.05 >= 24.0 && r.height + 0.05 >= 24.0) || r.width < 1.0 || r.height < 1.0 {
+      continue;
+    }
+    let nid_oof = styles.styles.get(nid).is_some_and(|s| s.is_out_of_flow);
+    let nid_parent = doc.nodes[nid].parent;
+    let (cx, cy) = r.center();
+    let mut hit = false;
+
+    for &(other_id, other) in &targets[i + 1..] {
+      if other.y - cy >= 24.0 {
+        break;
+      }
+      if target_pair_collides(doc, styles, nid, cx, cy, nid_oof, nid_parent, other_id, other) {
+        hit = true;
+        break;
+      }
+    }
+
+    if !hit {
+      for j in (0..i).rev() {
+        if cy - max_bottom[j] >= 24.0 {
+          break;
+        }
+        let (other_id, other) = targets[j];
+        if target_pair_collides(doc, styles, nid, cx, cy, nid_oof, nid_parent, other_id, other) {
+          hit = true;
+          break;
+        }
+      }
+    }
+
+    if hit {
+      failing.push((nid, r));
+    }
+  }
+  failing
 }

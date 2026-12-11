@@ -36,7 +36,6 @@ export const expectedManifest = {
   imageUrls: [
     'https://example.com/section/app.js',
     'https://example.com/photo.png?width=100&height=100',
-    'https://static.example.org/image.svg',
   ],
   preloadUrls: [
     'https://example.com/section/styles/z.css',

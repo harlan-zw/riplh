@@ -245,17 +245,21 @@ pub fn find_associated_label_text(
 ) -> Option<String> {
   let mut parts = Vec::new();
   // 1. `<label for="id">`
-  if let Some(id_val) = doc.element(control_id).and_then(|e| e.id()) {
-    for lbl_id in doc.elements_by_tag("label") {
-      if let Some(lbl_el) = doc.element(lbl_id)
-        && lbl_el.attr("for") == Some(id_val) && !lbl_el.is_hidden_attr() && !styles.is_hidden(lbl_id) {
+  if let Some(id_val) = doc.element(control_id).and_then(|e| e.id())
+    && let Some(label_ids) = doc.labels_by_for.get(id_val) {
+      for &lbl_id in label_ids {
+        if let Some(lbl_el) = doc.element(lbl_id)
+          && lbl_el.attr("for") == Some(id_val)
+          && !lbl_el.is_hidden_attr()
+          && !styles.is_hidden(lbl_id)
+        {
           let t = collapse_whitespace(&accname_inner(doc, styles, lbl_id, visited, false));
           if !t.is_empty() {
             parts.push(t);
           }
         }
+      }
     }
-  }
   // 2. Wrapping `<label>` ancestor
   for anc in doc.ancestors(control_id) {
     if let Some(anc_el) = doc.element(anc)
