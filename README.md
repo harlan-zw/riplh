@@ -24,33 +24,49 @@
 
 Running [Lighthouse](https://github.com/GoogleChrome/lighthouse) with headless Chrome requires a Chromium binary, hundreds of megabytes of memory, and seconds per page. It also cannot run inside Cloudflare Workers.
 
-`riplh` runs 121 of the 162 pinned Lighthouse 13.7.0 audits and axe-core accessibility rules directly from HTML, CSS, JavaScript ASTs, and subresource metadata. It runs through native NAPI bindings in Node.js, WebAssembly in Cloudflare Workers, or directly as a Rust crate.
+`riplh` runs 121 of the 162 pinned [Lighthouse](https://github.com/GoogleChrome/lighthouse) 13.7.0 audits and [axe-core](https://github.com/dequelabs/axe-core) accessibility rules directly from HTML, CSS, JavaScript ASTs, and subresource metadata. Written in safe Rust (`#![deny(unsafe_code)]`), it pairs Servo's [cssparser](https://github.com/servo/rust-cssparser) and [selectors](https://github.com/servo/stylo), [Taffy](https://github.com/DioxusLabs/taffy) 2D layout, and [Oxc](https://github.com/oxc-project/oxc) JS parsing with [NAPI-RS](https://github.com/napi-rs/napi-rs) for Node.js and [wasm-bindgen](https://github.com/wasm-bindgen/wasm-bindgen) for Cloudflare Workers.
 
-Because `riplh` does not launch a browser, it does not execute client-side JavaScript or render a live frame. Use headless Chrome (such as [Unlighthouse](https://github.com/harlan-zw/unlighthouse)) when you need client-rendered DOM or lab Core Web Vitals. Every `riplh` report includes `needsBrowser` escalation signals (`emptySpaShell`, `usesImperativeWebmcp`, `heavyJsTbtRisk`) and accepts optional CrUX p75 field metrics (`lcpMs`, `fcpMs`, `cls`, `inpMs`).
+Because `riplh` does not launch a browser, it does not execute client-side JavaScript or capture live frames. Use headless Chrome (such as [Unlighthouse](https://github.com/harlan-zw/unlighthouse)) when you need client-rendered DOM or lab Core Web Vitals. Every report includes `needsBrowser` escalation signals (`emptySpaShell`, `usesImperativeWebmcp`, `heavyJsTbtRisk`) and accepts optional CrUX p75 field metrics (`lcpMs`, `fcpMs`, `cls`, `inpMs`).
 
 ## Features
 
-- ⚡ **Zero-Chrome engine:** runs 121 of 162 Lighthouse 13.7.0 and axe-core audits in Rust.
-- 🦀 **Node and Edge WASM:** native NAPI bindings plus ~507 KB gzipped Cloudflare Workers WASM.
+- ⚡ **Zero-Chrome Rust engine:** 121 of 162 [Lighthouse](https://github.com/GoogleChrome/lighthouse) 13.7.0 and [axe-core](https://github.com/dequelabs/axe-core) audits.
+- 🎨 **Static CSS, layout, and JS:** [Servo CSS](https://github.com/servo/stylo), [Taffy](https://github.com/DioxusLabs/taffy) boxes, and [Oxc](https://github.com/oxc-project/oxc) ASTs without Chrome.
+- 🦀 **Node and Edge WASM:** native [NAPI-RS](https://github.com/napi-rs/napi-rs) bindings plus ~507 KB gzipped Workers WASM.
 - 🗂️ **Site-wide asset cache:** reuses CSS, JS, and image analysis across multi-page crawls.
 - 🔍 **Headless CLI scanner:** crawls sites, sitemaps, or URL lists with robots.txt and NDJSON.
-- 🤖 **Agentic and CrUX ready:** checks `llms.txt` and WebMCP, and accepts CrUX p75 field data.
-- 🚦 **Browser escalation:** flags CSR shells and heavy JS pages that still need Chrome.
+- 🤖 **Agentic, CrUX, and escalation:** checks `llms.txt` and WebMCP, adds CrUX, flags CSR pages.
 
 ## How it works
 
-`riplh` is written in safe Rust (`#![deny(unsafe_code)]`) and models the parts of a browser that static audits actually need:
+Every one of the 162 pinned [Lighthouse](https://github.com/GoogleChrome/lighthouse) 13.7.0 audits is mapped in [registry.rs](./crates/core/src/registry.rs) with no wildcard fallback. Each audit falls into one of three types:
 
-| Subsystem | Tech | What it powers |
-| --- | --- | --- |
-| CSS cascade | `cssparser` + `selectors` | Resolves `@layer`, media queries, custom properties, and hidden states for `color-contrast`, `unused-css-rules`, and `font-display`. |
-| 2D layout | `taffy` (Flexbox and Block) | Computes mobile (`412x823`) and desktop (`1350x940`) boxes for WCAG `target-size`, LCP hero candidates, `image-aspect-ratio`, and unsized-image CLS. |
-| JS AST and micro-eval | `oxc_parser` | Measures minification and legacy JS, finds WebMCP `registerTool` calls, and symbolically runs bounded (`<= 8 KB`) pre-paint `<head>` theme scripts with zero I/O. |
-| Accessibility | W3C AccName 1.2 + ARIA spec | Computes accessible names, landmark/ARIA checks, and axe-core violation output. |
-| Image sniffer | Binary range parser (`bytes=0-4096`) | Reads intrinsic dimensions and formats for PNG, JPEG, GIF, WebP, AVIF, and SVG without decoding full images. |
-| Source maps | Streaming Base64-VLQ parser | Validates maps and detects duplicate JS modules in `O(sources)` memory for 128 MB Workers. |
-| Network timing | Discrete-event Lantern simulator | Models TCP slow start, HTTP/2 contention, and render-blocking chains for static FCP/LCP (upgraded by CrUX p75 when provided). |
-| Audit registry | Exhaustive Rust enum (`registry.rs`) | Maps all 162 Lighthouse 13.7.0 audits (`99` high-fidelity, `22` emulated, `41` explicitly opted out) with no wildcard match arm. |
+- **High-fidelity (`99`):** deterministic checks on HTML, HTTP headers, [W3C AccName 1.2](https://www.w3.org/TR/accname-1.2/), and subresource metadata.
+- **Emulated (`22`):** static browser models built with [cssparser](https://github.com/servo/rust-cssparser), [selectors](https://github.com/servo/stylo), [Taffy](https://github.com/DioxusLabs/taffy), [Oxc](https://github.com/oxc-project/oxc), binary image range sniffing (`bytes=0-4096`), streaming Base64-VLQ source maps (`O(sources)` memory), and a Rust Lantern timing simulator.
+- **Opted out (`41`):** audits that require a live browser or manual review. Reported as unevaluated instead of guessing.
+
+### Compatibility map (Lighthouse 13.7.0)
+
+| Category | Weighted | Total | High-fidelity | Emulated | Opted out |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **SEO** | `10/10` | `10/11` | `10` | `0` | `1` manual (`structured-data`) |
+| **Accessibility** | `58/58` | `66/76` | `63` | `3` | `10` manual (`0` automated gaps) |
+| **Agentic Browsing** | `6/7` | `6/7` | `3` | `3` | `1` layout (`cumulative-layout-shift`\*) |
+| **Best Practices** | `7/13` | `14/21` | `9` | `5` | `5` JS runtime, `2` browser network |
+| **Performance** | `2/5` | `27/50` | `16` | `11` | `12` JS runtime, `4` visual, `3` network, `2` layout, `2` interaction\* |
+
+Three audits appear in two categories (`document-title`, `image-alt`, and `cumulative-layout-shift`), totaling 162 unique audits. \*Supply optional CrUX p75 metrics (`lcpMs`, `fcpMs`, `cls`, `inpMs`) to upgrade Performance and Agentic Browsing with real field data.
+
+<details>
+<summary><b>Emulated and opted-out audit breakdown by type</b></summary>
+
+- **Emulated Accessibility (`3`):** `color-contrast` and `link-in-text-block` via [cssparser](https://github.com/servo/rust-cssparser) and [selectors](https://github.com/servo/stylo) cascade (with bounded `<= 8 KB` pre-paint `<head>` theme script micro-eval in [Oxc](https://github.com/oxc-project/oxc)); `target-size` via [Taffy](https://github.com/DioxusLabs/taffy) mobile (`412x823`) and desktop (`1350x940`) boxes.
+- **Emulated Agentic Browsing (`3`):** `webmcp-form-coverage`, `webmcp-registered-tools`, and `webmcp-schema-validity` via HTML forms and [Oxc](https://github.com/oxc-project/oxc) AST discovery of `registerTool` calls.
+- **Emulated Best Practices (`5`):** `image-aspect-ratio` and `image-size-responsive` via range-header image sniffing and [Taffy](https://github.com/DioxusLabs/taffy); `paste-preventing-inputs` and `js-libraries` via HTML and [Oxc](https://github.com/oxc-project/oxc) ASTs; `valid-source-maps` via streaming Base64-VLQ decoding.
+- **Emulated Performance (`11`):** `first-contentful-paint`, `largest-contentful-paint`, `lcp-breakdown-insight`, and `network-dependency-tree-insight` via the Rust discrete-event Lantern simulator; `cls-culprits-insight` and `layout-shifts` via 2-pass [Taffy](https://github.com/DioxusLabs/taffy) unsized-image geometry; `unused-css-rules` via [selectors](https://github.com/servo/stylo); `image-delivery-insight` via range sniffing; `legacy-javascript-insight`, `duplicated-javascript-insight`, and `third-parties-insight` via [Oxc](https://github.com/oxc-project/oxc) and streaming source maps.
+- **Opted-out reasons (`41` unique):** `17` JS runtime (`total-blocking-time`, `bootup-time`, `errors-in-console`, `deprecations`, `unused-javascript`, `baseline`, permission prompts), `11` manual (`structured-data` plus 10 Lighthouse manual accessibility checks), `5` browser network (`third-party-cookies`, `inspector-issues`, `network-requests`, `network-rtt`, `network-server-latency`), `4` visual capture (`speed-index`, screenshots, `non-composited-animations`), `2` layout engine (`cumulative-layout-shift`, `forced-reflow-insight`), and `2` user interaction (`interaction-to-next-paint`, `inp-breakdown-insight`).
+
+</details>
 
 ## Packages
 
@@ -69,9 +85,6 @@ Requires Node.js 22+ for the JavaScript SDK and CLI, or Rust 1.95+ to build the 
 ```bash
 pnpm add riplh
 ```
-
-> [!NOTE]
-> `riplh` `0.1.0` is being prepared for its first npm release. To run directly from this repository before `0.1.0` is live on npm, install dependencies and build with `pnpm install --frozen-lockfile && pnpm build` (Node.js 24 and Rust 1.95+).
 
 ### Quickstart
 
