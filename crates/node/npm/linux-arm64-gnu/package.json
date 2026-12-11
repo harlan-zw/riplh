@@ -1,5 +1,5 @@
 {
-  "name": "riplh-linux-arm64-gnu",
+  "name": "@riplh/rust-linux-arm64-gnu",
   "version": "0.1.0",
   "license": "MIT",
   "repository": {

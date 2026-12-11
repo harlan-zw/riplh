@@ -269,28 +269,28 @@ importers:
         specifier: workspace:*
         version: link:../../crates/node
     optionalDependencies:
-      riplh-darwin-arm64:
+      '@riplh/rust-darwin-arm64':
         specifier: workspace:*
         version: link:../../crates/node/npm/darwin-arm64
-      riplh-darwin-x64:
+      '@riplh/rust-darwin-x64':
         specifier: workspace:*
         version: link:../../crates/node/npm/darwin-x64
-      riplh-linux-arm64-gnu:
+      '@riplh/rust-linux-arm64-gnu':
         specifier: workspace:*
         version: link:../../crates/node/npm/linux-arm64-gnu
-      riplh-linux-arm64-musl:
+      '@riplh/rust-linux-arm64-musl':
         specifier: workspace:*
         version: link:../../crates/node/npm/linux-arm64-musl
-      riplh-linux-x64-gnu:
+      '@riplh/rust-linux-x64-gnu':
         specifier: workspace:*
         version: link:../../crates/node/npm/linux-x64-gnu
-      riplh-linux-x64-musl:
+      '@riplh/rust-linux-x64-musl':
         specifier: workspace:*
         version: link:../../crates/node/npm/linux-x64-musl
-      riplh-win32-arm64-msvc:
+      '@riplh/rust-win32-arm64-msvc':
         specifier: workspace:*
         version: link:../../crates/node/npm/win32-arm64-msvc
-      riplh-win32-x64-msvc:
+      '@riplh/rust-win32-x64-msvc':
         specifier: workspace:*
         version: link:../../crates/node/npm/win32-x64-msvc
 
