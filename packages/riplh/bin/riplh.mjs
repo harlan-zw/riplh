@@ -52,9 +52,14 @@ async function main() {
     return
   }
   if (targetUrl) {
-    const browser = layer !== 'static'
-      ? await (await import('riplh/browser')).launchBrowser()
-      : undefined
+    let browser
+    if (layer !== 'static') {
+      const [{ createBrowserLayer }, { launchBrowser }] = await Promise.all([
+        import('riplh/browser'),
+        import('riplh/browser/node'),
+      ])
+      browser = createBrowserLayer(await launchBrowser())
+    }
     const auditor = createAuditor({
       browser,
       layer,

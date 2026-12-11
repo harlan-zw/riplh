@@ -1,4 +1,3 @@
-import type { ConnectedBrowser } from './browser-layer.js'
 import type {
   AssetAnalyzeInput,
   AuditInput,
@@ -22,12 +21,6 @@ import type {
   StylesheetInput,
   SubresourceManifest,
 } from './types.js'
-import {
-  applyBundleVerdict,
-  computeJsFingerprint,
-  connectBrowserTarget,
-  runBrowserGapAudit,
-} from './browser-layer.js'
 import { readCachePolicy } from './cache-policy.js'
 
 const MOBILE_UA = 'Mozilla/5.0 (Linux; Android 11; moto g power (2022)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36'
@@ -125,27 +118,11 @@ export function createEngineApi(bindings: EngineBindings & {
     const maxStylesheets = config.maxStylesheets ?? 8
     const maxScripts = config.maxScripts ?? 12
     const maxImages = config.maxImages ?? 12
-    const maxCachedBodyBytes = config.browserOptions?.maxCachedBodyBytes ?? 512 * 1024
+    const maxCachedBodyBytes = config.browser?.maxCachedBodyBytes ?? 512 * 1024
     const stylesheetRequests = new Map<string, Promise<CachedStylesheetEntry | undefined>>()
-    let browserConnPromise: Promise<ConnectedBrowser> | undefined
-
-    function getBrowserConnection(): Promise<ConnectedBrowser> {
-      if (!config.browser)
-        throw new Error('Browser target required for Layer 2 auditing; pass `browser` to createAuditor({ browser }).')
-      if (!browserConnPromise)
-        browserConnPromise = connectBrowserTarget(config.browser)
-      return browserConnPromise
-    }
 
     async function close(): Promise<void> {
-      if (browserConnPromise) {
-        const conn = await browserConnPromise.catch(() => undefined)
-        browserConnPromise = undefined
-        await conn?.close()
-      }
-      else if (config.browser && 'close' in config.browser && typeof config.browser.close === 'function') {
-        await config.browser.close()
-      }
+      await config.browser?.close()
     }
 
     async function cacheTextHttpResponse(
@@ -290,21 +267,20 @@ export function createEngineApi(bindings: EngineBindings & {
       const effectiveLayer: AuditLayer = overrides.layer ?? config.layer ?? (config.browser ? 'auto' : 'static')
 
       if (effectiveLayer === 'browser' && !config.browser)
-        throw new Error('layer \'browser\' requires a browser target in createAuditor({ browser }).')
+        throw new Error('layer \'browser\' requires a browser adapter in createAuditor({ browser }).')
 
       async function runLayer2(resolvedCrux?: CruxFieldData | null): Promise<FullAuditOutput> {
-        const conn = await getBrowserConnection()
+        const browser = config.browser
+        if (!browser)
+          throw new Error('layer \'browser\' requires a browser adapter in createAuditor({ browser }).')
         const cruxVal = resolvedCrux !== undefined
           ? resolvedCrux
           : (overrides.crux !== undefined ? overrides.crux : await config.resolveCrux?.(url))
-        const out = await runBrowserGapAudit({
-          cdp: conn.transport,
+        const out = await browser.run({
           url,
           cache,
           options: mergedOptions,
           crux: cruxVal ?? null,
-          browserOptions: config.browserOptions ?? {},
-          defaultMobileCpuRate: conn.defaultMobileCpuRate,
           fetchSiteFile,
           audit,
           analyzeAsset,
@@ -493,16 +469,16 @@ export function createEngineApi(bindings: EngineBindings & {
         return runLayer2(cruxResolved ?? null)
 
       if (config.browser && effectiveLayer === 'auto') {
-        const jsFingerprint = computeJsFingerprint(finalUrl, html, manifest)
+        const jsFingerprint = config.browser.fingerprint(finalUrl, html, manifest)
         const verdictKey = `${formFactor}:${jsFingerprint}`
         const verdict = await cache.getBundleVerdict?.(verdictKey)
-        const threshold = config.browserOptions?.domRatioThreshold ?? 1.5
+        const threshold = config.browser.domRatioThreshold ?? 1.5
         if (!needsEscalation && verdict) {
           const pageEls = Math.max(1, out.stats.elementCount)
           const refEls = Math.max(1, verdict.elementCount)
           const ratio = Math.max(pageEls / refEls, refEls / pageEls)
           if (ratio <= threshold) {
-            applyBundleVerdict(out, verdict, { domRatioThreshold: threshold })
+            config.browser.applyVerdict(out, verdict)
             out.lhr.timing.total = Math.round((performance.now() - t0) * 100) / 100
             overrides.onDocument?.(html, finalUrl)
             return out

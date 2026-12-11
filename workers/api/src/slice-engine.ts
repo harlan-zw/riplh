@@ -27,9 +27,7 @@ import type {
 } from './types.js'
 import {
   analyzeAsset,
-  applyBundleVerdict,
   audit,
-  computeJsFingerprint,
   createAuditor,
   extractPageSnapshot,
   extractSubresourceManifest,
@@ -37,6 +35,11 @@ import {
   isHtmlContentType,
   readCachePolicy,
 } from 'riplh'
+import {
+  applyBundleVerdict,
+  computeJsFingerprint,
+  createBrowserLayer,
+} from 'riplh/browser'
 import {
   buildOriginRequestHeaders,
   detectBotChallenge,
@@ -445,7 +448,7 @@ export async function runSingleAudit(
   let output
   if (requestedLayer !== 'static' && env.BROWSER && req.html == null) {
     const auditor = createAuditor({
-      browser: env.BROWSER,
+      browser: createBrowserLayer(env.BROWSER),
       layer: requestedLayer,
       fetch: fetcher,
       options: req.options,
@@ -943,7 +946,7 @@ export async function runSliceAudit(
         },
       }
       layer2Auditor = createAuditor({
-        browser: env.BROWSER,
+        browser: createBrowserLayer(env.BROWSER!),
         layer: 'browser',
         cache: sharedCache,
         fetch: fetcher,

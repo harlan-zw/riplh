@@ -1,11 +1,9 @@
-import type { CdpSessionTransport } from './types.js'
 import { spawn } from 'node:child_process'
 import { existsSync, readdirSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
-import { createWebSocketCdpTransport } from './browser-layer.js'
 
 export interface LaunchBrowserOptions {
   /** Explicit path to Chrome or chrome-headless-shell executable. */
@@ -23,7 +21,6 @@ export interface LaunchedBrowser {
   port: number
   executablePath: string
   cpuThrottleRate: number
-  connect: () => Promise<CdpSessionTransport>
   close: () => Promise<void>
 }
 
@@ -160,9 +157,6 @@ export async function launchBrowser(options: LaunchBrowserOptions = {}): Promise
     port,
     executablePath,
     cpuThrottleRate,
-    async connect() {
-      return createWebSocketCdpTransport(new WebSocket(resolvedWsUrl))
-    },
     async close() {
       if (proc.exitCode === null) {
         proc.kill('SIGTERM')

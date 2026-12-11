@@ -40,10 +40,11 @@ Control which layer runs on `createAuditor({ browser, layer })` or per call on `
 
 ```ts
 import { createAuditor } from 'riplh'
-import { launchBrowser } from 'riplh/browser'
+import { createBrowserLayer } from 'riplh/browser'
+import { launchBrowser } from 'riplh/browser/node'
 
 const auditor = createAuditor({
-  browser: await launchBrowser(), // or env.BROWSER directly in Cloudflare Workers
+  browser: createBrowserLayer(await launchBrowser()), // or createBrowserLayer(env.BROWSER) in Workers
   layer: 'auto',
 })
 try {

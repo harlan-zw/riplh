@@ -97,9 +97,14 @@ async function auditPage(auditor, url, crawl) {
 async function* scanRecords(options, summary, signal) {
   const discovery = createDiscovery(options)
   const requests = scanRequests(discovery, signal)
-  const browser = options.layer !== 'static'
-    ? await (await import('riplh/browser')).launchBrowser()
-    : undefined
+  let browser
+  if (options.layer !== 'static') {
+    const [{ createBrowserLayer }, { launchBrowser }] = await Promise.all([
+      import('riplh/browser'),
+      import('riplh/browser/node'),
+    ])
+    browser = createBrowserLayer(await launchBrowser())
+  }
   const auditor = scanAuditor({ ...options, browser }, requests)
   const visitPageLinks = options.crawl && (await import('./scan-links.mjs')).visitPageLinks
   const seen = new Set()

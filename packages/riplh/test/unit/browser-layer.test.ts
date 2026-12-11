@@ -1,6 +1,6 @@
 import type { CdpSessionTransport } from '../../src/types.js'
 import { describe, expect, it } from 'vitest'
-import { computeJsFingerprint } from '../../src/browser-layer.js'
+import { computeJsFingerprint, createBrowserLayer } from '../../src/browser.js'
 import { createAuditor } from '../../src/index.js'
 
 interface MockPageSpec {
@@ -226,14 +226,14 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     return new Response(null, { status: 404 })
   }
 
-  it('rejects explicit layer: browser when no browser target is configured', async () => {
+  it('rejects explicit layer: browser when no browser adapter is configured', async () => {
     const auditor = createAuditor({ fetch: mockFetch })
-    await expect(auditor.auditUrl(page1, { layer: 'browser' })).rejects.toThrow(/browser target/i)
+    await expect(auditor.auditUrl(page1, { layer: 'browser' })).rejects.toThrow(/browser adapter/i)
   })
 
-  it('respects explicit layer: static even when a browser target is configured', async () => {
+  it('respects explicit layer: static even when a browser adapter is configured', async () => {
     const mock = createMockCdpTransport({ [page1]: { html: html1 } })
-    const auditor = createAuditor({ fetch: mockFetch, browser: mock.transport, layer: 'static' })
+    const auditor = createAuditor({ fetch: mockFetch, browser: createBrowserLayer(mock.transport), layer: 'static' })
     const res = await auditor.auditUrl(page1)
 
     expect(res.layer).toBe('static')
@@ -266,9 +266,8 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
 
     const auditor = createAuditor({
       fetch: mockFetch,
-      browser: mock.transport,
+      browser: createBrowserLayer(mock.transport, { quietMs: 5 }),
       layer: 'auto',
-      browserOptions: { quietMs: 5 },
     })
 
     // Page 1: new JS fingerprint -> runs Layer 2 browser, merges 3P cookies + TBT + CLS
@@ -312,9 +311,8 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     })
     const auditor = createAuditor({
       fetch: mockFetch,
-      browser: mock.transport,
+      browser: createBrowserLayer(mock.transport, { quietMs: 5 }),
       layer: 'escalate',
-      browserOptions: { quietMs: 5 },
     })
 
     const ssrRes = await auditor.auditUrl(page1)
@@ -345,9 +343,8 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
 
     const auditor = createAuditor({
       fetch: heavyFetch,
-      browser: mock.transport,
+      browser: createBrowserLayer(mock.transport, { quietMs: 5, domRatioThreshold: 1.5 }),
       layer: 'auto',
-      browserOptions: { quietMs: 5, domRatioThreshold: 1.5 },
     })
 
     const r1 = await auditor.auditUrl(page1)

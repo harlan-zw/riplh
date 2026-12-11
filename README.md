@@ -120,14 +120,15 @@ cat page.html | riplh --origin https://example.com/ --json
 
 ### Two-layer browser auditing
 
-Target a specific layer per auditor or per URL (`static`, `auto`, `escalate`, or `browser`). Pass `launchBrowser()` from `riplh/browser` in Node.js or `env.BROWSER` directly in Cloudflare Workers:
+Target a specific layer per auditor or per URL (`static`, `auto`, `escalate`, or `browser`). Layer 2 lives in treeshakable subpaths (`riplh/browser` for Workers/WebSocket CDP and `riplh/browser/node` for local Chrome), so static-only callers bundle zero browser code:
 
 ```ts
 import { createAuditor } from 'riplh'
-import { launchBrowser } from 'riplh/browser'
+import { createBrowserLayer } from 'riplh/browser'
+import { launchBrowser } from 'riplh/browser/node'
 
 const auditor = createAuditor({
-  browser: await launchBrowser(),
+  browser: createBrowserLayer(await launchBrowser()), // or createBrowserLayer(env.BROWSER) in Workers
   layer: 'auto', // dedupes identical JS bundles across pages; escalates SPAs automatically
 })
 
@@ -246,8 +247,8 @@ Use the core `riplh` crate directly in Rust projects. See [crates/core/README.md
 | `createMemoryCache()` | `riplh`, `riplh/wasm` | Create an in-memory `SiteAssetCache` for `createAuditor`. |
 | `isHtmlContentType(header)` | `riplh`, `riplh/wasm` | Return true for empty, `text/html`, or `application/xhtml+xml` content types. |
 | `readCachePolicy(headers)` | `riplh`, `riplh/wasm` | Parse HTTP cache validators and freshness headers for stylesheet reuse. |
-| `computeJsFingerprint(url, html, manifest)` | `riplh`, `riplh/wasm` | Hash external scripts, JS modulepreloads, and inline scripts for Layer 2 deduping. |
-| `launchBrowser(options?)`, `findChromeExecutable()` | `riplh/browser` | Discover and launch local `chrome-headless-shell` or Chrome for Layer 2 in Node.js. |
+| `createBrowserLayer(target, options?)`, `computeJsFingerprint(...)` | `riplh/browser` | Treeshakable Layer 2 CDP adapter (`env.BROWSER`, `{ wsUrl }`, or custom transport) and JS-fingerprint deduping. |
+| `launchBrowser(options?)`, `findChromeExecutable()` | `riplh/browser/node` | Discover and launch local `chrome-headless-shell` or Chrome for Layer 2 in Node.js. |
 | `default`, `initSync` | `riplh/wasm` | Initialize the standalone WebAssembly module outside `workerd`. |
 
 Full TypeScript types live in [packages/riplh/src/types.ts](./packages/riplh/src/types.ts).

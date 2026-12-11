@@ -35,6 +35,10 @@
       "default": "./dist/index.mjs"
     },
     "./browser": {
+      "types": "./dist/browser.d.mts",
+      "default": "./dist/browser.mjs"
+    },
+    "./browser/node": {
       "types": "./dist/browser-node.d.mts",
       "default": "./dist/browser-node.mjs"
     },

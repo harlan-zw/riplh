@@ -4,6 +4,8 @@ import type {
   AuditOptions,
   BrowserAuditOptions,
   BrowserBindingLike,
+  BrowserGapRunContext,
+  BrowserLayerAdapter,
   BrowserTarget,
   BundleBrowserVerdict,
   CachedAssetSummary,
@@ -833,5 +835,60 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
     cdp.clearSession(sessionId)
     await cdp.send('Target.closeTarget', { targetId }).catch(() => {})
     await cdp.send('Target.disposeBrowserContext', { browserContextId }).catch(() => {})
+  }
+}
+
+/**
+ * Creates a treeshakable Layer 2 browser adapter for `createAuditor({ browser })`.
+ * Works in Node.js, browsers, and Cloudflare Workers (`env.BROWSER`) with zero Node built-ins.
+ */
+export function createBrowserLayer(
+  target: BrowserTarget,
+  browserOptions: BrowserAuditOptions = {},
+): BrowserLayerAdapter {
+  let connPromise: Promise<ConnectedBrowser> | undefined
+  const domRatioThreshold = browserOptions.domRatioThreshold ?? DEFAULT_DOM_RATIO_THRESHOLD
+  const maxCachedBodyBytes = browserOptions.maxCachedBodyBytes ?? DEFAULT_MAX_CACHED_BODY_BYTES
+
+  function getConnection(): Promise<ConnectedBrowser> {
+    if (!connPromise)
+      connPromise = connectBrowserTarget(target)
+    return connPromise
+  }
+
+  return {
+    domRatioThreshold,
+    maxCachedBodyBytes,
+    fingerprint: computeJsFingerprint,
+    async run(ctx: BrowserGapRunContext): Promise<FullAuditOutput> {
+      const conn = await getConnection()
+      return runBrowserGapAudit({
+        cdp: conn.transport,
+        url: ctx.url,
+        cache: ctx.cache,
+        options: ctx.options,
+        crux: ctx.crux,
+        browserOptions,
+        defaultMobileCpuRate: conn.defaultMobileCpuRate,
+        fetchSiteFile: ctx.fetchSiteFile,
+        audit: ctx.audit,
+        analyzeAsset: ctx.analyzeAsset,
+        extractSubresourceManifest: ctx.extractSubresourceManifest,
+        onDocument: ctx.onDocument,
+      })
+    },
+    applyVerdict(output: FullAuditOutput, verdict: BundleBrowserVerdict): FullAuditOutput {
+      return applyBundleVerdict(output, verdict, { domRatioThreshold })
+    },
+    async close(): Promise<void> {
+      if (connPromise) {
+        const conn = await connPromise.catch(() => undefined)
+        connPromise = undefined
+        await conn?.close()
+      }
+      else if ('close' in target && typeof target.close === 'function') {
+        await target.close()
+      }
+    },
   }
 }

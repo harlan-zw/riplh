@@ -371,6 +371,31 @@ export type BrowserTarget
     | { wsUrl: string, cpuThrottleRate?: number, close?: () => Promise<void> | void }
     | { connect: () => Promise<CdpSessionTransport>, cpuThrottleRate?: number, close?: () => Promise<void> | void }
 
+export interface BrowserGapRunContext {
+  url: string
+  cache: SiteAssetCache
+  options: AuditOptions
+  crux: CruxFieldData | null
+  fetchSiteFile: (origin: string, path: string) => Promise<FetchedResource>
+  audit: (input: AuditInput) => FullAuditOutput
+  analyzeAsset: (input: AssetAnalyzeInput) => CachedAssetSummary
+  extractSubresourceManifest: (input: { url: string, html: string, finalUrl?: string | null }) => SubresourceManifest
+  onDocument?: (html: string, finalUrl: string) => void
+}
+
+/**
+ * Pluggable Layer 2 browser adapter (created via `createBrowserLayer()` from `riplh/browser`
+ * or implemented directly by consumers like Unlighthouse). Keeps Layer 1 core 100% treeshakable.
+ */
+export interface BrowserLayerAdapter {
+  readonly domRatioThreshold?: number
+  readonly maxCachedBodyBytes?: number
+  fingerprint: (url: string, html: string, manifest: SubresourceManifest) => string
+  run: (ctx: BrowserGapRunContext) => Promise<FullAuditOutput>
+  applyVerdict: (output: FullAuditOutput, verdict: BundleBrowserVerdict) => FullAuditOutput
+  close: () => Promise<void>
+}
+
 export interface BrowserAuditOptions {
   /** CPU throttling multiplier for mobile TBT (defaults to 4 locally, 2 on Cloudflare Browser Rendering, 1 on desktop). */
   cpuThrottleRate?: number
@@ -416,12 +441,10 @@ export interface AuditorOptions {
   cache?: SiteAssetCache
   /** Default audit options applied to every URL. */
   options?: AuditOptions
-  /** Optional Layer 2 browser target (Cloudflare `env.BROWSER`, `launchBrowser()`, `{ wsUrl }`, or `CdpSessionTransport`). */
-  browser?: BrowserTarget
+  /** Optional Layer 2 browser adapter (from `createBrowserLayer()` in `riplh/browser` or custom adapter). */
+  browser?: BrowserLayerAdapter
   /** Default execution layer (`static` when no browser is supplied, `auto` when `browser` is supplied). */
   layer?: AuditLayer
-  /** Tuning options for Layer 2 browser gap-filling and JS-fingerprint deduplication. */
-  browserOptions?: BrowserAuditOptions
   /** Optional CrUX field data resolver per URL. */
   resolveCrux?: (url: string) => Promise<CruxFieldData | null | undefined> | CruxFieldData | null | undefined
   /** Request timeout in ms (default: 10000). */
