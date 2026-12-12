@@ -1,3 +1,4 @@
+import { availableParallelism } from 'node:os'
 import process from 'node:process'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -6,6 +7,12 @@ import { createDiscovery, discover, httpUrl, recordIssue } from './scan-discover
 import { ROBOTS_USER_AGENT } from './scan-robots.mjs'
 import { NonHtmlPage, RobotsBlocked, scanAuditor, scanRequests } from './scan-transport.mjs'
 
+const MAX_CONCURRENCY = 12
+
+function defaultConcurrency() {
+  return Math.min(MAX_CONCURRENCY, Math.max(4, Math.floor(availableParallelism() / 2)))
+}
+
 const USAGE = `Usage:
   riplh scan --crawl <url> [options]
   riplh scan --sitemap <url> [options]
@@ -13,7 +20,7 @@ const USAGE = `Usage:
 
 Options:
   --limit <count>            Select up to this many unique URLs (default 100, max 1000)
-  --concurrency <count>      Audit this many pages per batch (default 2, max 8)
+  --concurrency <count>      Audit this many pages per batch (default ${defaultConcurrency()}, max ${MAX_CONCURRENCY})
   --delay <ms>               Wait between page batches (default 0, max 60000)
   --desktop                  Use the desktop form factor
   --browser                  Enable Layer 2 Chrome gap-filling (shorthand for --layer auto)
@@ -69,7 +76,7 @@ function parseArgs(args) {
     sameOriginAssets: values.has('--same-origin-assets'),
     layer,
     limit: numberOption('--limit', 100, 1, 1000),
-    concurrency: numberOption('--concurrency', 2, 1, 8),
+    concurrency: numberOption('--concurrency', defaultConcurrency(), 1, MAX_CONCURRENCY),
     delayMs: numberOption('--delay', 0, 0, 60_000),
   }
 }
