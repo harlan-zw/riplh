@@ -20,7 +20,7 @@ const USAGE = `Usage:
 
 Options:
   --limit <count>            Select up to this many unique URLs (default 100, max 1000)
-  --concurrency <count>      Audit this many pages per batch (default ${defaultConcurrency()}, max ${MAX_CONCURRENCY})
+  --concurrency <count>      Audit up to this many pages at once (default ${defaultConcurrency()}, max ${MAX_CONCURRENCY})
   --delay <ms>               Wait between page batches (default 0, max 60000)
   --desktop                  Use the desktop form factor
   --browser                  Enable Layer 2 Chrome gap-filling (shorthand for --layer auto)
@@ -185,6 +185,8 @@ async function* scanRecords(options, summary, signal) {
     }
   }
 
+  // Static URL lists have no pending discovery I/O or browser decisions between batches.
+  const refill = options.urls && options.layer === 'static' && !options.delayMs
   let firstBatch = true
   try {
     while (succeeded + failed < options.limit) {
@@ -203,8 +205,8 @@ async function* scanRecords(options, summary, signal) {
       firstBatch = false
       const audits = batch.map(url => auditPage(auditor, url, options.crawl))
       // Consume in queue order so network timing cannot reorder siblings or their children.
-      for (const audit of audits) {
-        const { record, document, blocked, nonHtml } = await audit
+      while (audits.length) {
+        const { record, document, blocked, nonHtml } = await audits.shift()
         if (blocked) {
           skipRobots(blocked.reason)
           continue
@@ -231,6 +233,12 @@ async function* scanRecords(options, summary, signal) {
           }
         }
         yield `${JSON.stringify(record)}\n`
+        // Wait for the consumer before starting another page. Count pending audits against the limit.
+        if (refill && !seedsDone && succeeded + failed + audits.length < options.limit) {
+          const url = await nextPage()
+          if (url)
+            audits.push(auditPage(auditor, url, options.crawl))
+        }
       }
     }
     if (succeeded + failed === options.limit)

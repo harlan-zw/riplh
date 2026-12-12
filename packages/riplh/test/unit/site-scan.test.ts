@@ -207,6 +207,31 @@ describe('built site scan CLI', () => {
     expect(invalid).toMatchObject({ exitCode: 2, stdout: '', stderr: expect.stringContaining('Specify either') })
   }, 10_000)
 
+  it('starts the next URL before a slow sibling finishes and preserves output order', async () => {
+    const third = Promise.withResolvers<void>()
+    const pages: string[] = []
+    const origin = await serve(async (request, response) => {
+      if (request.url?.startsWith('/page/'))
+        pages.push(request.url)
+      if (request.url === '/page/2') {
+        await Promise.race([third.promise, delay(2000, undefined, { ref: false })])
+        pages.push('finish second')
+      }
+      if (request.url === '/page/3')
+        third.resolve()
+      response.writeHead(200, { 'content-type': 'text/html' }).end(html)
+    })
+    const urls = [1, 2, 3, 4].map(index => `${origin}/page/${index}`)
+    const result = await output(spawnCli(['scan', '--urls', '-', '--concurrency', '2', '--limit', '3'], urls.join('\n')))
+    expect(result.exitCode).toBe(0)
+    expect(pages).toContain('/page/3')
+    expect(pages.indexOf('/page/3')).toBeLessThan(pages.indexOf('finish second'))
+    expect(pages).not.toContain('/page/4')
+    const records = parseRecords(result.stdout)
+    expect(records.pop()).toMatchObject({ succeeded: 3, limited: true, complete: true })
+    expect(records.map(page => page.url)).toEqual(urls.slice(0, 3))
+  })
+
   it('stops scheduling page batches while a slow consumer applies backpressure', async () => {
     const count = 30
     let pageRequests = 0
