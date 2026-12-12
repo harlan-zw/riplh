@@ -89,17 +89,22 @@ fn run_audit_with_document(input: &AuditInput, mut doc: Document) -> FullAuditOu
   let is_desktop = input.options.form_factor.eq_ignore_ascii_case("desktop");
   let (vw, vh) = if is_desktop { (1350.0f32, 940.0f32) } else { (412.0f32, 823.0f32) };
 
-  // Determine whether CSS is even needed if `onlyCategories` excludes accessibility & performance
-  let css_needed = input.options.include_css
-    && match &input.options.only_categories {
+  let want_cat = |name: &str| -> bool {
+    match &input.options.only_categories {
       None => true,
-      Some(cats) => cats.iter().any(|c| {
-        matches!(
-          c.to_ascii_lowercase().as_str(),
-          "accessibility" | "performance" | "best-practices" | "agentic-browsing"
-        )
-      }),
-    };
+      Some(list) => list.iter().any(|c| c.eq_ignore_ascii_case(name)),
+    }
+  };
+  let want_seo = want_cat("seo");
+  let want_a11y = want_cat("accessibility");
+  let want_bp = want_cat("best-practices");
+  let want_perf = want_cat("performance");
+  let agentic_category = want_cat("agentic-browsing");
+  let want_agentic = input.options.include_agentic && agentic_category;
+  let css_needed = input.options.include_css && (want_a11y || want_perf || want_bp || agentic_category);
+  if css_needed || want_a11y || want_agentic || want_perf {
+    doc.prepare_audit_visibility();
+  }
 
   let synthetic_root_class = if js.head_adds_dark {
     Some("dark")
@@ -153,18 +158,6 @@ fn run_audit_with_document(input: &AuditInput, mut doc: Document) -> FullAuditOu
     vh,
     input.options.include_layout && css_needed,
   );
-
-  let want_cat = |name: &str| -> bool {
-    match &input.options.only_categories {
-      None => true,
-      Some(list) => list.iter().any(|c| c.eq_ignore_ascii_case(name)),
-    }
-  };
-  let want_seo = want_cat("seo");
-  let want_a11y = want_cat("accessibility");
-  let want_bp = want_cat("best-practices");
-  let want_perf = want_cat("performance");
-  let want_agentic = input.options.include_agentic && want_cat("agentic-browsing");
 
   let mut audit_map: BTreeMap<String, AuditResult> = BTreeMap::new();
 
@@ -783,6 +776,42 @@ mod tests {
         only_categories: None,
       },
     }
+  }
+
+  #[test]
+  fn aria_hidden_still_exposes_rendered_focus_targets() {
+    let out = run_audit(&minimal_input(
+      r#"<html><body>
+        <div id="rendered" aria-hidden="true"><button>Send</button></div>
+        <div hidden><div id="hidden" aria-hidden="true"><button>Clear</button></div></div>
+      </body></html>"#,
+    ));
+    let rule = out.axe.violations.iter().find(|v| v.id == "aria-hidden-focus").unwrap();
+    let targets: Vec<_> = rule.nodes.iter().flat_map(|n| &n.target).collect();
+    assert_eq!(targets, ["div#rendered"]);
+  }
+
+  #[test]
+  fn image_alt_respects_nested_disclosures_and_hidden_ancestors() {
+    let input = minimal_input(
+      r#"<html><body><details>
+        <p><img id="before"></p>
+        <summary><span><img id="first"></span></summary>
+        <summary><img id="second"></summary>
+        <details open><summary><img id="nested"></summary></details>
+      </details>
+      <details open><div><img id="open"></div></details>
+      <div aria-hidden="true"><span aria-hidden="false"><img id="aria"></span></div>
+      <div inert><img id="inert"></div>
+      <div hidden><img id="hidden"></div>
+      <template><img id="template"></template>
+      <template shadowrootmode="open"><img id="shadow"></template>
+      </body></html>"#,
+    );
+    let out = run_audit(&input);
+    let images = out.axe.violations.iter().find(|v| v.id == "image-alt").unwrap();
+    let targets: Vec<_> = images.nodes.iter().flat_map(|n| &n.target).collect();
+    assert_eq!(targets, ["img#first", "img#open", "img#shadow"]);
   }
 
   #[cfg(feature = "css")]
