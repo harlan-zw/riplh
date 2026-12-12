@@ -112,7 +112,9 @@ async function* scanRecords(options, summary, signal) {
     ])
     browser = createBrowserLayer(await launchBrowser())
   }
-  const auditor = scanAuditor({ ...options, browser }, requests)
+  const refill = options.layer === 'static' && !options.delayMs
+  const crawlWindow = refill && options.crawl ? { pages: new Map(), redirected: false } : undefined
+  const auditor = scanAuditor({ ...options, browser, crawlWindow }, requests)
   const visitPageLinks = options.crawl && (await import('./scan-links.mjs')).visitPageLinks
   const seen = new Set()
   const finalUrls = new Set()
@@ -185,8 +187,13 @@ async function* scanRecords(options, summary, signal) {
     }
   }
 
-  // Static URL lists have no pending discovery I/O or browser decisions between batches.
-  const refill = options.urls && options.layer === 'static' && !options.delayMs
+  function startPage(url) {
+    const page = { url }
+    crawlWindow?.pages.set(url, page)
+    page.result = auditPage(auditor, url, options.crawl)
+    return page
+  }
+
   let firstBatch = true
   try {
     while (succeeded + failed < options.limit) {
@@ -203,10 +210,19 @@ async function* scanRecords(options, summary, signal) {
       if (!firstBatch && options.delayMs)
         await delay(options.delayMs, undefined, { signal })
       firstBatch = false
-      const audits = batch.map(url => auditPage(auditor, url, options.crawl))
+      if (crawlWindow)
+        crawlWindow.redirected = false
+      const audits = batch.map(startPage)
       // Consume in queue order so network timing cannot reorder siblings or their children.
       while (audits.length) {
-        const { record, document, blocked, nonHtml } = await audits.shift()
+        const current = audits.shift()
+        const { record, document, blocked, nonHtml } = await current.result
+        crawlWindow?.pages.delete(current.url)
+        // A preceding page may have reached this URL while both were pending.
+        if (crawlWindow && finalUrls.has(current.url)) {
+          discovery.duplicates++
+          continue
+        }
         if (blocked) {
           skipRobots(blocked.reason)
           continue
@@ -233,11 +249,13 @@ async function* scanRecords(options, summary, signal) {
           }
         }
         yield `${JSON.stringify(record)}\n`
-        // Wait for the consumer before starting another page. Count pending audits against the limit.
-        if (refill && !seedsDone && succeeded + failed + audits.length < options.limit) {
+        // Refill after output so a slow reader still applies backpressure.
+        // Drain redirects first, then fill all slots from the updated link queue.
+        const canRefill = options.urls ? !seedsDone : crawlWindow && !crawlWindow.redirected && audits.length > 0
+        if (refill && canRefill && succeeded + failed + audits.length < options.limit) {
           const url = await nextPage()
           if (url)
-            audits.push(auditPage(auditor, url, options.crawl))
+            audits.push(startPage(url))
         }
       }
     }

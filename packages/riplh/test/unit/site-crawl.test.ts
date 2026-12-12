@@ -45,6 +45,92 @@ function page(links = '') {
 }
 
 describe('built CLI crawl and robots handling', () => {
+  it('refills a static crawl before a slow sibling finishes in queue order', async () => {
+    const third = Promise.withResolvers<void>()
+    const events: string[] = []
+    const origin = await serve(async (request, response) => {
+      if (request.url === '/slow') {
+        await Promise.race([third.promise, delay(2000, undefined, { ref: false })])
+        events.push('finished slow')
+      }
+      if (request.url === '/third') {
+        events.push('started third')
+        third.resolve()
+      }
+      const links = request.url === '/' ? '<a href="/fast">A</a><a href="/slow">B</a><a href="/third">C</a>' : ''
+      response.writeHead(200, { 'content-type': 'text/html' }).end(page(links))
+    })
+
+    const records = await scan(['--crawl', origin, '--concurrency', '2'])
+    expect(events).toEqual(['started third', 'finished slow'])
+    expect(records.slice(0, -1).map(row => row.url)).toEqual(['/', '/fast', '/slow', '/third'].map(path => origin + path))
+  })
+
+  it.each([2, 3])('counts a late redirect target once at concurrency %i and keeps the next distinct page', async (concurrency) => {
+    const requested: string[] = []
+    const origin = await serve(async (request, response) => {
+      requested.push(request.url!)
+      if (request.url === '/alias') {
+        await delay(100)
+        response.writeHead(302, { location: '/target' }).end()
+        return
+      }
+      const links = request.url === '/' ? ['fast', 'alias', 'target', 'other'].map(path => `<a href="/${path}">Link</a>`).join('') : ''
+      response.writeHead(200, { 'content-type': 'text/html' }).end(page(links))
+    })
+
+    const records = await scan(['--crawl', origin, '--concurrency', String(concurrency), '--limit', '4'])
+    expect(records.slice(0, -1).map(row => row.url)).toEqual(['/', '/fast', '/alias', '/other'].map(path => origin + path))
+    expect(records[2].report.lhr.finalUrl).toBe(`${origin}/target`)
+    expect(records.at(-1)).toMatchObject({ succeeded: 4, duplicates: 1, limited: false, complete: true })
+    expect(requested.filter(path => path === '/target')).toHaveLength(1)
+  })
+
+  it('preserves a missing content type when sharing a redirect target', async () => {
+    const origin = await serve((request, response) => {
+      if (request.url === '/alias')
+        response.writeHead(301, { location: '/target' }).end()
+      else
+        response.end(page(request.url === '/' ? '<a href="/alias">Alias</a><a href="/target">Target</a>' : ''))
+    })
+    const records = await scan(['--crawl', origin, '--concurrency', '2'])
+    expect(records[1].report.lhr.finalUrl).toBe(`${origin}/target`)
+    expect(records.at(-1)).toMatchObject({ succeeded: 2, duplicates: 1 })
+  })
+
+  it('preserves the final URL for empty responses after a redirect with a fragment', async () => {
+    const origin = await serve((request, response) => {
+      if (request.url === '/alias')
+        response.writeHead(302, { location: '/empty#fragment' }).end()
+      else if (request.url === '/empty')
+        response.writeHead(204, { 'content-type': 'text/html' }).end()
+      else
+        response.writeHead(200, { 'content-type': 'text/html' }).end(page('<a href="/alias">Alias</a><a href="/empty">Empty</a>'))
+    })
+    const records = await scan(['--crawl', origin, '--concurrency', '2'])
+    expect(records[1].report.lhr.finalUrl).toBe(`${origin}/empty`)
+    expect(records.at(-1)).toMatchObject({ succeeded: 2, duplicates: 1 })
+  })
+
+  it('finishes a redirect loop between pending pages and reaches the following page', async () => {
+    const origin = await serve((request, response) => {
+      if (request.url === '/a' || request.url === '/b') {
+        response.writeHead(302, { location: request.url === '/a' ? '/b' : '/a' }).end()
+        return
+      }
+      const links = request.url === '/' ? '<a href="/a">A</a><a href="/b">B</a><a href="/last">Last</a>' : ''
+      response.writeHead(200, { 'content-type': 'text/html' }).end(page(links))
+    })
+    const records = await scan(['--crawl', origin, '--concurrency', '2'], '', 1)
+    expect(records).toMatchObject([
+      { url: `${origin}/`, status: 'ok' },
+      { url: `${origin}/a`, status: 'error', error: expect.stringContaining('Too many redirects') },
+      { url: `${origin}/b`, status: 'error', error: expect.stringContaining('Too many redirects') },
+      { url: `${origin}/last`, status: 'ok' },
+      { type: 'summary', failed: 2, succeeded: 2 },
+    ])
+  })
+
   it('crawls in breadth-first link order despite concurrent responses and fetches each HTML page once', async () => {
     const outsideRequests: string[] = []
     const outside = await serve((request, response) => {
