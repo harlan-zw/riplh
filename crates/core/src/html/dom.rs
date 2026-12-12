@@ -146,12 +146,24 @@ impl ElementData {
   }
 
   pub fn is_hidden_attr(&self) -> bool {
-    self.has_attr("hidden")
-      || self.has_attr("popover")
-      || (self.tag == "dialog" && !self.has_attr("open"))
-      || self
-        .attr("aria-hidden")
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+    self.is_visual_hidden_attr() || self.is_aria_hidden()
+  }
+
+  fn is_aria_hidden(&self) -> bool {
+    self.attr("aria-hidden").is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+  }
+
+  fn visibility(&self) -> Visibility {
+    if self.is_visual_hidden_attr()
+      || matches!(self.tag.as_str(), "head" | "script" | "style" | "noscript")
+      || (self.tag == "template" && !self.is_declarative_shadow_template())
+    {
+      Visibility::Hidden
+    } else if self.has_attr("inert") || self.is_aria_hidden() {
+      Visibility::HiddenFromA11y
+    } else {
+      Visibility::Visible
+    }
   }
 
   /// Visual-only hidden check (does NOT hide `aria-hidden="true"` icons/SVGs from 2D layout!).
@@ -198,9 +210,18 @@ impl Node {
   }
 }
 
+// A child inherits the more restrictive of its own and its parent's visibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Visibility {
+  Visible,
+  HiddenFromA11y,
+  Hidden,
+}
+
 #[derive(Debug, Clone)]
 pub struct Document {
   pub nodes: Vec<Node>,
+  audit_visibility: Vec<Visibility>,
   pub doctype: Option<DoctypeInfo>,
   pub html_node: Option<NodeId>,
   pub head_node: Option<NodeId>,
@@ -233,6 +254,7 @@ impl Document {
 
     let mut doc = Self {
       nodes: Vec::with_capacity((html.len() / 32).clamp(64, MAX_DOM_NODES)),
+      audit_visibility: Vec::new(),
       doctype: None,
       html_node: None,
       head_node: None,
@@ -717,43 +739,57 @@ impl Document {
     false
   }
 
-  /// Check if node or any ancestor has `hidden`, `inert`, `aria-hidden="true"`, closed `<details>`, or `<template>`/`<head>`.
-  pub fn is_dom_hidden(&self, node_id: NodeId) -> bool {
-    if self.is_in_closed_details(node_id) {
-      return true;
-    }
-    let mut cur = Some(node_id);
-    while let Some(id) = cur {
-      if let Some(el) = self.element(id)
-        && (el.is_hidden_attr()
-          || el.has_attr("inert")
-          || matches!(el.tag.as_str(), "head" | "script" | "style" | "noscript")
-          || (el.tag == "template" && !el.is_declarative_shadow_template()))
-        {
-          return true;
+  /// Build only for the owned audit document, after the last scripted edit.
+  pub(crate) fn prepare_audit_visibility(&mut self) {
+    let mut visibility = vec![Visibility::Visible; self.nodes.len()];
+    // Parents precede their children, including nodes grafted by prepaint scripts.
+    for node in &self.nodes {
+      let Some(parent) = node.parent else { continue };
+      let inherited = visibility[parent].max(visibility[node.id]);
+      visibility[node.id] = inherited;
+      if inherited == Visibility::Hidden {
+        continue;
+      }
+      let Some(el) = node.as_element() else { continue };
+      visibility[node.id] = inherited.max(el.visibility());
+      if el.tag == "details" && !el.has_attr("open") {
+        let mut seen_summary = false;
+        for child in self.children(node.id) {
+          if !seen_summary && self.element(child).is_some_and(|e| e.tag == "summary") {
+            seen_summary = true;
+          } else {
+            visibility[child] = Visibility::Hidden;
+          }
         }
-      cur = self.nodes[id].parent;
+      }
     }
-    false
+    self.audit_visibility = visibility;
+  }
+
+  fn visibility(&self, node_id: NodeId) -> Visibility {
+    if let Some(&visibility) = self.audit_visibility.get(node_id) {
+      return visibility;
+    }
+    // Standalone documents are mutable and have no audit index.
+    if self.is_in_closed_details(node_id) {
+      return Visibility::Hidden;
+    }
+    std::iter::once(node_id)
+      .chain(self.ancestors(node_id))
+      .filter_map(|id| self.element(id))
+      .map(ElementData::visibility)
+      .max()
+      .unwrap_or(Visibility::Visible)
+  }
+
+  /// Check the node and its ancestors for accessibility exclusions.
+  pub fn is_dom_hidden(&self, node_id: NodeId) -> bool {
+    self.visibility(node_id) != Visibility::Visible
   }
 
   /// Visual DOM hidden check for 2D layout (preserves `aria-hidden="true"` icons inside buttons/links!).
   pub fn is_visually_dom_hidden(&self, node_id: NodeId) -> bool {
-    if self.is_in_closed_details(node_id) {
-      return true;
-    }
-    let mut cur = Some(node_id);
-    while let Some(id) = cur {
-      if let Some(el) = self.element(id)
-        && (el.is_visual_hidden_attr()
-          || matches!(el.tag.as_str(), "head" | "script" | "style" | "noscript")
-          || (el.tag == "template" && !el.is_declarative_shadow_template()))
-        {
-          return true;
-        }
-      cur = self.nodes[id].parent;
-    }
-    false
+    self.visibility(node_id) == Visibility::Hidden
   }
 
   /// Generate a compact CSS selector path like Lighthouse/axe (`html > body > main > a.cta`).
