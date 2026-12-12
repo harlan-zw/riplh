@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer'
 import { createAuditor, isHtmlContentType } from 'riplh'
 import { httpUrl } from './scan-discovery.mjs'
 import { createRobotsPolicy, ROBOTS_USER_AGENT } from './scan-robots.mjs'
@@ -128,9 +129,28 @@ export function scanAuditor(options, requests) {
       const headers = new Headers(init.headers)
       headers.set('user-agent', `${headers.get('user-agent') ?? ''} ${ROBOTS_USER_AGENT}`.trim())
       const scope = page || options.sameOriginAssets ? requests.origin : null
-      const response = await requests.fetch(input, { ...init, headers }, scope)
-      if (page && redirectStatuses.has(response.status))
+      const crawl = page ? options.crawlWindow : undefined
+      const pending = crawl?.pages.get(input.href)
+      if (pending?.response) {
+        // An earlier page redirected to a URL we already started. Only share
+        // terminal HTML. Following a redirect must never wait on its own audit.
+        const source = await pending.response
+        if (redirectStatuses.has(source.status))
+          return source
+        const { document } = await pending.result
+        // A string body would add text/plain when the original omitted its type.
+        if (document)
+          return source.body ? new Response(Buffer.from(document.html), source) : source
+      }
+      const result = requests.fetch(input, { ...init, headers }, scope)
+      if (pending)
+        pending.response = result
+      const response = await result
+      if (page && redirectStatuses.has(response.status)) {
+        if (crawl)
+          crawl.redirected = true
         return response
+      }
       if (!response.ok) {
         await response.body?.cancel()
         if (page)
