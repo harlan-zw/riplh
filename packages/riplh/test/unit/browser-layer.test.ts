@@ -571,6 +571,99 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     await auditor.close()
   })
 
+  it.each([
+    [0, 0],
+    [40, 0],
+    [120, 132],
+  ] as const)('uses the current page FCP and the observed text delay of %i ms', async (delay, expected) => {
+    const mock = createMockCdpTransport({
+      [page1]: { html: html1, fcp: 300, lcp: 300 + delay },
+    })
+    const auditor = createAuditor({
+      fetch: mockFetch,
+      browser: createBrowserLayer(mock.transport, { quietMs: 0 }),
+      layer: 'auto',
+      options: { includeLayout: true },
+    })
+    try {
+      await auditor.auditUrl(page1)
+      const control = await auditor.auditUrl(page2, { layer: 'static' })
+      const result = await auditor.auditUrl(page2)
+      const fcp = result.lhr.audits['first-contentful-paint']!.numericValue!
+      const lcp = result.lhr.audits['largest-contentful-paint']!
+      expect(control.lhr.audits['largest-contentful-paint']!.numericValue).toBeGreaterThan(control.lhr.audits['first-contentful-paint']!.numericValue!)
+      expect(result.layer).toBe('hybrid-deduped')
+      expect(lcp.numericValue).toBe(fcp + expected)
+      expect(lcp.explanation).toContain(page1)
+      expect(result.lhr.audits['lcp-breakdown-insight']!.displayValue).toContain(`LCP ${fcp + expected} ms`)
+      const field = await auditor.auditUrl(page2, { crux: { lcpMs: 3810 } })
+      expect(field.lhr.audits['largest-contentful-paint']!.numericValue).toBe(3810)
+      const snapshot = await auditor.auditUrl(page2, { options: { gatherMode: 'snapshot' } })
+      expect(snapshot.lhr.audits['largest-contentful-paint']!.scoreDisplayMode).toBe('notApplicable')
+      expect(mock.navigations).toEqual([page1])
+    }
+    finally {
+      await auditor.close()
+    }
+  })
+
+  it.each([
+    ['new CSS', html1, html2.replace('</head>', '<link rel="stylesheet" href="/other.css"></head>')],
+    ['a larger DOM', html1, html2.replace('</main>', `${'<p>extra content</p>'.repeat(25)}</main>`)],
+    ['a source layout that disagrees with Chrome', html1.replace('<main>', '<main><img width="400" height="650" src="/hero.webp">'), html2],
+  ])('keeps the page estimate with %s', async (_, source, html) => {
+    const mock = createMockCdpTransport({ [page1]: { html: source, fcp: 300, lcp: 300 } })
+    const auditor = createAuditor({
+      fetch: mockFetch,
+      browser: createBrowserLayer(mock.transport, { quietMs: 0 }),
+      layer: 'auto',
+      options: { includeLayout: true },
+    })
+    try {
+      await auditor.auditUrl(page1)
+      const result = await auditor.auditUrl(page2, { prefetchedDocument: { html } })
+      expect(result.layer).toBe('hybrid-deduped')
+      expect(result.lhr.audits['largest-contentful-paint']!.numericValue).toBeGreaterThan(result.lhr.audits['first-contentful-paint']!.numericValue!)
+    }
+    finally {
+      await auditor.close()
+    }
+  })
+
+  it('remeasures a slow image hero on an otherwise identical bundle within the origin budget', async () => {
+    const hero = `${origin}/hero.webp`
+    const html = html2.replace('<main>', `<main><img width="400" height="650" src="${hero}" loading="lazy">`)
+    const mock = createMockCdpTransport({
+      [page1]: { html: html1, fcp: 300, lcp: 300 },
+      [page2]: { html, fcp: 300, lcp: 2400, lcpUrl: hero },
+    })
+    const auditor = createAuditor({
+      fetch: async (input, init) => String(input) === hero
+        ? new Response('RIFF', { status: 206, headers: { 'content-type': 'image/webp', 'content-range': 'bytes 0-3/300000' } })
+        : mockFetch(input, init),
+      browser: createBrowserLayer(mock.transport, { quietMs: 0 }),
+      layer: 'auto',
+      options: { includeLayout: true },
+    })
+    try {
+      await auditor.auditUrl(page1)
+      const prefetchedDocument = { html, ttfbMs: 1500 }
+      const capped = await auditor.auditUrl(page2, { prefetchedDocument, maxBrowserRunsPerOrigin: 1 })
+      expect(capped.stats.lcpCandidate).toBe('image')
+      expect(capped.lhr.audits['largest-contentful-paint']!.numericValue).toBeGreaterThan(2500)
+      expect(capped.browserProvenance?.budgetFallback).toBe(true)
+      const concurrent = await Promise.all([
+        auditor.auditUrl(page2, { prefetchedDocument }),
+        auditor.auditUrl(page2, { prefetchedDocument }),
+      ])
+      expect(concurrent.map(r => r.layer).sort()).toEqual(['browser', 'hybrid-deduped'])
+      expect(mock.navigations).toEqual([page1, page2])
+    }
+    finally {
+      await auditor.close()
+    }
+  })
+
   it('ignores Next.js App Router and SvelteKit hydration scripts in computeJsFingerprint and reuses cached verdicts despite heavyJsTbtRisk', async () => {
     const origin = 'https://next-dedupe.test'
     const page1 = `${origin}/`

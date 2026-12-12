@@ -134,7 +134,7 @@ const auditor = createAuditor({
 
 try {
   const home = await auditor.auditUrl('https://example.com/') // layer: 'browser'
-  const docs = await auditor.auditUrl('https://example.com/docs') // layer: 'hybrid-deduped' (same JS bundle)
+  const docs = await auditor.auditUrl('https://example.com/docs') // 'hybrid-deduped' if Auto reuses the browser result
   const fast = await auditor.auditUrl('https://example.com/about', { layer: 'static' }) // force Layer 1
 }
 finally {
@@ -145,9 +145,14 @@ finally {
 | Layer | Behavior |
 | --- | --- |
 | `static` | Layer 1 Rust/WASM only (`~3 ms`, zero browser). Default when no `browser` is provided. |
-| `auto` | Runs Layer 1 first, dedupes bundle-level browser verdicts by JS fingerprint across pages, and runs Layer 2 on new bundles, large DOM jumps (`>1.5x`), or CSR pages. Default when `browser` is provided. |
+| `auto` | Default with `browser`. Reuses Chrome results across similar scripts and layouts. Renders empty app shells in Chrome. |
 | `escalate` | Runs Layer 1 only on SSR pages; escalates to Layer 2 only when `needsBrowser` triggers. |
 | `browser` | Always runs Layer 2 thin Chrome gap-filling + Layer 1 Rust/WASM with shared HTTP/asset caching. |
+
+For similar text pages, Auto can estimate Largest Contentful Paint (LCP) from each page's own first paint.
+It uses the delay Chrome observed on the earlier page only if the new page adds no stylesheets.
+If a slow LCP switches between text and an image, Auto can check the new page in Chrome.
+This check counts toward `maxBrowserRunsPerOrigin` (default `4`).
 
 ### Headless site scan
 
