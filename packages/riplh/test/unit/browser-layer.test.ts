@@ -520,7 +520,44 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     await auditor.close()
   })
 
-  it('counts queued long tasks from child frames and clips work to first contentful paint', async () => {
+  it.each([
+    {
+      scenario: 'counts queued child frames but excludes later parent work',
+      delivered: [{ name: 'self', startTime: 220, duration: 160 }],
+      queued: [
+        { name: 'same-origin-descendant', startTime: 400, duration: 100 },
+        { name: 'cross-origin-descendant', startTime: 510, duration: 400 },
+        { name: 'self', startTime: 920, duration: 500 },
+      ],
+      expected: 30 + 50 + 350,
+      shared: 430,
+    },
+    {
+      scenario: 'counts the first batch when long tasks delay the observer past inspection',
+      delivered: [],
+      queued: [
+        { name: 'self', startTime: 100, duration: 90 },
+        { name: 'self', startTime: 400, duration: 620 },
+        { name: 'self', startTime: 1030, duration: 230 },
+      ],
+      expected: 570 + 180,
+      shared: null,
+    },
+    {
+      scenario: 'recovers early blocking work even if Chrome reported a task before paint',
+      delivered: [{ name: 'self', startTime: 80, duration: 120 }],
+      queued: [{ name: 'self', startTime: 460, duration: 650 }],
+      expected: 600,
+      shared: null,
+    },
+    {
+      scenario: 'includes queued work in the first settle window without counting earlier work twice',
+      delivered: [{ name: 'self', startTime: 340, duration: 90 }],
+      queued: [{ name: 'self', startTime: 470, duration: 650 }],
+      expected: 40 + 600,
+      shared: 40,
+    },
+  ])('$scenario', async ({ delivered, queued, expected, shared }) => {
     const mock = createMockCdpTransport({ [page1]: { html: html1 } })
     const send = mock.transport.send
     const context = {
@@ -533,12 +570,9 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
         private queued: unknown[] = []
         observe({ type }: { type: string }) {
           if (type === 'longtask') {
-            this.callback({ getEntries: () => [{ name: 'self', startTime: 220, duration: 160 }] })
-            this.queued.push(
-              { name: 'same-origin-descendant', startTime: 400, duration: 100 },
-              { name: 'cross-origin-descendant', startTime: 510, duration: 400 },
-              { name: 'self', startTime: 920, duration: 500 },
-            )
+            if (delivered.length)
+              this.callback({ getEntries: () => delivered })
+            this.queued.push(...queued)
           }
         }
 
@@ -558,9 +592,18 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     try {
       const first = await auditor.auditUrl(page1)
       const sibling = await auditor.auditUrl(page2)
-      // 30 ms after FCP plus 50 and 350 ms in frames. The parent keeps its existing cutoff.
-      expect(first.lhr.audits['total-blocking-time']!.numericValue).toBe(430)
-      expect(sibling.lhr.audits['total-blocking-time']!.numericValue).toBe(430)
+      const repeat = await auditor.auditUrl(page1)
+      expect(first.lhr.audits['total-blocking-time']!.numericValue).toBe(expected)
+      expect(repeat.lhr.audits['total-blocking-time']!.numericValue).toBe(expected)
+      expect(sibling.browserProvenance?.inheritedFrom).toBe(page1)
+      if (shared === null) {
+        expect(sibling.lhr.audits['total-blocking-time']!.scoreDisplayMode).toBe('notApplicable')
+        const estimate = await auditor.auditUrl(page2, { options: { experimentalTbt: true } })
+        expect(estimate.lhr.audits['total-blocking-time']!.numericValue).toBe(estimate.needsBrowser.predictedTbtMs)
+      }
+      else {
+        expect(sibling.lhr.audits['total-blocking-time']!.numericValue).toBe(shared)
+      }
       expect(mock.navigations).toEqual([page1])
     }
     finally {

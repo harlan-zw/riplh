@@ -378,6 +378,8 @@ export interface BundleBrowserVerdict {
   geoOnStart: boolean
   notifOnStart: boolean
   tbtMs: number | null
+  /** Override for other URLs. A null value leaves the page's own TBT audit intact. */
+  sharedTbtMs?: number | null
   cls?: number | null
   /** For text, retain the modeled delay after first paint, never an absolute paint time. */
   paint?: { kind: 'image' } | { kind: 'text', delayMs: number, stylesheetUrls: string[] }

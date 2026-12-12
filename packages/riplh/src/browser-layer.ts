@@ -149,9 +149,11 @@ const OBSERVER_SCRIPT = `
     obs.cls = co;
     obs.recordCls = recordCls;
   } catch {}
-  const recordTasks = (entries) => {
+  const recordTasks = (entries, queued = false) => {
     for (const e of entries) {
-      m.longTasks.push({ start: e.startTime, duration: e.duration });
+      const task = { start: e.startTime, duration: e.duration };
+      if (queued && e.name === 'self') task.pageOnly = true;
+      m.longTasks.push(task);
     }
   };
   try {
@@ -186,19 +188,25 @@ const OBSERVER_SCRIPT = `
 const DOM_INSPECT_EXPRESSION = `(() => {
   try {
     const obs = window.__riplhObs;
-    // A child frame can block the parent's observer callback until inspection.
-    // Keep the parent's existing cutoff for its own tasks.
-    if (obs?.lt && obs.recordTasks) {
-      obs.recordTasks(obs.lt.takeRecords().filter(e =>
-        e.name === 'same-origin-descendant' || e.name === 'cross-origin-descendant'
-      ));
-    }
     if (obs?.lcp && obs.recordLcp) obs.recordLcp(obs.lcp.takeRecords());
     if (obs?.cls && obs.recordCls) obs.recordCls(obs.cls.takeRecords());
     if (obs?.paint && window.__riplhCdp && window.__riplhCdp.fcp === null) {
       for (const e of performance.getEntriesByType('paint')) {
         if (e.name === 'first-contentful-paint') window.__riplhCdp.fcp = e.startTime;
       }
+    }
+    if (obs?.lt && obs.recordTasks) {
+      // Early work can block delivery of the entire observer batch. Recover it
+      // when it overlaps the first quiet window after FCP. Later work on the
+      // parent page still needs an observer callback, unlike child frames.
+      const pending = obs.lt.takeRecords();
+      const fcp = window.__riplhCdp?.fcp;
+      const early = fcp != null && pending.some(e => e.name === 'self' &&
+        e.startTime < fcp + ${DEFAULT_QUIET_MS} && e.startTime + e.duration > fcp);
+      obs.recordTasks(pending.filter(e =>
+        (early && e.name === 'self') ||
+        e.name === 'same-origin-descendant' || e.name === 'cross-origin-descendant'
+      ), true);
     }
   } catch {}
 
@@ -1273,7 +1281,7 @@ interface CdpMetricsSnapshot {
   lcpLoadTime?: number
   lcpTag?: string
   cls?: number
-  longTasks?: Array<{ start: number, duration: number }>
+  longTasks?: Array<{ start: number, duration: number, pageOnly?: boolean }>
   geoOnStart?: boolean
   notifOnStart?: boolean
 }
@@ -1426,8 +1434,9 @@ export function applyBundleVerdict(
       updateTextLcpBreakdown(lhr, estimate)
     }
   }
-  if (verdict.tbtMs !== null && (ratio <= threshold || lowTbtSafe)) {
-    setTbtAudit(lhr, verdict.tbtMs, verdict.formFactor === 'desktop', `Inherited from ${verdict.sourceUrl} (${reason})`)
+  const tbtMs = verdict.sourceUrl !== lhr.finalUrl && verdict.sharedTbtMs !== undefined ? verdict.sharedTbtMs : verdict.tbtMs
+  if (tbtMs !== null && (ratio <= threshold || lowTbtSafe)) {
+    setTbtAudit(lhr, tbtMs, verdict.formFactor === 'desktop', `Inherited from ${verdict.sourceUrl} (${reason})`)
   }
   const hasClsAlready = lhr.audits['cumulative-layout-shift']?.score !== null && lhr.audits['cumulative-layout-shift']?.score !== undefined
   if (!hasClsAlready && verdict.cls !== null && verdict.cls !== undefined && (ratio <= threshold || verdict.cls <= 0.05)) {
@@ -2438,9 +2447,13 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
     const fcpFloor = metrics?.fcp ?? 0
     // Apply the long-task allowance only to time within the post-FCP window.
     let tbtMs = 0
+    let sharedTbtMs = 0
     for (const task of metrics.longTasks ?? []) {
       const afterFcp = task.start + task.duration - Math.max(task.start, fcpFloor)
-      tbtMs += Math.max(0, afterFcp - 50)
+      const blocking = Math.max(0, afterFcp - 50)
+      tbtMs += blocking
+      if (!task.pageOnly)
+        sharedTbtMs += blocking
     }
     setTbtAudit(out.lhr, tbtMs, isDesktop)
     setBinaryAudit(out.lhr, 'errors-in-console', 'Browser errors were logged to the console', consoleErrors.length === 0, consoleErrors.slice(0, 3).join('; '))
@@ -2529,6 +2542,9 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       geoOnStart: Boolean(metrics?.geoOnStart),
       notifOnStart: Boolean(metrics?.notifOnStart),
       tbtMs: Math.round(tbtMs),
+      // A pending task can depend on this page's startup. If it accounts for
+      // all blocking work, keep a sibling's own estimate instead of claiming zero.
+      ...(sharedTbtMs < tbtMs ? { sharedTbtMs: Math.round(sharedTbtMs) || null } : {}),
       cls: Math.round((metrics?.cls ?? 0) * 1000) / 1000,
       profile: hydratedProfile,
     }
