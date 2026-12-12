@@ -86,6 +86,33 @@ describe('visitPageLinks', () => {
     ])
   })
 
+  it('keeps links and a late base around large inline styles', async () => {
+    const css = 'p { color: red }\r\n'.repeat(5000)
+    const html = `<a href="first">First</a>
+      <STYLE media="screen">${css}</stylex><a href="hidden"></sTyLe >
+      <area href="second">
+      <style>${css}</style><a href="third">Third</a>
+      <base href="/shop/">`
+    expect(await collectLinks(html)).toEqual([
+      'https://example.test/shop/first',
+      'https://example.test/shop/second',
+      'https://example.test/shop/third',
+    ])
+    expect(await collectLinks(html, 1)).toEqual(['https://example.test/shop/first'])
+  })
+
+  it('keeps links after apparent style tags in attributes and inside SVG styles', async () => {
+    const padding = ' '.repeat(10000)
+    const html = `<p title="<style>">${padding}<a href="/html">HTML</a></style>
+      <svg><style>${padding}<a href="/svg"></a></style></svg>
+      <a href="/last">Last</a>`
+    expect(await collectLinks(html)).toEqual([
+      'https://example.test/html',
+      'https://example.test/svg',
+      'https://example.test/last',
+    ])
+  })
+
   it('ignores apparent links in attributes and trailing script data', async () => {
     expect(await collectLinks(`<a title="<a href='bad'>" href="ok">One</a>
       <script>const text = '<a href="hidden">'</script>`)).toEqual(['https://example.test/landing/ok'])
