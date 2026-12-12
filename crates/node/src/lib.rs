@@ -33,6 +33,8 @@ fn audit_json_impl(input_json: String) -> Result<String> {
   catch_panic(move || {
     let input: AuditInput = serde_json::from_str(&input_json)
       .map_err(|e| napi::Error::new(napi::Status::InvalidArg, format!("Invalid AuditInput JSON: {e}")))?;
+    // Release the wire buffer before allocating the DOM and layout tree.
+    drop(input_json);
     let result = run_audit(&input);
     serde_json::to_string(&result)
       .map_err(|e| napi::Error::new(napi::Status::GenericFailure, format!("Serialization error: {e}")))
@@ -41,7 +43,7 @@ fn audit_json_impl(input_json: String) -> Result<String> {
 
 fn audit_html_impl(url: String, html: String) -> Result<String> {
   catch_panic(move || {
-    let input = AuditInput::minimal(&url, &html);
+    let input = AuditInput::minimal(url, html);
     let result = run_audit(&input);
     serde_json::to_string(&result)
       .map_err(|e| napi::Error::new(napi::Status::GenericFailure, format!("Serialization error: {e}")))
@@ -52,6 +54,7 @@ fn analyze_asset_json_impl(input_json: String) -> Result<String> {
   catch_panic(move || {
     let input: AssetAnalyzeInput = serde_json::from_str(&input_json)
       .map_err(|e| napi::Error::new(napi::Status::InvalidArg, format!("Invalid AssetAnalyzeInput JSON: {e}")))?;
+    drop(input_json);
     let result = analyze_asset(&input);
     serde_json::to_string(&result)
       .map_err(|e| napi::Error::new(napi::Status::GenericFailure, format!("Serialization error: {e}")))
@@ -70,6 +73,7 @@ fn extract_page_snapshot_json_impl(input_json: String) -> Result<String> {
   catch_panic(move || {
     let input: PageSnapshotInput = serde_json::from_str(&input_json)
       .map_err(|e| napi::Error::new(napi::Status::InvalidArg, format!("Invalid PageSnapshotInput JSON: {e}")))?;
+    drop(input_json);
     let result = extract_page_snapshot(&input);
     serde_json::to_string(&result)
       .map_err(|e| napi::Error::new(napi::Status::GenericFailure, format!("Serialization error: {e}")))
@@ -80,6 +84,7 @@ fn finalize_page_audit_json_impl(input_json: String) -> Result<String> {
   catch_panic(move || {
     let input: FinalizePageInput = serde_json::from_str(&input_json)
       .map_err(|e| napi::Error::new(napi::Status::InvalidArg, format!("Invalid FinalizePageInput JSON: {e}")))?;
+    drop(input_json);
     let result = finalize_page_audit(&input);
     serde_json::to_string(&result)
       .map_err(|e| napi::Error::new(napi::Status::GenericFailure, format!("Serialization error: {e}")))

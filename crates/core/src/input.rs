@@ -225,10 +225,10 @@ fn default_navigation() -> String {
 }
 
 impl AuditInput {
-  pub fn minimal(url: &str, html: &str) -> Self {
+  pub fn minimal(url: impl Into<String>, html: impl Into<String>) -> Self {
     Self {
-      url: url.to_string(),
-      html: html.to_string(),
+      url: url.into(),
+      html: html.into(),
       final_url: None,
       status_code: 200,
       headers: HashMap::new(),

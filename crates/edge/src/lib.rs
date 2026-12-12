@@ -33,9 +33,11 @@ fn maybe_trigger_panic_probe(url: &str) {
 
 /// Run full audit from a JSON-serialized `AuditInput`, returning JSON-serialized `FullAuditOutput`.
 #[wasm_bindgen(js_name = "auditJson")]
-pub fn audit_json(input_json: &str) -> Result<String, JsValue> {
-  let input: AuditInput = serde_json::from_str(input_json)
+pub fn audit_json(input_json: String) -> Result<String, JsValue> {
+  let input: AuditInput = serde_json::from_str(&input_json)
     .map_err(|e| JsValue::from_str(&format!("Invalid AuditInput JSON: {e}")))?;
+  // Let the DOM and layout tree reuse the input allocation in linear memory.
+  drop(input_json);
   #[cfg(feature = "panic-probe")]
   maybe_trigger_panic_probe(&input.url);
   let result = run_audit(&input);
@@ -45,9 +47,10 @@ pub fn audit_json(input_json: &str) -> Result<String, JsValue> {
 
 /// Phase 0 / Site-wide asset cache: analyze one external JS/CSS/image URL ONCE per crawl/site.
 #[wasm_bindgen(js_name = "analyzeAssetJson")]
-pub fn analyze_asset_json(input_json: &str) -> Result<String, JsValue> {
-  let input: AssetAnalyzeInput = serde_json::from_str(input_json)
+pub fn analyze_asset_json(input_json: String) -> Result<String, JsValue> {
+  let input: AssetAnalyzeInput = serde_json::from_str(&input_json)
     .map_err(|e| JsValue::from_str(&format!("Invalid AssetAnalyzeInput JSON: {e}")))?;
+  drop(input_json);
   let result = analyze_asset(&input);
   serde_json::to_string(&result)
     .map_err(|e| JsValue::from_str(&format!("Serialization error: {e}")))
@@ -63,9 +66,10 @@ pub fn extract_subresource_manifest_json(url: &str, html: &str) -> Result<String
 
 /// Phase 1: run pure HTML/DOM/CSS/Taffy pass in RAM and return compact `PageSnapshot`.
 #[wasm_bindgen(js_name = "extractPageSnapshotJson")]
-pub fn extract_page_snapshot_json(input_json: &str) -> Result<String, JsValue> {
-  let input: PageSnapshotInput = serde_json::from_str(input_json)
+pub fn extract_page_snapshot_json(input_json: String) -> Result<String, JsValue> {
+  let input: PageSnapshotInput = serde_json::from_str(&input_json)
     .map_err(|e| JsValue::from_str(&format!("Invalid PageSnapshotInput JSON: {e}")))?;
+  drop(input_json);
   let result = extract_page_snapshot(&input);
   serde_json::to_string(&result)
     .map_err(|e| JsValue::from_str(&format!("Serialization error: {e}")))
@@ -73,9 +77,10 @@ pub fn extract_page_snapshot_json(input_json: &str) -> Result<String, JsValue> {
 
 /// Phase 2: zero-HTML merge of `StoredPageSnapshot` + cached site assets + site files.
 #[wasm_bindgen(js_name = "finalizePageAuditJson")]
-pub fn finalize_page_audit_json(input_json: &str) -> Result<String, JsValue> {
-  let input: FinalizePageInput = serde_json::from_str(input_json)
+pub fn finalize_page_audit_json(input_json: String) -> Result<String, JsValue> {
+  let input: FinalizePageInput = serde_json::from_str(&input_json)
     .map_err(|e| JsValue::from_str(&format!("Invalid FinalizePageInput JSON: {e}")))?;
+  drop(input_json);
   let result = finalize_page_audit(&input);
   serde_json::to_string(&result)
     .map_err(|e| JsValue::from_str(&format!("Serialization error: {e}")))
@@ -83,9 +88,9 @@ pub fn finalize_page_audit_json(input_json: &str) -> Result<String, JsValue> {
 
 /// Convenience entrypoint: audit raw HTML + URL with defaults, returning FullAuditOutput JSON string.
 #[wasm_bindgen(js_name = "auditHtml")]
-pub fn audit_html(url: &str, html: &str) -> Result<String, JsValue> {
+pub fn audit_html(url: String, html: String) -> Result<String, JsValue> {
   #[cfg(feature = "panic-probe")]
-  maybe_trigger_panic_probe(url);
+  maybe_trigger_panic_probe(&url);
   let input = AuditInput::minimal(url, html);
   let result = run_audit(&input);
   serde_json::to_string(&result)
