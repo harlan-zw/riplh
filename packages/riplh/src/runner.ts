@@ -219,12 +219,22 @@ function isEmptySpaHint(html: string, manifest: SubresourceManifest): boolean {
 
 export function createEngineApi(bindings: EngineBindings & {
   extractSubresourceManifestJson: (url: string, html: string) => string
+  auditWithHtmlAsync?: (inputJson: string, html: string) => Promise<string>
 }) {
   function audit(input: AuditInput): FullAuditOutput {
     return JSON.parse(bindings.auditJson(JSON.stringify(input))) as FullAuditOutput
   }
 
   async function auditAsync(input: AuditInput): Promise<FullAuditOutput> {
+    // Avoid escaping the document on the main thread. Keep JSON semantics for
+    // custom serializers and unpaired surrogates, which N-API would replace.
+    if (bindings.auditWithHtmlAsync && input && typeof input === 'object' && !('toJSON' in input)) {
+      const field = Object.getOwnPropertyDescriptor(input, 'html')
+      if (field?.enumerable && typeof field.value === 'string' && field.value.isWellFormed?.()) {
+        const raw = await bindings.auditWithHtmlAsync(JSON.stringify({ ...input, html: '' }), field.value)
+        return JSON.parse(raw) as FullAuditOutput
+      }
+    }
     const json = JSON.stringify(input)
     const raw = bindings.auditJsonAsync
       ? await bindings.auditJsonAsync(json)

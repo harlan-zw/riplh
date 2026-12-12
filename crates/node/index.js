@@ -773,13 +773,14 @@ if (
   }
 }
 
-const { analyzeAssetJson, analyzeAssetJsonAsync, auditHtml, auditHtmlAsync, auditJson, auditJsonAsync, clearStylesheetCache, extractPageSnapshotJson, extractPageSnapshotJsonAsync, extractSubresourceManifestJson, extractSubresourceManifestJsonAsync, finalizePageAuditJson, finalizePageAuditJsonAsync, hasStylesheet, registerStylesheet, registerStylesheetAsync } = nativeBinding
+const { analyzeAssetJson, analyzeAssetJsonAsync, auditHtml, auditHtmlAsync, auditJson, auditJsonAsync, auditWithHtmlAsync, clearStylesheetCache, extractPageSnapshotJson, extractPageSnapshotJsonAsync, extractSubresourceManifestJson, extractSubresourceManifestJsonAsync, finalizePageAuditJson, finalizePageAuditJsonAsync, hasStylesheet, registerStylesheet, registerStylesheetAsync } = nativeBinding
 export { analyzeAssetJson }
 export { analyzeAssetJsonAsync }
 export { auditHtml }
 export { auditHtmlAsync }
 export { auditJson }
 export { auditJsonAsync }
+export { auditWithHtmlAsync }
 export { clearStylesheetCache }
 export { extractPageSnapshotJson }
 export { extractPageSnapshotJsonAsync }
