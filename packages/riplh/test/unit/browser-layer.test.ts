@@ -1019,6 +1019,28 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     expect(matchBundleVerdict(vpGuide, [vpVerdict], { elementCount: 120 })).toBe(vpVerdict)
   })
 
+  it.each([149, 150])('counts %i visible characters before choosing whether to reuse Chrome results', async (length) => {
+    const hidden = 'hidden'.repeat(100)
+    const html = `<html><head><script src="${sharedJs}"></script></head><BODY>
+      <template>${hidden}</template><!--${hidden}--><style>/*${hidden}*/</style>
+      <p>${'a'.repeat(73)}</p> \n <p>${'b'.repeat(length - 74)}</p>
+    </BODY>${hidden}</html>`
+    const mock = createMockCdpTransport({ [page1]: { html: html1 }, [page2]: { html: html2 } })
+    const auditor = createAuditor({
+      fetch: mockFetch,
+      browser: createBrowserLayer(mock.transport, { quietMs: 0 }),
+      layer: 'auto',
+    })
+    try {
+      await auditor.auditUrl(page1)
+      const result = await auditor.auditUrl(page2, { prefetchedDocument: { html } })
+      expect(result.layer).toBe(length < 150 ? 'browser' : 'hybrid-deduped')
+    }
+    finally {
+      await auditor.close()
+    }
+  })
+
   it('short-circuits isEmptySpaHint in auto mode without fetching Layer 1 subresources and isolates multi-site Fetch.enable', async () => {
     const originA = 'https://site-a.test'
     const originB = 'https://site-b.test'

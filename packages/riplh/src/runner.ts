@@ -205,16 +205,28 @@ async function readBoundedBytes(res: Response, maxBytes: number): Promise<Uint8A
   return out
 }
 
-const BODY_SLICE_RE = /<body\b[^>]*>([\s\S]*?)(?:<\/body>|$)/i
-const STRIP_NON_VISIBLE_RE = /<(?:script|style|noscript|svg|template)\b[^>]*>[\s\S]*?<\/(?:script|style|noscript|svg|template)>|<!--[\s\S]*?-->|<[^>]+>/gi
-
 function isEmptySpaHint(html: string, manifest: SubresourceManifest): boolean {
   if (manifest.scriptUrls.length === 0)
     return false
-  const bodyMatch = BODY_SLICE_RE.exec(html)
-  const slice = bodyMatch ? bodyMatch[1]! : html
-  const visible = slice.replace(STRIP_NON_VISIBLE_RE, ' ').replace(/\s+/g, ' ').trim()
-  return visible.length < 150
+
+  const start = /<body\b[^>]*>/i.exec(html)
+  const body = start ? html.slice(start.index + start[0].length).split(/<\/body>/i, 1)[0]! : html
+  // Count visible runs with a single space between them. Once 150 characters
+  // are visible, the rest of the page cannot change the browser decision.
+  const separator = /<(?:script|style|noscript|svg|template)\b[^>]*>[\s\S]*?<\/(?:script|style|noscript|svg|template)>|<!--[\s\S]*?-->|<[^>]+>|\s+/gi
+  let cursor = 0
+  let visible = 0
+  for (const match of body.matchAll(separator)) {
+    if (match.index > cursor) {
+      visible += match.index - cursor + (visible ? 1 : 0)
+      if (visible >= 150)
+        return false
+    }
+    cursor = match.index + match[0].length
+  }
+  if (cursor < body.length)
+    visible += body.length - cursor + (visible ? 1 : 0)
+  return visible < 150
 }
 
 export function createEngineApi(bindings: EngineBindings & {
