@@ -170,6 +170,14 @@ cat pages.txt | riplh scan --urls - --desktop > scan.jsonl
 | `--layer <mode>` | Target audit layer: `static` (default), `auto`, `escalate`, or `browser`. |
 | `--same-origin-assets` | Restrict auditor subrequests to the scan origin. |
 
+If a long static crawl uses too much memory, try an [8 MiB V8 semi-space](https://nodejs.org/api/cli.html#--max-semi-space-sizesize-in-mib) for that scan.
+Compare peak memory and elapsed time with the same crawl using Node’s default.
+On memory-limited hosts, Node may already use a smaller value.
+
+```bash
+NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--max-semi-space-size=8" riplh scan --crawl https://example.com/ --limit 720 > scan.jsonl
+```
+
 <details>
 <summary><b>Discovery, robots.txt, and NDJSON output rules</b></summary>
 
