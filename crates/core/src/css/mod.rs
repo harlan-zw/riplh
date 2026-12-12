@@ -990,7 +990,7 @@ mod engine {
     current_layer_rank: u16,
     viewport_width_px: f64,
     dark_mode: bool,
-    dom_classes: &'a HashSet<String>,
+    dom_classes: &'a HashSet<&'a str>,
     dom_tags: &'a HashSet<&'a str>,
     dom_ids: &'a HashSet<&'a str>,
     dom_attrs: &'a HashSet<&'a str>,
@@ -1006,7 +1006,7 @@ mod engine {
 
   fn selector_list_possibly_matches(
     list: &SelectorList<DomSelectorImpl>,
-    dom_classes: &HashSet<String>,
+    dom_classes: &HashSet<&str>,
     dom_tags: &HashSet<&str>,
     dom_ids: &HashSet<&str>,
     dom_attrs: &HashSet<&str>,
@@ -1068,7 +1068,7 @@ mod engine {
       let state = input.state();
       // Fast-path check for single `.class` selector (80-90% of Tailwind rules!)
       if let Some(cls) = try_parse_single_class_selector(input) {
-        if !self.dom_classes.contains(&cls) {
+        if !self.dom_classes.contains(cls.as_str()) {
           return Ok(SelPrelude::SkipUnused(start_byte));
         }
         return Ok(SelPrelude::SimpleClass(cls, start_byte));
@@ -1094,7 +1094,7 @@ mod engine {
               .next()
               .unwrap_or("")
               .replace('\\', "");
-            if !cls_tok.is_empty() && self.dom_classes.contains(&cls_tok) {
+            if !cls_tok.is_empty() && self.dom_classes.contains(cls_tok.as_str()) {
               return Ok(SelPrelude::SkipUsed(start_byte, Some(cls_tok)));
             }
             return Ok(SelPrelude::SkipUnused(start_byte));
@@ -1774,7 +1774,7 @@ mod engine {
   struct DomFilter<'a> {
     viewport_width_px: f64,
     dark_mode: bool,
-    classes: &'a HashSet<String>,
+    classes: &'a HashSet<&'a str>,
     tags: &'a HashSet<&'a str>,
     ids: &'a HashSet<&'a str>,
     attrs: &'a HashSet<&'a str>,
@@ -1844,7 +1844,7 @@ mod engine {
       let state = input.state();
       if let Some(cls) = try_parse_single_class_selector(input) {
         if let Some(df) = self.dom_filter
-          && !df.classes.contains(&cls)
+          && !df.classes.contains(cls.as_str())
         {
           return Ok(SheetSelPrelude::Skip);
         }
@@ -1874,7 +1874,7 @@ mod engine {
               return Ok(SheetSelPrelude::Skip);
             }
             if let Some(df) = self.dom_filter
-              && !df.classes.contains(&cls_tok)
+              && !df.classes.contains(cls_tok.as_str())
             {
               return Ok(SheetSelPrelude::Skip);
             }
@@ -2516,26 +2516,25 @@ mod engine {
     opts: &CssOptions<'_>,
   ) -> StyleEngine {
     // 1) Collect DOM classes, tags, ids, attrs (~0.1ms) to skip 81-85% of unused Tailwind rules & score unused CSS accurately!
-    let mut dom_classes: HashSet<String> = HashSet::with_capacity(256);
+    let mut dom_classes: HashSet<&str> = HashSet::with_capacity(256);
     let mut dom_tags: HashSet<&str> = HashSet::with_capacity(64);
     let mut dom_ids: HashSet<&str> = HashSet::with_capacity(64);
     let mut dom_attrs: HashSet<&str> = HashSet::with_capacity(64);
     if let Some(synth) = opts.synthetic_root_class {
-      dom_classes.insert(synth.to_string());
+      dom_classes.insert(synth);
     }
-    for id in doc.element_ids() {
-      if let Some(el) = doc.element(id) {
-        dom_tags.insert(el.tag.as_str());
-        if let Some(eid) = el.id() {
-          dom_ids.insert(eid);
-        }
-        for (k, _) in &el.attrs {
-          dom_attrs.insert(k.as_str());
-        }
-        for cls in el.classes() {
-          if !dom_classes.contains(cls) {
-            dom_classes.insert(cls.to_string());
+    // Inline style attributes still cascade when there are no sheets to index.
+    if stylesheets.size_hint().1 != Some(0) {
+      for id in doc.element_ids() {
+        if let Some(el) = doc.element(id) {
+          dom_tags.insert(el.tag.as_str());
+          if let Some(eid) = el.id() {
+            dom_ids.insert(eid);
           }
+          for (k, _) in &el.attrs {
+            dom_attrs.insert(k.as_str());
+          }
+          dom_classes.extend(el.classes());
         }
       }
     }
@@ -2812,8 +2811,8 @@ mod engine {
       };
 
       // O(|dom_classes|) lookup into cached single-class rules (zero clones!)
-      for cls in &dom_classes {
-        if let Some(list) = sheet.simple_classes.get(cls.as_str()) {
+      for &cls in &dom_classes {
+        if let Some(list) = sheet.simple_classes.get(cls) {
           for sr in list {
             if !is_mq_active(sr.media_id) {
               continue;
@@ -2822,7 +2821,7 @@ mod engine {
             mark_layer_used(sr.layer_block_id, &mut layer_block_used);
             if !sr.decls.is_empty() {
               let layer_rank = remap_layer(sr.local_layer, &layer_remap);
-              simple_classes.entry(cls.as_str()).or_default().push(ActiveSimpleClassRule {
+              simple_classes.entry(cls).or_default().push(ActiveSimpleClassRule {
                 decls: &sr.decls,
                 order: order_base + sr.local_order,
                 layer_rank,
@@ -2946,7 +2945,7 @@ mod engine {
             Component::AttributeInNoNamespaceExists { local_name, .. } if attr_key.is_none() => {
               attr_key = Some(local_name.text.as_str());
             }
-            Component::NonTSPseudoClass(SimplePseudo::Root) => {
+            Component::Root | Component::NonTSPseudoClass(SimplePseudo::Root) => {
               is_root_only = true;
             }
             Component::Where(list) | Component::Is(list)
@@ -3010,6 +3009,7 @@ mod engine {
 
     let mut caches = SelectorCaches::default();
     let mut candidates: Vec<(usize, usize)> = Vec::with_capacity(32);
+    let needs_classes = !simple_classes.is_empty() || !by_class.is_empty() || !pseudo_content_classes.is_empty();
     let mut rule_used: Vec<bool> = vec![false; rules.len()];
     let mut ff_pool: Vec<String> = vec![String::new()]; // 0 = unset
     let mut ff_intern: HashMap<String, u32> = HashMap::new();
@@ -3136,7 +3136,7 @@ mod engine {
       // Collect matching declarations: (important, effective_layer_rank, specificity, order, &Decl)
       let mut matched_rules: Vec<(bool, u16, u32, usize, &Decl)> = Vec::new();
 
-      // Fast path 1: direct single `.class` rules (ZERO `selectors` overhead!)
+      // The synthetic class participates in matching, but cannot supply pseudo content.
       if el.tag == "html"
         && let Some(synth) = opts.synthetic_root_class
           && let Some(srules) = simple_classes.get(synth) {
@@ -3147,16 +3147,6 @@ mod engine {
               }
             }
           }
-      for cls in el.classes() {
-        if let Some(srules) = simple_classes.get(cls) {
-          for sr in srules {
-            for d in sr.decls.iter() {
-              let eff_layer = effective_layer(sr.layer_rank, d.important);
-              matched_rules.push((d.important, eff_layer, 1 << 10, sr.order, d));
-            }
-          }
-        }
-      }
 
       // Complex selector candidates from buckets
       candidates.clear();
@@ -3175,9 +3165,21 @@ mod engine {
         && let Some(list) = by_id.get(el_id) {
           candidates.extend_from_slice(list);
         }
-      for cls in el.classes() {
-        if let Some(list) = by_class.get(cls) {
-          candidates.extend_from_slice(list);
+      // Split the class attribute once for declarations, selector candidates and pseudo content.
+      if needs_classes {
+        for cls in el.classes() {
+          if let Some(srules) = simple_classes.get(cls) {
+            for sr in srules {
+              for d in sr.decls.iter() {
+                let eff_layer = effective_layer(sr.layer_rank, d.important);
+                matched_rules.push((d.important, eff_layer, 1 << 10, sr.order, d));
+              }
+            }
+          }
+          if let Some(list) = by_class.get(cls) {
+            candidates.extend_from_slice(list);
+          }
+          st.has_pseudo_content |= pseudo_content_classes.contains(cls);
         }
       }
       for (k, _) in &el.attrs {
@@ -3942,8 +3944,6 @@ mod engine {
         st.line_height_px = Some(mult * st.font_size_px);
       }
 
-      st.has_pseudo_content = el.classes().any(|c| pseudo_content_classes.contains(c));
-
       // Track actually-used font families & rendered Unicode codepoints for exact `font-display-insight`
       if !st.display_none && !doc.is_dom_hidden(id) {
         let mut has_text = false;
@@ -4629,4 +4629,36 @@ fn grouped_selectors_keep_matching_branches_and_synthetic_root_classes() {
   let styles = compute_styles(&doc, &[("theme.css", css, css.len())], &opts);
   let paragraph = doc.elements_by_tag("p").next().unwrap();
   assert_eq!(styles.styles[paragraph].font_size_px, 24.0);
+}
+
+#[cfg(all(test, feature = "css"))]
+#[test]
+fn class_rules_keep_cascade_order_and_pseudo_content() {
+  let doc = Document::parse(
+    r#"<html><body><p class="icon final lead">Text</p><i style="font-size: 17px"></i></body></html>"#,
+  );
+  let opts = CssOptions {
+    enabled: true,
+    viewport_width_px: 412.0,
+    viewport_height_px: 823.0,
+    synthetic_root_class: None,
+    dark_mode_emulated: false,
+    has_theme_toggle_script: false,
+    html_compression_ratio: 1.0,
+  };
+  let css = r#"
+    :root { --size: 23px }
+    .lead { font-size: 15px }
+    .final { font-size: var(--size) }
+    body .lead { font-weight: 700 }
+    .icon::before { content: "!" }
+  "#;
+  let styles = compute_styles(&doc, &[("theme.css", css, css.len())], &opts);
+  let paragraph = &styles.styles[doc.elements_by_tag("p").next().unwrap()];
+  assert_eq!(paragraph.font_size_px, 23.0);
+  assert_eq!(paragraph.font_weight, 700);
+  assert!(paragraph.has_pseudo_content);
+
+  let inline = compute_styles(&doc, &[], &opts);
+  assert_eq!(inline.styles[doc.elements_by_tag("i").next().unwrap()].font_size_px, 17.0);
 }
