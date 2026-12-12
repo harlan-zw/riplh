@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
-import { tmpdir } from 'node:os'
+import { availableParallelism, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -259,5 +259,41 @@ describe('built site scan CLI', () => {
       { type: 'page', status: 'ok', url: `${origin}/page` },
       { type: 'summary', discoveryErrors: 2, complete: false },
     ])
+  }, 10_000)
+
+  it('sets UV_THREADPOOL_SIZE from CPU count without overriding an explicit env var', async () => {
+    const probe = `data:text/javascript,${encodeURIComponent(
+      'import { writeSync } from "node:fs"; process.on("exit", () => writeSync(2, "UV_THREADPOOL_SIZE=" + (process.env.UV_THREADPOOL_SIZE ?? "") + "\\n"))',
+    )}`
+
+    async function runWithEnv(uvSize?: string) {
+      const env = { ...process.env }
+      if (uvSize === undefined)
+        delete env.UV_THREADPOOL_SIZE
+      else
+        env.UV_THREADPOOL_SIZE = uvSize
+      const child = spawn(process.execPath, ['--import', probe, bin, '--help'], { stdio: 'pipe', env })
+      const closed = once(child, 'close')
+      onTestFinished(() => {
+        if (child.exitCode === null)
+          child.kill()
+      })
+      child.stdin.end()
+      return output({ child, closed })
+    }
+
+    const expectedUv = String(Math.min(24, Math.max(4, availableParallelism())))
+    const defaulted = await runWithEnv(undefined)
+    expect(defaulted.exitCode).toBe(0)
+    expect(defaulted.stderr).toContain(`UV_THREADPOOL_SIZE=${expectedUv}`)
+
+    const overridden = await runWithEnv('6')
+    expect(overridden.exitCode).toBe(0)
+    expect(overridden.stderr).toContain('UV_THREADPOOL_SIZE=6')
+
+    const expectedConcurrency = Math.min(12, Math.max(4, Math.floor(availableParallelism() / 2)))
+    const scanHelp = await output(spawnCli(['scan', '--help']))
+    expect(scanHelp.exitCode).toBe(0)
+    expect(scanHelp.stdout).toContain(`default ${expectedConcurrency}, max 12`)
   }, 10_000)
 })

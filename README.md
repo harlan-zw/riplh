@@ -163,7 +163,7 @@ cat pages.txt | riplh scan --urls - --desktop > scan.jsonl
 | Option | Effect |
 | --- | --- |
 | `--limit <count>` | Select at most this many pages. Defaults to `100` (accepts `1` to `1000`). |
-| `--concurrency <count>` | Audit up to this many pages per batch. Defaults to `2` (accepts `1` to `8`). |
+| `--concurrency <count>` | Audit up to this many pages per batch. Defaults to CPU-scaled `4` to `12` (accepts `1` to `12`). |
 | `--delay <ms>` | Pause between batches for up to `60000` ms. Defaults to `0`. |
 | `--desktop` | Use the desktop form factor. Defaults to mobile. |
 | `--browser` | Enable Layer 2 Chrome gap-filling (shorthand for `--layer auto`). |

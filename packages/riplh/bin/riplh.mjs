@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-import { readFileSync } from 'node:fs'
+import { availableParallelism } from 'node:os'
 import process from 'node:process'
-import { auditHtml, createAuditor } from 'riplh'
+
+process.env.UV_THREADPOOL_SIZE ??= String(Math.min(24, Math.max(4, availableParallelism())))
 
 const USAGE = `Usage:
   riplh <url> [--desktop] [--browser] [--layer <static|auto|escalate|browser>] [--json]
@@ -52,6 +53,7 @@ async function main() {
     return
   }
   if (targetUrl) {
+    const { createAuditor } = await import('riplh')
     let browser
     if (layer !== 'static') {
       const [{ createBrowserLayer }, { launchBrowser }] = await Promise.all([
@@ -74,6 +76,10 @@ async function main() {
     }
   }
   else if (!process.stdin.isTTY) {
+    const [{ readFileSync }, { auditHtml }] = await Promise.all([
+      import('node:fs'),
+      import('riplh'),
+    ])
     const html = readFileSync(0, 'utf8')
     const res = auditHtml(origin || 'https://example.com/', html)
     printSummary(res)
