@@ -29,7 +29,17 @@ interface MockPageSpec {
     imageAspectRatio?: { failures: number }
     imageSizeResponsive?: { failures: number }
   }
-  subresources?: Array<{ url: string, type: 'Stylesheet' | 'Script' | 'Image' | 'Font', body: string, contentType: string, encodedDataLength?: number }>
+  subresources?: Array<{
+    url: string
+    type: 'Stylesheet' | 'Script' | 'Image' | 'Font'
+    body: string
+    contentType: string
+    encodedDataLength?: number
+    endMs?: number
+    priority?: string
+    frameId?: string
+    fromDiskCache?: boolean
+  }>
 }
 
 function createMockCdpTransport(pages: Record<string, MockPageSpec>) {
@@ -86,7 +96,7 @@ function createMockCdpTransport(pages: Record<string, MockPageSpec>) {
         sessionBodies.set(sessionId, bodies)
 
         queueMicrotask(async () => {
-          emit(sessionId, 'Network.requestWillBeSent', { requestId: 'doc', type: 'Document', request: { url } })
+          emit(sessionId, 'Network.requestWillBeSent', { requestId: 'doc', type: 'Document', frameId: 'main', request: { url } })
           emit(sessionId, 'Network.responseReceived', {
             requestId: 'doc',
             type: 'Document',
@@ -103,24 +113,28 @@ function createMockCdpTransport(pages: Record<string, MockPageSpec>) {
           for (const [idx, sub] of (spec.subresources ?? []).entries()) {
             const reqId = `sub-${idx}:${sub.url}`
             emit(sessionId, 'Fetch.requestPaused', {
-              requestId: reqId,
+              requestId: `fetch-${reqId}`,
+              networkId: reqId,
               resourceType: sub.type,
               request: { url: sub.url, method: 'GET' },
             })
             bodies.set(reqId, sub.body)
-            emit(sessionId, 'Network.requestWillBeSent', { requestId: reqId, type: sub.type, request: { url: sub.url } })
+            emit(sessionId, 'Network.requestWillBeSent', { requestId: reqId, type: sub.type, frameId: sub.frameId ?? 'main', request: { url: sub.url, initialPriority: sub.priority } })
+            // Let the cache handler fulfill or continue the paused request.
+            await Promise.resolve()
             emit(sessionId, 'Network.responseReceived', {
               requestId: reqId,
               type: sub.type,
               response: {
                 url: sub.url,
                 status: 200,
+                fromDiskCache: sub.fromDiskCache,
                 headers: { 'content-type': sub.contentType, 'cache-control': 'public, max-age=31536000' },
                 protocol: 'h2',
                 mimeType: sub.contentType,
               },
             })
-            emit(sessionId, 'Network.loadingFinished', { requestId: reqId, timestamp: 10 + idx, encodedDataLength: sub.encodedDataLength ?? sub.body.length })
+            emit(sessionId, 'Network.loadingFinished', { requestId: reqId, timestamp: 10 + (sub.endMs === undefined ? idx : sub.endMs / 1000), encodedDataLength: sub.encodedDataLength ?? sub.body.length })
           }
 
           if (spec.childIframeThirdPartyCookies?.length) {
@@ -1023,6 +1037,79 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     expect(lcp).toBeLessThan(fcp + 1000)
 
     await auditor.close()
+  })
+
+  it.each(['cold', 'replayed', 'same frame', 'higher priority'] as const)('accounts for competing mobile downloads before image LCP (%s)', async (scenario) => {
+    const hero = `${origin}/hero.webp`
+    const script = { type: 'Script', url: sharedJs, contentType: 'text/javascript', body: 'void 0', priority: 'Low', encodedDataLength: 143_360, endMs: 300 } as const
+    const lcp = scenario === 'same frame' ? 400 : 600
+    const mock = createMockCdpTransport({
+      [page1]: {
+        html: makeDoc('Poster', []),
+        fcp: 400,
+        lcp,
+        lcpUrl: hero,
+        subresources: [
+          { ...script, encodedDataLength: scenario === 'replayed' ? 400_000 : script.encodedDataLength },
+          { ...script, type: 'Image', contentType: 'image/webp', url: `${origin}/banner.webp`, encodedDataLength: 512_000 },
+          { ...script, type: 'Font', contentType: 'font/woff2', url: `${origin}/main.woff2`, encodedDataLength: 512_000 },
+          { ...script, url: pricingJs, endMs: 590 },
+          { ...script, url: stripeJs, frameId: 'other' },
+          { ...script, url: checkoutJs, fromDiskCache: true },
+          {
+            type: 'Image',
+            url: hero,
+            contentType: 'image/webp',
+            body: 'img',
+            priority: scenario === 'higher priority' ? 'High' : 'Low',
+            encodedDataLength: 61_440,
+            endMs: lcp - 20,
+          },
+        ],
+      },
+    })
+    const cache = createMemoryCache()
+    if (scenario === 'replayed') {
+      await cache.setHttpResponse!(sharedJs, {
+        status: 200,
+        bodyText: script.body,
+        bodyBase64: Buffer.from(script.body).toString('base64'),
+        transferBytes: script.encodedDataLength,
+        contentType: script.contentType,
+        headers: {},
+        responseHeaders: [],
+        protocol: 'h2',
+      })
+    }
+    const auditor = createAuditor({ fetch: mockFetch, cache, browser: createBrowserLayer(mock.transport, { quietMs: 0 }), layer: 'browser' })
+    try {
+      const result = await auditor.auditUrl(page1)
+      const audits = result.lhr.audits
+      const fcp = audits['first-contentful-paint']!.numericValue!
+      const direct = fcp + 150 + 300 + (lcp - 400) * 0.8
+      // 1,228,800 bytes need six seconds over the mobile link.
+      const competing = scenario === 'cold' || scenario === 'replayed'
+      const expected = competing ? Math.round((direct + 6000) / 2) : direct
+      expect(audits['largest-contentful-paint']!.numericValue).toBe(expected)
+      if (scenario === 'replayed')
+        expect(mock.fulfilledFromCache).toHaveLength(1)
+      if (competing) {
+        const breakdown = audits['lcp-breakdown-insight']!
+        expect(breakdown.displayValue).toContain(`LCP ${expected} ms`)
+        const items = breakdown.details?.items
+        expect(Array.isArray(items) && items.reduce((sum, item) => sum + item.duration, 0)).toBe(expected)
+      }
+      if (scenario === 'cold') {
+        const field = await auditor.auditUrl(page1, { crux: { lcpMs: 2700 } })
+        expect(field.lhr.audits['largest-contentful-paint']!.numericValue).toBe(2700)
+        const desktop = await auditor.auditUrl(page1, { options: { formFactor: 'desktop' } })
+        const first = desktop.lhr.audits['first-contentful-paint']!.numericValue!
+        expect(desktop.lhr.audits['largest-contentful-paint']!.numericValue).toBe(first + 40 + 48 + 160)
+      }
+    }
+    finally {
+      await auditor.close()
+    }
   })
 
   it('coalesces 5 concurrent identical pages on cold cache into 1 Chrome navigation via pendingVerdicts', async () => {

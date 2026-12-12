@@ -1297,6 +1297,8 @@ function setMetricAudit(
 
 interface CdpReqRecord {
   requestId: string
+  frameId?: string
+  fromCache?: boolean
   url?: string
   origin?: string
   method?: string
@@ -1351,13 +1353,41 @@ function scriptsAfterMobileFcp(requests: CdpReqRecord[], fcpMs: number): Set<str
   return late
 }
 
+const REQUEST_PRIORITIES = ['VeryLow', 'Low', 'Medium', 'High', 'VeryHigh']
+const PAINT_RESOURCES = new Set(['Document', 'Stylesheet', 'Script', 'Font', 'Image'])
+
+// Estimate a busy mobile link using only successful transfers in the same
+// frame that finished by the image and had at least its initial priority.
+function mobileTransferTimeMs(image: CdpReqRecord, requests: CdpReqRecord[]): number {
+  const priority = REQUEST_PRIORITIES.indexOf(image.priority ?? '')
+  if (priority < 0 || !image.frameId || image.endTs === undefined || image.fromCache || image.type !== 'Image')
+    return 0
+  let bytes = 0
+  for (const r of requests) {
+    if (r.frameId !== image.frameId || r.fromCache || r.endTs === undefined || r.endTs > image.endTs)
+      continue
+    if (!r.status || r.status < 200 || r.status >= 300 || !r.encodedDataLength || r.encodedDataLength < 0)
+      continue
+    if (PAINT_RESOURCES.has(r.type ?? '') && REQUEST_PRIORITIES.indexOf(r.priority ?? '') >= priority)
+      bytes += r.encodedDataLength
+  }
+  return bytes / MOBILE_BYTES_PER_SECOND * 1000
+}
+
+interface PaintEstimate {
+  ms: number
+  requestStart?: number
+  requestEnd?: number
+}
+
 function refineCdpLanternLcp(input: {
   isDesktop: boolean
   rustFcpMs: number
   mainOrigin: string
+  mainFrameId?: string
   finishedReqs: CdpReqRecord[]
   metrics: CdpMetricsSnapshot
-}): number | null {
+}): PaintEstimate | null {
   const { isDesktop, rustFcpMs, mainOrigin, finishedReqs, metrics } = input
   if (typeof metrics.fcp !== 'number' || !Number.isFinite(metrics.fcp) || metrics.fcp <= 0)
     return null
@@ -1379,19 +1409,20 @@ function refineCdpLanternLcp(input: {
   }
 
   // Case 1: Chrome observed a real image LCP element with a matched CDP network record.
-  // Model Lantern's mobile 4G critical path directly (FCP + discovery RTT + origin RTT +
-  // image transfer time + observed post-FCP delay) without charging non-blocking JS chunks
-  // or blending with Rust's blind static `rustLcpMs` guess.
   if (lcpReq && (lcpReq.encodedDataLength || 0) > 0) {
     const lcpBytes = lcpReq.encodedDataLength || 0
     const chainRtts = lcpReq.initiatorType === 'script' ? 2 * rtt : rtt
     const originRtt = lcpReq.origin && lcpReq.origin !== mainOrigin ? 2 * rtt : 0
-    const imgLcpMs = rustFcpMs
-      + chainRtts
-      + originRtt
-      + (lcpBytes / throughputBps) * 1000
-      + Math.min(2500, postFcpDelta * 0.8)
-    return Math.max(rustFcpMs, imgLcpMs)
+    const requestStart = rustFcpMs + chainRtts + originRtt
+    const requestEnd = requestStart + (lcpBytes / throughputBps) * 1000
+    const directMs = requestEnd + Math.min(2500, postFcpDelta * 0.8)
+    // Like Lantern, keep the direct path for same-frame paints. For a later
+    // image, average it with a pessimistic path bounded below by wire time.
+    const transferMs = !isDesktop && postFcpDelta > 0 && lcpReq.frameId === input.mainFrameId
+      ? mobileTransferTimeMs(lcpReq, finishedReqs)
+      : 0
+    const extraMs = Math.max(0, transferMs - directMs) / 2
+    return { ms: directMs + extraMs, requestStart, requestEnd: requestEnd + extraMs }
   }
 
   // Case 2: Chrome observed a text LCP (no image URL).
@@ -1400,10 +1431,10 @@ function refineCdpLanternLcp(input: {
   // When text LCP painted later (e.g. webfont or post-hydration hero text), add
   // the observed post-FCP delta without pulling in a static `<img>` `rustLcpMs` guess.
   if (!metrics.lcpUrl)
-    return rustFcpMs + textPaintDelay(postFcpDelta)
+    return { ms: rustFcpMs + textPaintDelay(postFcpDelta) }
 
   // Case 3: Image LCP without a matched CDP network record (e.g. data URI / video poster / cache).
-  return Math.max(rustFcpMs, rustFcpMs + rtt + Math.min(3000, postFcpDelta))
+  return { ms: rustFcpMs + rtt + Math.min(3000, postFcpDelta) }
 }
 
 function setTbtAudit(lhr: LighthouseResult, tbtMs: number, isDesktop: boolean, note?: string): void {
@@ -1441,7 +1472,7 @@ function setClsAudit(lhr: LighthouseResult, cls: number, note?: string): void {
   }
 }
 
-function updateTextLcpBreakdown(lhr: LighthouseResult, lcpMs: number): void {
+function updateLcpBreakdown(lhr: LighthouseResult, estimate: PaintEstimate): void {
   const breakdown = lhr.audits['lcp-breakdown-insight']
   const items = breakdown?.details?.items
   if (!breakdown || !Array.isArray(items))
@@ -1449,7 +1480,17 @@ function updateTextLcpBreakdown(lhr: LighthouseResult, lcpMs: number): void {
   const ttfb = items.find(item => item.subpart === 'Time to first byte')?.duration
   const render = items.find(item => item.subpart === 'Element render delay')
   if (typeof ttfb === 'number' && render) {
-    render.duration = Math.max(0, lcpMs - ttfb)
+    const lcpMs = Math.round(estimate.ms)
+    const delay = items.find(item => item.subpart === 'Resource load delay')
+    const duration = items.find(item => item.subpart === 'Resource load duration')
+    const start = Math.max(ttfb, Math.round(estimate.requestStart ?? ttfb))
+    const end = Math.max(start, Math.round(estimate.requestEnd ?? start))
+    if (delay)
+      delay.duration = start - ttfb
+    if (duration)
+      duration.duration = end - start
+    render.duration = Math.max(0, lcpMs - end)
+    breakdown.description = 'Estimated LCP phases based on simulated loading and browser paint timing.'
     breakdown.displayValue = `TTFB ${ttfb} ms / LCP ${lcpMs} ms`
   }
 }
@@ -1492,7 +1533,7 @@ export function applyBundleVerdict(
       const desktop = verdict.formFactor === 'desktop'
       setMetricAudit(lhr, lcp.id, lcp.title, lcp.description, estimate, desktop ? 1200 : 2500, desktop ? 2400 : 4000)
       lhr.audits[lcp.id]!.explanation = `Estimated from this page's first paint and the text paint delay observed on ${verdict.sourceUrl}.`
-      updateTextLcpBreakdown(lhr, estimate)
+      updateLcpBreakdown(lhr, { ms: estimate })
     }
   }
   const tbtMs = verdict.sourceUrl !== lhr.finalUrl && verdict.sharedTbtMs !== undefined ? verdict.sharedTbtMs : verdict.tbtMs
@@ -1648,6 +1689,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
   const thirdPartyCookies: string[] = []
   const inspectorIssues: string[] = []
   const reqMeta = new Map<string, CdpReqRecord>()
+  let replaySizes: Map<string, number> | undefined
   const finishedReqs: CdpReqRecord[] = []
   const inflightIds = new Set<string>()
   const attachedChildSessions: string[] = []
@@ -1826,6 +1868,12 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
             return
           if (cached) {
             cdpCacheHits++
+            // Chrome reports the decoded body size for a fulfilled request.
+            // Fetch can pause before Network.requestWillBeSent arrives.
+            if (ev.networkId && cached.transferBytes > 0) {
+              replaySizes ??= new Map()
+              replaySizes.set(ev.networkId, cached.transferBytes)
+            }
             try {
               await cdp.send('Fetch.fulfillRequest', {
                 requestId: ev.requestId,
@@ -1835,7 +1883,9 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
               }, sessionId)
               return
             }
-            catch {}
+            catch {
+              replaySizes?.delete(ev.networkId)
+            }
           }
         }
         if (sessionClosed || signal?.aborted)
@@ -1874,6 +1924,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       catch {}
       reqMeta.set(ev.requestId, {
         requestId: ev.requestId,
+        frameId: ev.frameId,
         url: ev.request?.url,
         origin: reqOrigin,
         method: reqMethod,
@@ -1899,6 +1950,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       for (const [k, v] of Object.entries(ev.response?.headers || {}))
         headers[k.toLowerCase()] = String(v)
       meta.status = ev.response?.status
+      meta.fromCache = ev.response?.fromDiskCache || ev.response?.fromPrefetchCache || ev.response?.fromServiceWorker
       meta.headers = headers
       meta.protocol = ev.response?.protocol
       meta.mimeType = ev.response?.mimeType
@@ -1934,7 +1986,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
         if (getRegistrableDomain(meta.origin) !== docDomain)
           lastThirdPartyScriptFinishedAt = now
       }
-      meta.encodedDataLength = ev.encodedDataLength
+      meta.encodedDataLength = replaySizes?.get(ev.requestId) ?? ev.encodedDataLength
       meta.endTs = typeof ev.timestamp === 'number' ? ev.timestamp : undefined
       finishedReqs.push({ ...meta })
       onSettleActivity?.()
@@ -2498,11 +2550,14 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
           isDesktop,
           rustFcpMs,
           mainOrigin: finalOrigin,
+          mainFrameId: mainDoc?.frameId,
           finishedReqs,
           metrics: metrics || {},
         })
-        if (refinedLcp !== null)
-          setMetricAudit(out.lhr, 'largest-contentful-paint', 'Largest Contentful Paint', 'Largest Contentful Paint marks the time at which the largest text or image is painted.', refinedLcp, isDesktop ? 1200 : 2500, isDesktop ? 2400 : 4000)
+        if (refinedLcp !== null) {
+          setMetricAudit(out.lhr, 'largest-contentful-paint', 'Largest Contentful Paint', 'Largest Contentful Paint marks the time at which the largest text or image is painted.', refinedLcp.ms, isDesktop ? 1200 : 2500, isDesktop ? 2400 : 4000)
+          updateLcpBreakdown(out.lhr, refinedLcp)
+        }
       }
     }
 
