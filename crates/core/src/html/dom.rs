@@ -436,7 +436,7 @@ impl Document {
         let tag_name = html[name_start..pos].to_ascii_lowercase();
         // SVG attributes affect which nodes count toward the cap. Templates can contain shadow roots.
         let keep_attrs = !manifest_only || svg_depth > 0
-          || matches!(tag_name.as_str(), "link" | "base" | "script" | "img" | "template");
+          || matches!(tag_name.as_str(), "link" | "base" | "script" | "img" | "template" | "iframe");
         let (attrs, self_closing, next_pos) = parse_tag_attrs(html, pos, keep_attrs);
         pos = next_pos;
 

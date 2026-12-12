@@ -21,10 +21,25 @@ export const manifestInput = {
   <img src="//static.example.org/image.svg" alt="">
   <img src="data:image/svg+xml,ignored" alt="">
   <img src=" " alt="">
+  <iframe src="/local-preview"></iframe>
+  <iframe src="https://preview.example.org/main?id=1"></iframe>
+  <iframe src="//preview.example.org/other"></iframe>
+  <iframe title="Pending preview"></iframe>
+  <iframe srcdoc="<p>Preview</p>"></iframe>
+  <iframe loading="LAZY" src="/video"></iframe>
+  <template><iframe src="/inactive"></iframe></template>
+  <noscript><iframe src="/fallback"></iframe></noscript>
 </body></html>`,
 }
 
 export const expectedManifest = {
+  eagerFrameOrigins: [
+    'https://example.com',
+    'https://preview.example.org',
+    'https://preview.example.org',
+    'about:blank',
+    'about:srcdoc',
+  ],
   stylesheetUrls: [
     'https://example.com/section/styles/z.css',
     'https://example.com/section/styles/a.css?theme=compact&variant=1',

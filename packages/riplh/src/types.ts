@@ -142,6 +142,8 @@ export interface SubresourceManifest {
   scriptUrls: string[]
   imageUrls: string[]
   preloadUrls: string[]
+  /** One origin per non-lazy iframe, including placeholders for deferred content. */
+  eagerFrameOrigins?: string[]
 }
 
 export interface PageSnapshotInput {
@@ -355,6 +357,8 @@ export interface CachedHttpResponse {
 }
 
 export interface BundleScriptProfile {
+  /** Order-independent key for the origins and counts of embedded frames. */
+  frameFingerprint?: string
   firstPartyScripts: string[]
   thirdPartyScripts: string[]
   inlineHashes: string[]
