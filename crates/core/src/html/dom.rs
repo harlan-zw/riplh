@@ -252,8 +252,16 @@ impl Document {
       html
     };
 
+    // Large scripts and styles add bytes without adding many nodes.
+    // Closing tags roughly cover text nodes. Denser documents can still grow.
+    let mut capacity = (html.len() / 32).clamp(64, MAX_DOM_NODES);
+    // Keep the existing reservation for oversized inputs and avoid a second full scan.
+    if !html_truncated && capacity > 64 {
+      let tags = memchr::memchr_iter(b'<', html.as_bytes()).count();
+      capacity = tags.clamp(64, capacity);
+    }
     let mut doc = Self {
-      nodes: Vec::with_capacity((html.len() / 32).clamp(64, MAX_DOM_NODES)),
+      nodes: Vec::with_capacity(capacity),
       audit_visibility: Vec::new(),
       doctype: None,
       html_node: None,
@@ -371,7 +379,7 @@ impl Document {
         while pos < len && !is_ws(bytes[pos]) && bytes[pos] != b'>' {
           pos += 1;
         }
-        let tag_name = html[name_start..pos].to_ascii_lowercase();
+        let tag_name = &html[name_start..pos];
         while pos < len && bytes[pos] != b'>' {
           pos += 1;
         }
@@ -379,7 +387,7 @@ impl Document {
           pos += 1;
         }
         if !tag_name.is_empty() {
-          if tag_name == "svg" {
+          if tag_name.eq_ignore_ascii_case("svg") {
             skipped_svg_depth = 0;
           } else if skipped_svg_depth > 0 {
             skipped_svg_depth -= 1;
@@ -390,7 +398,7 @@ impl Document {
             continue;
           }
           // Find matching open tag in stack (bounded search to handle broken HTML cleanly)
-          if let Some(idx) = stack.iter().rposition(|(_, t)| t == &tag_name)
+          if let Some(idx) = stack.iter().rposition(|(_, t)| t.eq_ignore_ascii_case(tag_name))
             && idx > 0 {
               for (_, popped_tag) in stack.drain(idx..) {
                 if popped_tag == "head" {
@@ -497,14 +505,10 @@ impl Document {
 
         let skip_json_script_body = tag_name == "script" && is_json_data_script(&attrs);
 
-        let in_template = stack.iter().any(|(nid, t)| {
-          t == "template"
-            && doc
-              .element(*nid)
-              .is_some_and(|e| !e.is_declarative_shadow_template())
-        });
-
         let parent_id = stack.last().map(|(id, _)| *id).unwrap_or(0);
+        let in_template = doc.element(parent_id).is_some_and(|parent| {
+          parent.in_template || (parent.tag == "template" && !parent.is_declarative_shadow_template())
+        });
         let node_id = doc.append_child(
           parent_id,
           NodeKind::Element(ElementData {
@@ -1410,10 +1414,12 @@ fn scan_raw_text_end(bytes: &[u8], start: usize, tag: &str) -> (usize, usize) {
   let tag_bytes = tag.as_bytes();
   let tag_len = tag_bytes.len();
   let len = bytes.len();
-  let mut i = start;
-  while i + 2 + tag_len <= len {
-    if bytes[i] == b'<'
-      && bytes[i + 1] == b'/'
+  for offset in memchr::memchr_iter(b'<', &bytes[start..]) {
+    let i = start + offset;
+    if i + 2 + tag_len > len {
+      break;
+    }
+    if bytes[i + 1] == b'/'
       && bytes[i + 2..i + 2 + tag_len].eq_ignore_ascii_case(tag_bytes)
     {
       let after_name = i + 2 + tag_len;
@@ -1428,7 +1434,6 @@ fn scan_raw_text_end(bytes: &[u8], start: usize, tag: &str) -> (usize, usize) {
         return (i, close_end);
       }
     }
-    i += 1;
   }
   (len, len)
 }
@@ -1633,6 +1638,33 @@ pub fn collapse_whitespace(s: &str) -> String {
     out.pop();
   }
   out
+}
+
+#[cfg(test)]
+#[test]
+fn ordinary_templates_keep_nested_shadow_content_inert_until_close() {
+  let doc = Document::parse(
+    r#"<template><div><template shadowrootmode="open"><p id="hidden"></p></template></div></TEMPLATE>
+       <template shadowrootmode="open"><div><p id="visible"></p></div></template>"#,
+  );
+  assert!(!doc.id_map.contains_key("hidden"));
+  assert!(doc.id_map.contains_key("visible"));
+}
+
+#[cfg(test)]
+#[test]
+fn raw_text_keeps_false_end_tags_and_stops_at_the_matching_close() {
+  let doc = Document::parse(
+    "<style>p { content: '</stylex>' }</StYlE ><script>if (a < b) f('</scripted>')</SCRIPT><p>Text</p>",
+  );
+  assert_eq!(doc.inline_styles, ["p { content: '</stylex>' }"]);
+  let script = doc.elements_by_tag("script").next().unwrap();
+  let raw = doc.children(script).next().unwrap();
+  assert_eq!(doc.get(raw).as_text(), Some("if (a < b) f('</scripted>')"));
+  assert_eq!(doc.elements_by_tag("p").count(), 1);
+
+  let unclosed = Document::parse("<style>p { color: red } </sty");
+  assert_eq!(unclosed.inline_styles, ["p { color: red } </sty"]);
 }
 
 #[cfg(all(test, feature = "js-ast"))]
