@@ -293,6 +293,8 @@ export interface BrowserProvenance {
   layer: ResolvedAuditLayer
   jsFingerprint?: string
   inheritedFrom?: string
+  scriptDiffScore?: number
+  budgetFallback?: boolean
   cdpCacheHits?: number
   cdpCacheMisses?: number
   cpuThrottleRate?: number
@@ -411,16 +413,32 @@ export interface BrowserGapRunContext {
  */
 export interface BrowserLayerAdapter {
   readonly domRatioThreshold?: number
+  readonly scriptDiffThreshold?: number
+  readonly maxBrowserRunsPerOrigin?: number
   readonly maxCachedBodyBytes?: number
   fingerprint: (url: string, html: string, manifest: SubresourceManifest) => string
   extractProfile?: (url: string, html: string, manifest: SubresourceManifest) => BundleScriptProfile
+  scoreVerdict?: (
+    profile: BundleScriptProfile,
+    candidate: BundleBrowserVerdict,
+    options?: { elementCount?: number, domRatioThreshold?: number },
+  ) => number
   matchVerdict?: (
     profile: BundleScriptProfile,
     candidates: BundleBrowserVerdict[],
-    options?: { elementCount?: number, domRatioThreshold?: number },
+    options?: {
+      elementCount?: number
+      domRatioThreshold?: number
+      scriptDiffThreshold?: number
+      allowBudgetFallback?: boolean
+    },
   ) => BundleBrowserVerdict | undefined
   run: (ctx: BrowserGapRunContext) => Promise<FullAuditOutput>
-  applyVerdict: (output: FullAuditOutput, verdict: BundleBrowserVerdict) => FullAuditOutput
+  applyVerdict: (
+    output: FullAuditOutput,
+    verdict: BundleBrowserVerdict,
+    options?: { domRatioThreshold?: number, scriptDiffScore?: number, budgetFallback?: boolean },
+  ) => FullAuditOutput
   close: () => Promise<void>
 }
 
@@ -431,8 +449,12 @@ export interface BrowserAuditOptions {
   quietMs?: number
   /** Navigation timeout in ms (default: 15000). */
   timeoutMs?: number
-  /** Max DOM element count ratio before re-running browser for a matching JS fingerprint (default: 4.0). */
+  /** Max DOM element count ratio before triggering the extreme-DOM diff floor (default: 5.0). */
   domRatioThreshold?: number
+  /** Max continuous bundle diff score in [0, 1] for reusing a cached origin verdict (default: 0.35; lower = stricter). */
+  scriptDiffThreshold?: number
+  /** Max Layer 2 browser runs per origin in `auto` mode before falling back to the nearest cached verdict (default: 4; `Infinity` disables the cap). */
+  maxBrowserRunsPerOrigin?: number
   /** Max single response body size cached for CDP Fetch fulfillment in bytes (default: 524288). */
   maxCachedBodyBytes?: number
 }
@@ -472,6 +494,10 @@ export interface AuditUrlOptions {
   crux?: CruxFieldData | null
   /** Target execution layer override for this URL (`static`, `auto`, `escalate`, or `browser`). */
   layer?: AuditLayer
+  /** Max continuous bundle diff score in [0, 1] for reusing a cached origin verdict (default: 0.35; lower = stricter). */
+  scriptDiffThreshold?: number
+  /** Max Layer 2 browser runs per origin in `auto` mode before falling back to the nearest cached verdict (default: 4; `Infinity` disables the cap). */
+  maxBrowserRunsPerOrigin?: number
   /** Optional AbortSignal to cancel in-flight fetches and Layer 2 browser audits. */
   signal?: AbortSignal
   /** Read the audited HTML and its final URL without another request. */
@@ -495,6 +521,10 @@ export interface AuditorOptions {
   browser?: BrowserLayerAdapter
   /** Default execution layer (`static` when no browser is supplied, `auto` when `browser` is supplied). */
   layer?: AuditLayer
+  /** Max continuous bundle diff score in [0, 1] for reusing a cached origin verdict (default: 0.35; lower = stricter). */
+  scriptDiffThreshold?: number
+  /** Max Layer 2 browser runs per origin in `auto` mode before falling back to the nearest cached verdict (default: 4; `Infinity` disables the cap). */
+  maxBrowserRunsPerOrigin?: number
   /** Optional CrUX field data resolver per URL. */
   resolveCrux?: (url: string) => Promise<CruxFieldData | null | undefined> | CruxFieldData | null | undefined
   /** Request timeout in ms (default: 10000). */
