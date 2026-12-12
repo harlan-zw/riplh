@@ -866,7 +866,7 @@ checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
 
 [[package]]
 name = "riplh"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "cssparser",
  "memchr",
@@ -883,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "riplh-cli"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "riplh",
  "serde",
@@ -892,7 +892,7 @@ dependencies = [
 
 [[package]]
 name = "riplh-edge"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "js-sys",
  "riplh",
@@ -902,7 +902,7 @@ dependencies = [
 
 [[package]]
 name = "riplh-node"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "napi",
  "napi-build",
