@@ -2910,11 +2910,13 @@ mod engine {
 
     for (r_idx, rule) in rules.iter().enumerate() {
       for (s_idx, sel) in rule.selectors.slice().iter().enumerate() {
-        let unmatchable = sel.iter_raw_match_order().any(|c| {
-          matches!(
-            c,
-            Component::PseudoElement(_) | Component::NonTSPseudoClass(SimplePseudo::Other)
-          )
+        // Check required classes and IDs across the entire selector, including ancestors.
+        // Leave nested alternatives and negations to the matcher.
+        let unmatchable = sel.iter_raw_match_order().any(|c| match c {
+          Component::PseudoElement(_) | Component::NonTSPseudoClass(SimplePseudo::Other) => true,
+          Component::Class(cls) => !dom_classes.contains(cls.text.as_str()),
+          Component::ID(id) => !dom_ids.contains(id.text.as_str()),
+          _ => false,
         });
         if unmatchable {
           continue;
@@ -4603,4 +4605,28 @@ mod engine {
     let w = width.unwrap_or(if has_style { 1.0 } else { 0.0 });
     (w, w > 0.0 && !transparent)
   }
+}
+
+#[cfg(all(test, feature = "css"))]
+#[test]
+fn grouped_selectors_keep_matching_branches_and_synthetic_root_classes() {
+  let doc = Document::parse(
+    r#"<html><body><main id="docs"><p class="lead">Intro</p></main></body></html>"#,
+  );
+  let css = r#"
+    .missing *, #absent *, .dark #docs :is(.missing, .lead):not(.excluded) { font-size: 24px }
+    .missing .lead, #absent .lead { font-size: 8px }
+  "#;
+  let opts = CssOptions {
+    enabled: true,
+    viewport_width_px: 412.0,
+    viewport_height_px: 823.0,
+    synthetic_root_class: Some("dark"),
+    dark_mode_emulated: true,
+    has_theme_toggle_script: false,
+    html_compression_ratio: 1.0,
+  };
+  let styles = compute_styles(&doc, &[("theme.css", css, css.len())], &opts);
+  let paragraph = doc.elements_by_tag("p").next().unwrap();
+  assert_eq!(styles.styles[paragraph].font_size_px, 24.0);
 }
