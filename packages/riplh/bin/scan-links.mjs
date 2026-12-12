@@ -2,9 +2,28 @@ import { finished } from 'node:stream/promises'
 import { SAXParser } from 'parse5-sax-parser'
 import { httpUrl } from './scan-discovery.mjs'
 
+const MIN_STYLE_LENGTH = 8192
+
+function* largeStyles(prefix) {
+  const open = /<style(?=[\t\n\f\r />])[^<>]*>/gi
+  const close = /<\/style(?=[\t\n\f\r />])/gi
+  while (open.test(prefix)) {
+    const start = open.lastIndex
+    close.lastIndex = start
+    const end = close.exec(prefix)
+    if (!end)
+      return
+    open.lastIndex = close.lastIndex
+    if (end.index - start >= MIN_STYLE_LENGTH)
+      yield { start, end: end.index }
+  }
+}
+
 async function visitTags(html, visit, lastStart = html.length) {
   const parser = new SAXParser()
   let templateDepth = 0
+  let skipped = 0
+  let styleStart = -1
   parser.on('startTag', (tag) => {
     // The SAX tokenizer tracks foreign-content transitions, including HTML
     // integration points such as SVG foreignObject.
@@ -13,7 +32,9 @@ async function visitTags(html, visit, lastStart = html.length) {
       templateDepth++
     else if (templateDepth === 0 && visit(tag, foreign) === true)
       return parser.stop()
-    if (parser.tokenizer.preprocessor.offset >= lastStart)
+    if (tag.tagName === 'style' && !foreign)
+      styleStart = parser.tokenizer.preprocessor.offset + skipped + 1
+    if (parser.tokenizer.preprocessor.offset >= lastStart - skipped)
       parser.stop()
   })
   parser.on('endTag', ({ tagName }) => {
@@ -22,7 +43,20 @@ async function visitTags(html, visit, lastStart = html.length) {
   })
   const done = finished(parser, { cleanup: true })
   parser.resume()
-  parser.end(html)
+  // Only omit raw text when the tokenizer confirms an HTML style tag at
+  // this exact boundary. A match in an attribute, comment or SVG is not enough.
+  let from = 0
+  if (lastStart > MIN_STYLE_LENGTH) {
+    for (const { start, end } of largeStyles(html.slice(0, lastStart))) {
+      parser.write(html.slice(from, start))
+      from = start
+      if (styleStart === start) {
+        skipped += end - start
+        from = end
+      }
+    }
+  }
+  parser.end(html.slice(from))
   await done
 }
 
