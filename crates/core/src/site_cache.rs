@@ -360,7 +360,7 @@ pub struct FinalizedAuditOutput {
 
 /// Discover the subresource URLs in the original HTML at the document's effective URL.
 pub fn extract_subresource_manifest(page_url: &str, html: &str) -> SubresourceManifest {
-  collect_subresource_manifest(&Document::parse(html), page_url)
+  collect_subresource_manifest(&Document::parse_for_manifest(html), page_url)
 }
 
 fn collect_subresource_manifest(doc: &Document, page_url: &str) -> SubresourceManifest {
@@ -813,6 +813,36 @@ fn extract_quoted_url(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
   use super::extract_subresource_manifest;
+
+  #[test]
+  fn resource_discovery_agrees_with_the_full_audit() {
+    let url = "https://example.com/docs/";
+    let html = r#"<base href="/assets/">
+      <style>p::before { content: '<img src="css.png">' }</style>
+      <div title='not a link > <img src="title.png">' data-id="abc">
+        <template shadowrootmode="open">
+          <link REL="stylesheet" href="main.css?a=1&amp;b=2">
+          <script src="app.js" src="ignored.js"></script>
+        </template>
+        <script type="application/json">{"value":"<img src='data.png'>"}</script>
+        <img src="real.png">
+      </div>"#;
+    let input = serde_json::from_value(serde_json::json!({ "url": url, "html": html })).unwrap();
+    let snapshot = super::extract_page_snapshot(&input);
+    let manifest = extract_subresource_manifest(url, html);
+    assert_eq!(manifest.stylesheet_urls, ["https://example.com/assets/main.css?a=1&b=2"]);
+    assert_eq!(manifest.script_urls, ["https://example.com/docs/app.js"]);
+    assert_eq!(manifest.image_urls, ["https://example.com/docs/real.png"]);
+    assert_eq!(serde_json::to_value(manifest).unwrap(), serde_json::to_value(snapshot.manifest).unwrap());
+  }
+
+  #[test]
+  fn resource_discovery_counts_text_nodes_toward_the_dom_limit() {
+    let pairs = (crate::html::dom::MAX_DOM_NODES - 2) / 2;
+    let html = format!("{}<img src='last.png'><img src='over.png'>", "<p>text</p>".repeat(pairs));
+    let manifest = extract_subresource_manifest("https://example.com/", &html);
+    assert_eq!(manifest.image_urls, ["https://example.com/last.png"]);
+  }
 
   #[test]
   fn modulepreload_and_preload_do_not_drop_scripts_or_images() {
