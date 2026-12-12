@@ -245,6 +245,14 @@ pub struct Document {
 
 impl Document {
   pub fn parse(html: &str) -> Self {
+    Self::parse_inner(html, false)
+  }
+
+  pub(crate) fn parse_for_manifest(html: &str) -> Self {
+    Self::parse_inner(html, true)
+  }
+
+  fn parse_inner(html: &str, manifest_only: bool) -> Self {
     let html_truncated = html.len() > MAX_HTML_BYTES;
     let html = if html_truncated {
       &html[..floor_char_boundary(html, MAX_HTML_BYTES)]
@@ -302,7 +310,8 @@ impl Document {
       }
       if pos > text_start && skipped_svg_depth == 0 {
         if doc.nodes.len() < MAX_DOM_NODES {
-          let raw_text = &html[text_start..pos];
+          // Keep text nodes for the same DOM limit and parent relationships in both passes.
+          let raw_text = if manifest_only { "" } else { &html[text_start..pos] };
           let decoded = decode_html_entities(raw_text);
           let parent_id = stack.last().map(|(id, _)| *id).unwrap_or(0);
           doc.append_child(parent_id, NodeKind::Text(decoded.into_owned()));
@@ -323,7 +332,7 @@ impl Document {
         if pos + 8 < len && bytes[pos + 2..pos + 9].eq_ignore_ascii_case(b"[CDATA[") {
           if let Some(end) = find_bytes(&bytes[pos + 9..], b"]]>") {
             if skipped_svg_depth == 0 && doc.nodes.len() < MAX_DOM_NODES {
-              let text = &html[pos + 9..pos + 9 + end];
+              let text = if manifest_only { "" } else { &html[pos + 9..pos + 9 + end] };
               let parent_id = stack.last().map(|(id, _)| *id).unwrap_or(0);
               doc.append_child(parent_id, NodeKind::Text(text.to_string()));
             }
@@ -417,7 +426,10 @@ impl Document {
           pos += 1;
         }
         let tag_name = html[name_start..pos].to_ascii_lowercase();
-        let (attrs, self_closing, next_pos) = parse_tag_attrs(html, pos);
+        // SVG attributes affect which nodes count toward the cap. Templates can contain shadow roots.
+        let keep_attrs = !manifest_only || svg_depth > 0
+          || matches!(tag_name.as_str(), "link" | "base" | "script" | "img" | "template");
+        let (attrs, self_closing, next_pos) = parse_tag_attrs(html, pos, keep_attrs);
         pos = next_pos;
 
         let elem_in_svg = svg_depth > 0 || tag_name == "svg";
@@ -554,13 +566,17 @@ impl Document {
           if !raw.is_empty() {
             if tag_name == "style" {
               // Store inline CSS once in `inline_styles` (never read from child text nodes).
-              doc.inline_styles.push(raw.to_string());
-              doc.inline_style_nodes.push(Some(node_id));
+              if !manifest_only {
+                doc.inline_styles.push(raw.to_string());
+                doc.inline_style_nodes.push(Some(node_id));
+              }
             } else if skip_json_script_body {
               // Record exact byte length for hydration payload checks without allocating multi-MB JSON text.
               doc.skipped_script_bytes.insert(node_id, raw.len());
             } else if doc.nodes.len() < MAX_DOM_NODES {
-              let text = if tag_name == "title" || tag_name == "textarea" {
+              let text = if manifest_only {
+                String::new()
+              } else if tag_name == "title" || tag_name == "textarea" {
                 decode_html_entities(raw).into_owned()
               } else {
                 raw.to_string()
@@ -1321,7 +1337,7 @@ fn extract_quoted(s: &str, index: usize) -> Option<String> {
   None
 }
 
-fn parse_tag_attrs(html: &str, start: usize) -> (Vec<(String, String)>, bool, usize) {
+fn parse_tag_attrs(html: &str, start: usize, keep_attrs: bool) -> (Vec<(String, String)>, bool, usize) {
   let bytes = html.as_bytes();
   let len = bytes.len();
   let mut i = start;
@@ -1363,7 +1379,7 @@ fn parse_tag_attrs(html: &str, start: usize) -> (Vec<(String, String)>, bool, us
       i += 1;
       continue;
     }
-    let name = html[name_start..i].to_ascii_lowercase();
+    let name = &html[name_start..i];
 
     while i < len && is_ws(bytes[i]) {
       i += 1;
@@ -1385,21 +1401,24 @@ fn parse_tag_attrs(html: &str, start: usize) -> (Vec<(String, String)>, bool, us
         if i < len {
           i += 1;
         }
-        decode_html_attribute_entities(raw_val).into_owned()
+        raw_val
       } else {
         let val_start = i;
         while i < len && !is_ws(bytes[i]) && bytes[i] != b'>' {
           i += 1;
         }
-        decode_html_attribute_entities(&html[val_start..i]).into_owned()
+        &html[val_start..i]
       }
     } else {
-      String::new()
+      ""
     };
 
     // HTML5 duplicate attribute rule: first occurrence wins
-    if !attrs.iter().any(|(k, _)| k == &name) {
-      attrs.push((name, value));
+    if keep_attrs {
+      let name = name.to_ascii_lowercase();
+      if !attrs.iter().any(|(k, _)| k == &name) {
+        attrs.push((name, decode_html_attribute_entities(value).into_owned()));
+      }
     }
   }
 
