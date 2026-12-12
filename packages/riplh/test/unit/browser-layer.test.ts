@@ -1,7 +1,7 @@
 import type { CdpSessionTransport } from '../../src/types.js'
 import { describe, expect, it } from 'vitest'
 import { computeBundleDiffScore, computeJsFingerprint, createBrowserLayer, extractBundleProfile, matchBundleVerdict } from '../../src/browser.js'
-import { createAuditor } from '../../src/index.js'
+import { createAuditor, createMemoryCache } from '../../src/index.js'
 
 interface MockPageSpec {
   html: string
@@ -263,6 +263,59 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
       return new Response('User-agent: *\nAllow: /\n', { headers: { 'content-type': 'text/plain' } })
     return new Response(null, { status: 404 })
   }
+
+  it.each(['static', 'browser'] as const)('preserves UTF-8 responses and byte limits in the %s cache', async (layer) => {
+    const body = '/* café ☕ */'
+    const scripts = [sharedJs, pricingJs]
+    const html = makeDoc('Scripts', scripts)
+    const subresources = scripts.map((url, i) => ({
+      url,
+      type: 'Script' as const,
+      body: i ? `${body}a` : body,
+      contentType: 'application/javascript',
+    }))
+    const mock = createMockCdpTransport({ [page1]: { html, subresources } })
+    const cache = createMemoryCache()
+    const auditor = createAuditor({
+      cache,
+      layer,
+      browser: createBrowserLayer(mock.transport, { quietMs: 5, maxCachedBodyBytes: Buffer.byteLength(body) }),
+      fetch: async (url) => {
+        const script = subresources.find(s => s.url === url)
+        return script ? new Response(script.body, { headers: { 'content-type': script.contentType } }) : mockFetch(url)
+      },
+    })
+    await auditor.auditUrl(page1, { prefetchedDocument: { html } })
+    const response = await cache.getHttpResponse?.(sharedJs)
+    expect(response?.bodyText).toBe(body)
+    expect(response?.bodyBase64).toBe(Buffer.from(body).toString('base64'))
+    expect(JSON.parse(JSON.stringify(response)).bodyBase64).toBe(response?.bodyBase64)
+    expect(await cache.getHttpResponse?.(pricingJs)).toBeUndefined()
+    await auditor.close()
+  })
+
+  it('keeps pre-encoded browser responses intact for replay', async () => {
+    const body = Buffer.from([0xFF, 0, 0x80]).toString('base64')
+    const mock = createMockCdpTransport({
+      [page1]: { html: html1, subresources: [{ url: sharedJs, type: 'Script', body, contentType: 'application/javascript' }] },
+    })
+    const send = mock.transport.send
+    mock.transport.send = async (method, ...args) => method === 'Network.getResponseBody'
+      ? { body, base64Encoded: true }
+      : send(method, ...args)
+    const cache = createMemoryCache()
+    const auditor = createAuditor({
+      cache,
+      layer: 'browser',
+      fetch: mockFetch,
+      browser: createBrowserLayer(mock.transport, { quietMs: 5, maxCachedBodyBytes: 3 }),
+    })
+    await auditor.auditUrl(page1)
+    const response = await cache.getHttpResponse?.(sharedJs)
+    expect(response?.bodyBase64).toBe(body)
+    expect(response?.bodyText).toBe('')
+    await auditor.close()
+  })
 
   it('rejects explicit layer: browser when no browser adapter is configured', async () => {
     const auditor = createAuditor({ fetch: mockFetch })

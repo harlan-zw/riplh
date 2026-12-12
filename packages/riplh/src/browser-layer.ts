@@ -10,7 +10,6 @@ import type {
   BundleBrowserVerdict,
   BundleScriptProfile,
   CachedAssetSummary,
-  CachedHttpResponse,
   CdpSendOptions,
   CdpSessionTransport,
   CruxFieldData,
@@ -22,6 +21,7 @@ import type {
   StylesheetInput,
   SubresourceManifest,
 } from './types.js'
+import { cachedResponse, utf8Length } from './http-response.js'
 
 const MOBILE_UA = 'Mozilla/5.0 (Linux; Android 11; moto g power (2022)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36'
 const DESKTOP_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36'
@@ -558,17 +558,6 @@ function fnv1a64Hex(input: string): string {
   return hash.toString(16).padStart(16, '0')
 }
 
-function bytesToBase64(bytes: Uint8Array): string {
-  if (typeof Buffer !== 'undefined')
-    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64')
-  let binary = ''
-  const chunk = 0x8000
-  for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunk))
-  }
-  return btoa(binary)
-}
-
 function base64ToBytes(b64: string): Uint8Array {
   if (typeof Buffer !== 'undefined') {
     const buf = Buffer.from(b64, 'base64')
@@ -581,7 +570,6 @@ function base64ToBytes(b64: string): Uint8Array {
   return out
 }
 
-const textEncoder = new TextEncoder()
 const textDecoder = new TextDecoder('utf-8', { fatal: false })
 
 function getRegistrableDomain(urlOrHost: string): string {
@@ -2249,8 +2237,8 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
         try {
           const b = await cdp.send('Network.getResponseBody', { requestId: req.requestId }, sessionId, { timeoutMs: 4000, signal })
           const bodyText = b.base64Encoded ? '' : String(b.body ?? '')
-          const rawBytes = b.base64Encoded ? base64ToBytes(b.body) : textEncoder.encode(bodyText)
-          const transferBytes = req.encodedDataLength || rawBytes.byteLength
+          const decodedBytes = b.base64Encoded ? base64ToBytes(b.body).byteLength : utf8Length(bodyText)
+          const transferBytes = req.encodedDataLength || decodedBytes
 
           const reqHeaders = req.headers || {}
           const hasSetCookie = Boolean(reqHeaders['set-cookie'])
@@ -2262,7 +2250,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
             content: bodyText,
             headerBytesB64: null,
             transferBytes,
-            decodedBytes: rawBytes.byteLength,
+            decodedBytes,
             statusCode: req.status || 200,
             cacheControl: reqHeaders['cache-control'] || null,
             expires: reqHeaders.expires || null,
@@ -2278,22 +2266,20 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
               : Promise.resolve(undefined),
           ])
 
-          if (cache.setHttpResponse && !hasSetCookie && !hasNoStore && rawBytes.byteLength <= maxCachedBodyBytes) {
-            const bodyBase64 = b.base64Encoded ? b.body : bytesToBase64(rawBytes)
+          if (cache.setHttpResponse && !hasSetCookie && !hasNoStore && decodedBytes <= maxCachedBodyBytes) {
             const responseHeaders = Object.entries(reqHeaders)
               .filter(([k]) => !k.startsWith(':') && k !== 'content-encoding' && k !== 'content-length' && k !== 'transfer-encoding' && k !== 'set-cookie')
               .map(([name, value]) => ({ name, value: String(value) }))
-            const httpEntry: CachedHttpResponse = {
+            const httpEntry = cachedResponse({
               status: req.status || 200,
               headers: reqHeaders,
               responseHeaders,
-              bodyBase64,
               bodyText,
               contentHash,
               transferBytes,
               contentType: reqHeaders['content-type'] || req.mimeType || '',
               protocol: req.protocol || 'h2',
-            }
+            }, b.base64Encoded ? b.body : undefined)
             await cache.setHttpResponse(reqUrl, httpEntry)
           }
 
@@ -2318,7 +2304,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
             url: reqUrl,
             resourceType: kind,
             transferBytes,
-            decodedBytes: rawBytes.byteLength,
+            decodedBytes,
             isHeroCandidate: isHero,
             statusCode: req.status || 200,
             cacheControl: reqHeaders['cache-control'] || null,

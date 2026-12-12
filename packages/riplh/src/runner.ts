@@ -23,6 +23,7 @@ import type {
   SubresourceManifest,
 } from './types.js'
 import { readCachePolicy } from './cache-policy.js'
+import { bytesToBase64, cachedResponse, utf8Length } from './http-response.js'
 
 const MOBILE_UA = 'Mozilla/5.0 (Linux; Android 11; moto g power (2022)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36'
 const stylesheetCacheHeaders = ['cache-control', 'date', 'age', 'expires', 'etag', 'last-modified', 'vary', 'pragma', 'content-type', 'content-encoding']
@@ -107,15 +108,6 @@ export function createMemoryCache(): SiteAssetCache {
       originVerdicts.set(originKey, list)
     },
   }
-}
-
-function bytesToBase64(bytes: Uint8Array): string {
-  if (typeof Buffer !== 'undefined')
-    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64')
-  let binary = ''
-  for (let i = 0; i < bytes.length; i++)
-    binary += String.fromCharCode(bytes[i]!)
-  return btoa(binary)
 }
 
 function createAbortError(signal?: AbortSignal): unknown {
@@ -542,23 +534,21 @@ export function createEngineApi(bindings: EngineBindings & {
         return
       if (headersObj['set-cookie'] || /\bno-store\b/i.test(headersObj['cache-control'] ?? ''))
         return
-      const encoded = new TextEncoder().encode(bodyText)
-      if (encoded.byteLength > maxCachedBodyBytes)
+      if (utf8Length(bodyText) > maxCachedBodyBytes)
         return
       const responseHeaders = Object.entries(headersObj)
         .filter(([k]) => !k.startsWith(':') && k !== 'content-encoding' && k !== 'content-length' && k !== 'transfer-encoding' && k !== 'set-cookie')
         .map(([name, value]) => ({ name, value }))
-      await cache.setHttpResponse(reqUrl, {
+      await cache.setHttpResponse(reqUrl, cachedResponse({
         status,
         headers: headersObj,
         responseHeaders,
-        bodyBase64: bytesToBase64(encoded),
         bodyText,
         contentHash,
         transferBytes,
         contentType,
         protocol: 'h2',
-      })
+      }))
     }
 
     async function loadSiteFile(origin: string, path: string): Promise<FetchedResource> {
