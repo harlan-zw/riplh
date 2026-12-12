@@ -42,11 +42,17 @@ jobs:
             echo "::error::Tag v$TAG_VERSION does not match crate version $CRATE_VERSION."
             exit 1
           fi
-          if curl -sf "https://crates.io/api/v1/crates/riplh/$CRATE_VERSION" >/dev/null; then
-            echo "publish=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "publish=true" >> "$GITHUB_OUTPUT"
-          fi
+          status=$(curl -sS -o /dev/null -w '%{http_code}' --retry 2 \
+            --user-agent 'riplh-release (https://github.com/harlan-zw/riplh)' \
+            "https://crates.io/api/v1/crates/riplh/$CRATE_VERSION")
+          case "$status" in
+            200) echo "publish=false" >> "$GITHUB_OUTPUT" ;;
+            404) echo "publish=true" >> "$GITHUB_OUTPUT" ;;
+            *)
+              echo "::error::crates.io returned HTTP $status while checking riplh $CRATE_VERSION"
+              exit 1
+              ;;
+          esac
 
       - name: Test crate
         if: steps.version.outputs.publish == 'true'
