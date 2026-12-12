@@ -27,6 +27,8 @@ const MOBILE_UA = 'Mozilla/5.0 (Linux; Android 11; moto g power (2022)) AppleWeb
 const DESKTOP_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36'
 const DEFAULT_QUIET_MS = 300
 const DEFAULT_MAX_SETTLE_MS = 1200
+// Layout changes beyond a doubling or halving weaken the evidence for text paint timing.
+const MAX_TEXT_DOM_RATIO = 2
 const DEFAULT_TIMEOUT_MS = 15_000
 const DEFAULT_DOM_RATIO_THRESHOLD = 5.0
 const DEFAULT_SCRIPT_DIFF_THRESHOLD = 0.35
@@ -1263,6 +1265,10 @@ interface CdpMetricsSnapshot {
   notifOnStart?: boolean
 }
 
+function textPaintDelay(postFcpMs: number): number {
+  return postFcpMs <= 50 ? 0 : Math.min(4000, postFcpMs * 1.1)
+}
+
 function refineCdpLanternLcp(input: {
   isDesktop: boolean
   rustFcpMs: number
@@ -1311,11 +1317,8 @@ function refineCdpLanternLcp(input: {
   // gives `LCP === FCP` regardless of non-blocking background JS bundle size.
   // When text LCP painted later (e.g. webfont or post-hydration hero text), add
   // the observed post-FCP delta without pulling in a static `<img>` `rustLcpMs` guess.
-  if (!metrics.lcpUrl) {
-    if (postFcpDelta <= 50)
-      return rustFcpMs
-    return rustFcpMs + Math.min(4000, postFcpDelta * 1.1)
-  }
+  if (!metrics.lcpUrl)
+    return rustFcpMs + textPaintDelay(postFcpDelta)
 
   // Case 3: Image LCP without a matched CDP network record (e.g. data URI / video poster / cache).
   return Math.max(rustFcpMs, rustFcpMs + rtt + Math.min(3000, postFcpDelta))
@@ -1356,10 +1359,24 @@ function setClsAudit(lhr: LighthouseResult, cls: number, note?: string): void {
   }
 }
 
+function updateTextLcpBreakdown(lhr: LighthouseResult, lcpMs: number): void {
+  const breakdown = lhr.audits['lcp-breakdown-insight']
+  const items = breakdown?.details?.items
+  if (!breakdown || !Array.isArray(items))
+    return
+  const ttfb = items.find(item => item.subpart === 'Time to first byte')?.duration
+  const render = items.find(item => item.subpart === 'Element render delay')
+  if (typeof ttfb === 'number' && render) {
+    render.duration = Math.max(0, lcpMs - ttfb)
+    breakdown.displayValue = `TTFB ${ttfb} ms / LCP ${lcpMs} ms`
+  }
+}
+
 export interface ApplyBundleVerdictOptions {
   domRatioThreshold?: number
   scriptDiffScore?: number
   budgetFallback?: boolean
+  reuseTextPaint?: boolean
 }
 
 export function applyBundleVerdict(
@@ -1383,6 +1400,19 @@ export function applyBundleVerdict(
   const ratio = Math.max(pageEls / refEls, refEls / pageEls)
   const lowTbtSafe = verdict.tbtMs !== null && verdict.tbtMs < 50
   const reason = options.budgetFallback ? 'origin budget fallback' : 'matching JS fingerprint'
+  // Limit speculative non-blocking JS costs for similar text pages. Keep this
+  // page's document, blocking resource and layout costs through its own FCP.
+  const fcp = lhr.audits['first-contentful-paint']?.numericValue
+  const lcp = lhr.audits['largest-contentful-paint']
+  if (options.reuseTextPaint && verdict.paint?.kind === 'text' && ratio <= Math.min(MAX_TEXT_DOM_RATIO, threshold) && typeof fcp === 'number' && lcp?.numericValue) {
+    const estimate = Math.round(fcp + verdict.paint.delayMs)
+    if (estimate < lcp.numericValue) {
+      const desktop = verdict.formFactor === 'desktop'
+      setMetricAudit(lhr, lcp.id, lcp.title, lcp.description, estimate, desktop ? 1200 : 2500, desktop ? 2400 : 4000)
+      lhr.audits[lcp.id]!.explanation = `Estimated from this page's first paint and the text paint delay observed on ${verdict.sourceUrl}.`
+      updateTextLcpBreakdown(lhr, estimate)
+    }
+  }
   if (verdict.tbtMs !== null && (ratio <= threshold || lowTbtSafe)) {
     setTbtAudit(lhr, verdict.tbtMs, verdict.formFactor === 'desktop', `Inherited from ${verdict.sourceUrl} (${reason})`)
   }
@@ -2460,7 +2490,18 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
     const jsFingerprint = fingerprintFromProfile(finalOrigin, hydratedProfile)
     const formFactor = isDesktop ? 'desktop' : 'mobile'
     const originKey = `${formFactor}:${finalOrigin}`
+    // A different hero on another page is only meaningful if the layout
+    // engine recognized the one Chrome actually painted on this page.
+    let paint: BundleBrowserVerdict['paint']
+    if (metrics?.lcp && metrics.lcp > 0 && options.gatherMode !== 'snapshot') {
+      const image = metrics.lcpUrl || metrics.lcpTag === 'IMG' || metrics.lcpTag === 'VIDEO'
+      if (image && out.stats.lcpCandidate === 'image')
+        paint = { kind: 'image' }
+      else if (!image && out.stats.lcpCandidate === 'text' && metrics.fcp && metrics.fcp > 0 && metrics.lcp >= metrics.fcp)
+        paint = { kind: 'text', delayMs: textPaintDelay(metrics.lcp - metrics.fcp), stylesheetUrls: manifest.stylesheetUrls }
+    }
     const verdict: BundleBrowserVerdict = {
+      ...(paint ? { paint } : {}),
       jsFingerprint,
       sourceUrl: resolvedFinalUrl,
       elementCount: out.stats.elementCount,

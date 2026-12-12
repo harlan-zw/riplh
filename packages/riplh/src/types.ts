@@ -266,6 +266,8 @@ export interface AuditStats {
   agenticPassed: number
   agenticApplicable: number
   ssrImageCls: number
+  /** Largest visible candidate in the simulated viewport, when layout found one. */
+  lcpCandidate?: 'text' | 'image'
 }
 
 export interface EscalationSignals {
@@ -373,6 +375,8 @@ export interface BundleBrowserVerdict {
   notifOnStart: boolean
   tbtMs: number | null
   cls?: number | null
+  /** For text, retain the modeled delay after first paint, never an absolute paint time. */
+  paint?: { kind: 'image' } | { kind: 'text', delayMs: number, stylesheetUrls: string[] }
   profile?: BundleScriptProfile
 }
 
@@ -454,7 +458,7 @@ export interface BrowserLayerAdapter {
   applyVerdict: (
     output: FullAuditOutput,
     verdict: BundleBrowserVerdict,
-    options?: { domRatioThreshold?: number, scriptDiffScore?: number, budgetFallback?: boolean },
+    options?: { domRatioThreshold?: number, scriptDiffScore?: number, budgetFallback?: boolean, reuseTextPaint?: boolean },
   ) => FullAuditOutput
   close: () => Promise<void>
 }

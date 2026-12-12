@@ -53,6 +53,9 @@ pub struct AuditStats {
   pub agentic_passed: usize,
   pub agentic_applicable: usize,
   pub ssr_image_cls: f64,
+  /// Largest visible text or image in the simulated viewport, when layout found one.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub lcp_candidate: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -295,6 +298,7 @@ fn run_audit_with_document(input: &AuditInput, mut doc: Document) -> FullAuditOu
     agentic_passed,
     agentic_applicable,
     ssr_image_cls: layout.ssr_image_cls,
+    lcp_candidate: layout.lcp_hero_node.map(|(_, _, image)| if image { "image" } else { "text" }),
   };
 
   FullAuditOutput {

@@ -94,6 +94,7 @@ export function createMemoryCache(): SiteAssetCache {
       const list = originVerdicts.get(originKey) ?? []
       const existingIdx = list.findIndex(v =>
         v.jsFingerprint === verdict.jsFingerprint
+        && v.paint?.kind === verdict.paint?.kind
         && Math.max(v.elementCount, verdict.elementCount) / Math.max(1, Math.min(v.elementCount, verdict.elementCount)) <= 1.5,
       )
       if (existingIdx >= 0) {
@@ -366,6 +367,7 @@ export function createEngineApi(bindings: EngineBindings & {
       const list = localOriginVerdicts.get(originKey) ?? []
       const existingIdx = list.findIndex(v =>
         v.jsFingerprint === verdict.jsFingerprint
+        && v.paint?.kind === verdict.paint?.kind
         && Math.max(v.elementCount, verdict.elementCount) / Math.max(1, Math.min(v.elementCount, verdict.elementCount)) <= 1.5,
       )
       if (existingIdx >= 0) {
@@ -407,9 +409,10 @@ export function createEngineApi(bindings: EngineBindings & {
       profile: BundleScriptProfile | undefined,
       elementCount?: number,
       scriptDiffThreshold = DEFAULT_SCRIPT_DIFF_THRESHOLD,
+      accept?: (verdict: BundleBrowserVerdict) => boolean,
     ): Promise<BundleBrowserVerdict | undefined> {
       const exact = await cache.getBundleVerdict?.(verdictKey)
-      if (exact) {
+      if (exact && (!accept || accept(exact))) {
         if (elementCount === undefined)
           return exact
         if (isVerdictDomSafe(exact, elementCount)) {
@@ -426,7 +429,7 @@ export function createEngineApi(bindings: EngineBindings & {
       if (profile && config.browser?.matchVerdict) {
         const pool = await getOriginPool(originKey)
         if (pool.length > 0) {
-          const matched = config.browser.matchVerdict(profile, pool, {
+          const matched = config.browser.matchVerdict(profile, accept ? pool.filter(accept) : pool, {
             elementCount,
             domRatioThreshold: config.browser.domRatioThreshold,
             scriptDiffThreshold,
@@ -1321,6 +1324,15 @@ export function createEngineApi(bindings: EngineBindings & {
         const fp = jsFingerprint ?? config.browser.fingerprint(finalUrl, html, manifest, prof)
         const vKey = verdictKey ?? `${formFactor}:${fp}`
         const oKey = originKey ?? `${formFactor}:${origin}`
+        const fieldPaint = cruxResolved?.fcpMs != null || cruxResolved?.lcpMs != null
+        const candidate = out.stats.lcpCandidate
+        const lcp = out.lhr.audits['largest-contentful-paint']?.numericValue
+        // Above the good LCP threshold, a change between image and text warrants
+        // measuring this page. A missing observation cannot establish a change.
+        const acceptPaint = !fieldPaint && candidate && lcp != null && lcp > (formFactor === 'desktop' ? 1200 : 2500)
+          ? (v: BundleBrowserVerdict) => !v.paint || v.paint.kind === candidate || v.sourceUrl === finalUrl
+          : undefined
+        const findMatch = () => findCachedVerdict(vKey, oKey, prof, out.stats.elementCount, effectiveScriptDiffThreshold, acceptPaint)
 
         const applyMatchedVerdict = (verdict: BundleBrowserVerdict, budgetFallback: boolean): FullAuditOutput => {
           const score = prof && config.browser?.scoreVerdict
@@ -1330,7 +1342,12 @@ export function createEngineApi(bindings: EngineBindings & {
               })
             : (verdict.jsFingerprint === fp ? 0 : undefined)
           const roundedScore = score !== undefined ? Math.round(score * 10_000) / 10_000 : undefined
+          const textStyles = !budgetFallback && !fieldPaint && candidate === 'text' && verdict.paint?.kind === 'text'
+            ? new Set(verdict.paint.stylesheetUrls)
+            : undefined
+          const reuseTextPaint = textStyles && manifest.stylesheetUrls.every(href => textStyles.has(href))
           config.browser!.applyVerdict(out, verdict, {
+            ...(reuseTextPaint ? { reuseTextPaint: true } : {}),
             ...(budgetFallback ? { domRatioThreshold: Number.POSITIVE_INFINITY, budgetFallback: true } : {}),
             ...(roundedScore !== undefined ? { scriptDiffScore: roundedScore } : {}),
           })
@@ -1346,7 +1363,7 @@ export function createEngineApi(bindings: EngineBindings & {
         }
 
         const matchAwaitedVerdict = (awaited: BundleBrowserVerdict | undefined): BundleBrowserVerdict | undefined => {
-          if (!awaited)
+          if (!awaited || (acceptPaint && !acceptPaint(awaited)))
             return undefined
           if (awaited.jsFingerprint === fp && isVerdictDomSafe(awaited, out.stats.elementCount)) {
             if (!prof || !awaited.profile || !config.browser?.scoreVerdict)
@@ -1371,7 +1388,7 @@ export function createEngineApi(bindings: EngineBindings & {
         if (mustRunBrowser)
           return runLayer2Counted(oKey, cruxResolved ?? null, fp, prof)
 
-        let verdict = await findCachedVerdict(vKey, oKey, prof, out.stats.elementCount, effectiveScriptDiffThreshold)
+        let verdict = await findMatch()
           ?? matchAwaitedVerdict(awaitedPendingVerdict)
         if (verdict)
           return applyMatchedVerdict(verdict, false)
@@ -1382,7 +1399,7 @@ export function createEngineApi(bindings: EngineBindings & {
         const postL1Pending = findPendingVerdict(vKey, oKey, prof, out.stats.elementCount, effectiveScriptDiffThreshold)
         if (postL1Pending) {
           const awaitedPostL1 = await raceSignal(postL1Pending.catch(() => undefined), signal)
-          verdict = await findCachedVerdict(vKey, oKey, prof, out.stats.elementCount, effectiveScriptDiffThreshold)
+          verdict = await findMatch()
             ?? matchAwaitedVerdict(awaitedPostL1)
           if (verdict)
             return applyMatchedVerdict(verdict, false)
@@ -1394,7 +1411,7 @@ export function createEngineApi(bindings: EngineBindings & {
           const bestPending = findBestPendingOriginRun(oKey, prof, out.stats.elementCount)
           if (bestPending)
             await raceSignal(bestPending.catch(() => undefined), signal)
-          verdict = await findCachedVerdict(vKey, oKey, prof, out.stats.elementCount, effectiveScriptDiffThreshold)
+          verdict = await findMatch()
           if (verdict)
             return applyMatchedVerdict(verdict, false)
 
