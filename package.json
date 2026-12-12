@@ -24,6 +24,8 @@
     "test:chrome:a11y": "node scripts/chrome-oracle/a11y.mjs",
     "test:attw": "pnpm -r --parallel --filter './packages/**' run test:attw",
     "bench": "node --expose-gc bench/perf-ci.mjs --pretty",
+    "bench:features": "node bench/features.ts",
+    "bench:lighthouse": "node bench/lighthouse.ts",
     "bench:worker": "node workers/api/bench/slice-25.mjs",
     "bench:rust": "cargo bench --manifest-path crates/Cargo.toml -p riplh",
     "bench:report": "node bench/analyze.ts",

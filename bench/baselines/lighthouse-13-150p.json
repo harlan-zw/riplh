@@ -1,0 +1,2709 @@
+{
+  "lighthouseVersion": "13.7.0",
+  "capturedAt": "2026-12-11T10:06:38.852Z",
+  "siteCount": 50,
+  "pageCount": 150,
+  "avgLhMs": 9227,
+  "pages": [
+    {
+      "url": "https://vuejs.org/",
+      "site": "https://vuejs.org",
+      "isHomepage": true,
+      "lhMs": 7036,
+      "lh": {
+        "perf": 96,
+        "a11y": 91,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1906,
+        "fcp": 1906,
+        "cls": 0.087,
+        "tbt": 20
+      }
+    },
+    {
+      "url": "https://vuejs.org/about/coc.html",
+      "site": "https://vuejs.org",
+      "isHomepage": false,
+      "lhMs": 6741,
+      "lh": {
+        "perf": 96,
+        "a11y": 96,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1935,
+        "fcp": 1935,
+        "cls": 0.087,
+        "tbt": 14
+      }
+    },
+    {
+      "url": "https://vuejs.org/api/compile-time-flags.html",
+      "site": "https://vuejs.org",
+      "isHomepage": false,
+      "lhMs": 7101,
+      "lh": {
+        "perf": 97,
+        "a11y": 96,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1935,
+        "fcp": 1935,
+        "cls": 0,
+        "tbt": 87
+      }
+    },
+    {
+      "url": "https://pinia.vuejs.org/",
+      "site": "https://pinia.vuejs.org",
+      "isHomepage": true,
+      "lhMs": 9020,
+      "lh": {
+        "perf": 86,
+        "a11y": 88,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 874,
+        "fcp": 874,
+        "cls": 0.27,
+        "tbt": 14
+      }
+    },
+    {
+      "url": "https://pinia.vuejs.org/core-concepts",
+      "site": "https://pinia.vuejs.org",
+      "isHomepage": false,
+      "lhMs": 7943,
+      "lh": {
+        "perf": 90,
+        "a11y": 93,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 871,
+        "fcp": 871,
+        "cls": 0.201,
+        "tbt": 29
+      }
+    },
+    {
+      "url": "https://pinia.vuejs.org/ssr",
+      "site": "https://pinia.vuejs.org",
+      "isHomepage": false,
+      "lhMs": 8916,
+      "lh": {
+        "perf": 96,
+        "a11y": 93,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1173,
+        "fcp": 1173,
+        "cls": 0.112,
+        "tbt": 12
+      }
+    },
+    {
+      "url": "https://content.nuxt.com/",
+      "site": "https://content.nuxt.com",
+      "isHomepage": true,
+      "lhMs": 10311,
+      "lh": {
+        "perf": 86,
+        "a11y": 88,
+        "bp": 100,
+        "seo": 92
+      },
+      "metrics": {
+        "lcp": 1215,
+        "fcp": 1215,
+        "cls": 0,
+        "tbt": 535
+      }
+    },
+    {
+      "url": "https://content.nuxt.com/docs/getting-started",
+      "site": "https://content.nuxt.com",
+      "isHomepage": false,
+      "lhMs": 10525,
+      "lh": {
+        "perf": 81,
+        "a11y": 96,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1654,
+        "fcp": 1654,
+        "cls": 0,
+        "tbt": 738
+      }
+    },
+    {
+      "url": "https://content.nuxt.com/docs/files/yaml",
+      "site": "https://content.nuxt.com",
+      "isHomepage": false,
+      "lhMs": 9335,
+      "lh": {
+        "perf": 82,
+        "a11y": 96,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1221,
+        "fcp": 1221,
+        "cls": 0,
+        "tbt": 728
+      }
+    },
+    {
+      "url": "https://ui.nuxt.com/",
+      "site": "https://ui.nuxt.com",
+      "isHomepage": true,
+      "lhMs": 10854,
+      "lh": {
+        "perf": 93,
+        "a11y": 97,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1465,
+        "fcp": 1465,
+        "cls": 0,
+        "tbt": 304
+      }
+    },
+    {
+      "url": "https://ui.nuxt.com/docs/getting-started",
+      "site": "https://ui.nuxt.com",
+      "isHomepage": false,
+      "lhMs": 8150,
+      "lh": {
+        "perf": 88,
+        "a11y": 96,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1373,
+        "fcp": 1373,
+        "cls": 0.064,
+        "tbt": 437
+      }
+    },
+    {
+      "url": "https://ui.nuxt.com/docs/typography",
+      "site": "https://ui.nuxt.com",
+      "isHomepage": false,
+      "lhMs": 8208,
+      "lh": {
+        "perf": 96,
+        "a11y": 93,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1373,
+        "fcp": 1373,
+        "cls": 0.01,
+        "tbt": 200
+      }
+    },
+    {
+      "url": "https://nuxt.com/",
+      "site": "https://nuxt.com",
+      "isHomepage": true,
+      "lhMs": 11007,
+      "lh": {
+        "perf": 100,
+        "a11y": 100,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1362,
+        "fcp": 1362,
+        "cls": 0,
+        "tbt": 26
+      }
+    },
+    {
+      "url": "https://nuxt.com/docs/4.x/getting-started/introduction",
+      "site": "https://nuxt.com",
+      "isHomepage": false,
+      "lhMs": 8594,
+      "lh": {
+        "perf": 99,
+        "a11y": 95,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1373,
+        "fcp": 1373,
+        "cls": 0,
+        "tbt": 98
+      }
+    },
+    {
+      "url": "https://nuxt.com/modules/image",
+      "site": "https://nuxt.com",
+      "isHomepage": false,
+      "lhMs": 9495,
+      "lh": {
+        "perf": 99,
+        "a11y": 97,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1374,
+        "fcp": 1374,
+        "cls": 0,
+        "tbt": 96
+      }
+    },
+    {
+      "url": "https://router.vuejs.org/",
+      "site": "https://router.vuejs.org",
+      "isHomepage": true,
+      "lhMs": 9783,
+      "lh": {
+        "perf": 96,
+        "a11y": 94,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1857,
+        "fcp": 1003,
+        "cls": 0.113,
+        "tbt": 10
+      }
+    },
+    {
+      "url": "https://router.vuejs.org/installation",
+      "site": "https://router.vuejs.org",
+      "isHomepage": false,
+      "lhMs": 8311,
+      "lh": {
+        "perf": 90,
+        "a11y": 96,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 859,
+        "fcp": 859,
+        "cls": 0.202,
+        "tbt": 59
+      }
+    },
+    {
+      "url": "https://router.vuejs.org/guide/essentials/redirect-and-alias",
+      "site": "https://router.vuejs.org",
+      "isHomepage": false,
+      "lhMs": 8153,
+      "lh": {
+        "perf": 90,
+        "a11y": 96,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 830,
+        "fcp": 830,
+        "cls": 0.2,
+        "tbt": 112
+      }
+    },
+    {
+      "url": "https://nuxtseo.com/",
+      "site": "https://nuxtseo.com",
+      "isHomepage": true,
+      "lhMs": 16605,
+      "lh": {
+        "perf": 85,
+        "a11y": 100,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1434,
+        "fcp": 1434,
+        "cls": 0,
+        "tbt": 566
+      }
+    },
+    {
+      "url": "https://nuxtseo.com/docs/nuxt-seo/guides/mcp",
+      "site": "https://nuxtseo.com",
+      "isHomepage": false,
+      "lhMs": 11325,
+      "lh": {
+        "perf": 73,
+        "a11y": 100,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1591,
+        "fcp": 1591,
+        "cls": 0.006,
+        "tbt": 1439
+      }
+    },
+    {
+      "url": "https://nuxtseo.com/docs/seo-utils/getting-started/introduction",
+      "site": "https://nuxtseo.com",
+      "isHomepage": false,
+      "lhMs": 10406,
+      "lh": {
+        "perf": 91,
+        "a11y": 96,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1399,
+        "fcp": 1399,
+        "cls": 0.005,
+        "tbt": 359
+      }
+    },
+    {
+      "url": "https://vueuse.org/",
+      "site": "https://vueuse.org",
+      "isHomepage": true,
+      "lhMs": 10817,
+      "lh": {
+        "perf": 96,
+        "a11y": 90,
+        "bp": 100,
+        "seo": 92
+      },
+      "metrics": {
+        "lcp": 2500,
+        "fcp": 1718,
+        "cls": 0.005,
+        "tbt": 57
+      }
+    },
+    {
+      "url": "https://vueuse.org/guide/config",
+      "site": "https://vueuse.org",
+      "isHomepage": false,
+      "lhMs": 8515,
+      "lh": {
+        "perf": 95,
+        "a11y": 92,
+        "bp": 100,
+        "seo": 92
+      },
+      "metrics": {
+        "lcp": 1641,
+        "fcp": 1641,
+        "cls": 0.007,
+        "tbt": 221
+      }
+    },
+    {
+      "url": "https://vueuse.org/ecosystem",
+      "site": "https://vueuse.org",
+      "isHomepage": false,
+      "lhMs": 8975,
+      "lh": {
+        "perf": 99,
+        "a11y": 92,
+        "bp": 96,
+        "seo": 92
+      },
+      "metrics": {
+        "lcp": 1637,
+        "fcp": 1637,
+        "cls": 0.007,
+        "tbt": 79
+      }
+    },
+    {
+      "url": "https://vite.dev/",
+      "site": "https://vite.dev",
+      "isHomepage": true,
+      "lhMs": 10366,
+      "lh": {
+        "perf": 91,
+        "a11y": 85,
+        "bp": 100,
+        "seo": 92
+      },
+      "metrics": {
+        "lcp": 3008,
+        "fcp": 759,
+        "cls": 0.001,
+        "tbt": 205
+      }
+    },
+    {
+      "url": "https://vite.dev/guide/",
+      "site": "https://vite.dev",
+      "isHomepage": false,
+      "lhMs": 8716,
+      "lh": {
+        "perf": 99,
+        "a11y": 99,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 871,
+        "fcp": 871,
+        "cls": 0.031,
+        "tbt": 130
+      }
+    },
+    {
+      "url": "https://vite.dev/blog/announcing-vite5",
+      "site": "https://vite.dev",
+      "isHomepage": false,
+      "lhMs": 9625,
+      "lh": {
+        "perf": 95,
+        "a11y": 100,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 827,
+        "fcp": 827,
+        "cls": 0.135,
+        "tbt": 38
+      }
+    },
+    {
+      "url": "https://astro.build/",
+      "site": "https://astro.build",
+      "isHomepage": true,
+      "lhMs": 8483,
+      "lh": {
+        "perf": 100,
+        "a11y": 100,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1474,
+        "fcp": 1474,
+        "cls": 0,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://astro.build/blog/",
+      "site": "https://astro.build",
+      "isHomepage": false,
+      "lhMs": 6591,
+      "lh": {
+        "perf": 100,
+        "a11y": 100,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1684,
+        "fcp": 934,
+        "cls": 0,
+        "tbt": 8
+      }
+    },
+    {
+      "url": "https://astro.build/themes/details/upstart-trendy-and-modern-theme-for-saas-startups",
+      "site": "https://astro.build",
+      "isHomepage": false,
+      "lhMs": 8986,
+      "lh": {
+        "perf": 98,
+        "a11y": 98,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 2051,
+        "fcp": 1151,
+        "cls": 0,
+        "tbt": 40
+      }
+    },
+    {
+      "url": "https://nitro.build/",
+      "site": "https://nitro.build",
+      "isHomepage": true,
+      "lhMs": 12066,
+      "lh": {
+        "perf": 99,
+        "a11y": 100,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1214,
+        "fcp": 1214,
+        "cls": 0.002,
+        "tbt": 104
+      }
+    },
+    {
+      "url": "https://nitro.build/docs/quick-start",
+      "site": "https://nitro.build",
+      "isHomepage": false,
+      "lhMs": 5805,
+      "lh": {
+        "perf": 100,
+        "a11y": 100,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1070,
+        "fcp": 1070,
+        "cls": 0.011,
+        "tbt": 68
+      }
+    },
+    {
+      "url": "https://nitro.build/deploy/providers/azure",
+      "site": "https://nitro.build",
+      "isHomepage": false,
+      "lhMs": 5781,
+      "lh": {
+        "perf": 98,
+        "a11y": 100,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1071,
+        "fcp": 1071,
+        "cls": 0.09,
+        "tbt": 66
+      }
+    },
+    {
+      "url": "https://svelte.dev/",
+      "site": "https://svelte.dev",
+      "isHomepage": true,
+      "lhMs": 7345,
+      "lh": {
+        "perf": 100,
+        "a11y": 100,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1342,
+        "fcp": 1342,
+        "cls": 0,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://svelte.dev/docs/kit/introduction",
+      "site": "https://svelte.dev",
+      "isHomepage": false,
+      "lhMs": 5661,
+      "lh": {
+        "perf": 100,
+        "a11y": 93,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1088,
+        "fcp": 1088,
+        "cls": 0,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://svelte.dev/docs/kit/creating-a-project",
+      "site": "https://svelte.dev",
+      "isHomepage": false,
+      "lhMs": 5727,
+      "lh": {
+        "perf": 100,
+        "a11y": 94,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1085,
+        "fcp": 1085,
+        "cls": 0,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://unhead.unjs.io/",
+      "site": "https://unhead.unjs.io",
+      "isHomepage": true,
+      "lhMs": 8485,
+      "lh": {
+        "perf": 99,
+        "a11y": 99,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1363,
+        "fcp": 1363,
+        "cls": 0,
+        "tbt": 95
+      }
+    },
+    {
+      "url": "https://unhead.unjs.io/docs/head/guides/get-started/overview",
+      "site": "https://unhead.unjs.io",
+      "isHomepage": false,
+      "lhMs": 6703,
+      "lh": {
+        "perf": 97,
+        "a11y": 100,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1375,
+        "fcp": 1375,
+        "cls": 0.001,
+        "tbt": 179
+      }
+    },
+    {
+      "url": "https://unhead.unjs.io/docs/head/guides/plugins/template-params",
+      "site": "https://unhead.unjs.io",
+      "isHomepage": false,
+      "lhMs": 7759,
+      "lh": {
+        "perf": 93,
+        "a11y": 100,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1376,
+        "fcp": 1376,
+        "cls": 0,
+        "tbt": 298
+      }
+    },
+    {
+      "url": "https://vitest.dev/",
+      "site": "https://vitest.dev",
+      "isHomepage": true,
+      "lhMs": 17429,
+      "lh": {
+        "perf": 76,
+        "a11y": 96,
+        "bp": 100,
+        "seo": 92
+      },
+      "metrics": {
+        "lcp": 4776,
+        "fcp": 2389,
+        "cls": 0.021,
+        "tbt": 87
+      }
+    },
+    {
+      "url": "https://vitest.dev/guide/",
+      "site": "https://vitest.dev",
+      "isHomepage": false,
+      "lhMs": 9450,
+      "lh": {
+        "perf": 91,
+        "a11y": 97,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1091,
+        "fcp": 1091,
+        "cls": 0,
+        "tbt": 367
+      }
+    },
+    {
+      "url": "https://vitest.dev/guide/learn/async",
+      "site": "https://vitest.dev",
+      "isHomepage": false,
+      "lhMs": 8458,
+      "lh": {
+        "perf": 98,
+        "a11y": 96,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1140,
+        "fcp": 1140,
+        "cls": 0,
+        "tbt": 156
+      }
+    },
+    {
+      "url": "https://react.dev/",
+      "site": "https://react.dev",
+      "isHomepage": true,
+      "lhMs": 8107,
+      "lh": {
+        "perf": 100,
+        "a11y": 95,
+        "bp": 96,
+        "seo": 92
+      },
+      "metrics": {
+        "lcp": 972,
+        "fcp": 972,
+        "cls": 0,
+        "tbt": 10
+      }
+    },
+    {
+      "url": "https://react.dev/learn",
+      "site": "https://react.dev",
+      "isHomepage": false,
+      "lhMs": 8534,
+      "lh": {
+        "perf": 100,
+        "a11y": 95,
+        "bp": 100,
+        "seo": 92
+      },
+      "metrics": {
+        "lcp": 1003,
+        "fcp": 1003,
+        "cls": 0,
+        "tbt": 10
+      }
+    },
+    {
+      "url": "https://react.dev/learn/creating-a-react-app",
+      "site": "https://react.dev",
+      "isHomepage": false,
+      "lhMs": 6103,
+      "lh": {
+        "perf": 100,
+        "a11y": 95,
+        "bp": 100,
+        "seo": 92
+      },
+      "metrics": {
+        "lcp": 949,
+        "fcp": 949,
+        "cls": 0,
+        "tbt": 54
+      }
+    },
+    {
+      "url": "https://nextjs.org/",
+      "site": "https://nextjs.org",
+      "isHomepage": true,
+      "lhMs": 6672,
+      "lh": {
+        "perf": 98,
+        "a11y": 100,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1373,
+        "fcp": 1373,
+        "cls": 0,
+        "tbt": 142
+      }
+    },
+    {
+      "url": "https://nextjs.org/showcase",
+      "site": "https://nextjs.org",
+      "isHomepage": false,
+      "lhMs": 7535,
+      "lh": {
+        "perf": 99,
+        "a11y": 100,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1374,
+        "fcp": 1374,
+        "cls": 0,
+        "tbt": 114
+      }
+    },
+    {
+      "url": "https://nextjs.org/docs/app/getting-started/server-and-client-components",
+      "site": "https://nextjs.org",
+      "isHomepage": false,
+      "lhMs": 7608,
+      "lh": {
+        "perf": 82,
+        "a11y": 97,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 3563,
+        "fcp": 1688,
+        "cls": 0,
+        "tbt": 333
+      }
+    },
+    {
+      "url": "https://tailwindcss.com/",
+      "site": "https://tailwindcss.com",
+      "isHomepage": true,
+      "lhMs": 13514,
+      "lh": {
+        "perf": 97,
+        "a11y": 84,
+        "bp": 92,
+        "seo": 91
+      },
+      "metrics": {
+        "lcp": 1822,
+        "fcp": 1822,
+        "cls": 0.001,
+        "tbt": 20
+      }
+    },
+    {
+      "url": "https://tailwindcss.com/showcase",
+      "site": "https://tailwindcss.com",
+      "isHomepage": false,
+      "lhMs": 6982,
+      "lh": {
+        "perf": 76,
+        "a11y": 95,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 4899,
+        "fcp": 1374,
+        "cls": 0,
+        "tbt": 17
+      }
+    },
+    {
+      "url": "https://tailwindcss.com/docs/upgrade-guide",
+      "site": "https://tailwindcss.com",
+      "isHomepage": false,
+      "lhMs": 7144,
+      "lh": {
+        "perf": 99,
+        "a11y": 95,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1526,
+        "fcp": 1526,
+        "cls": 0,
+        "tbt": 23
+      }
+    },
+    {
+      "url": "https://qwik.dev/",
+      "site": "https://qwik.dev",
+      "isHomepage": true,
+      "lhMs": 8521,
+      "lh": {
+        "perf": 100,
+        "a11y": 96,
+        "bp": 77,
+        "seo": 92
+      },
+      "metrics": {
+        "lcp": 1402,
+        "fcp": 1402,
+        "cls": 0,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://qwik.dev/examples/introduction/hello-world/",
+      "site": "https://qwik.dev",
+      "isHomepage": false,
+      "lhMs": 9846,
+      "lh": {
+        "perf": 72,
+        "a11y": 92,
+        "bp": 46,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 10148,
+        "fcp": 993,
+        "cls": 0,
+        "tbt": 160
+      }
+    },
+    {
+      "url": "https://qwik.dev/docs/concepts/progressive/?__hstc=186550006.2092afd48b931c70eccb03c2532615fd.1744284300097.1744284300097.1744284300097.1&__hssc=186550006.2.1744284300099&__hsfp=1241582515",
+      "site": "https://qwik.dev",
+      "isHomepage": false,
+      "lhMs": 8041,
+      "lh": {
+        "perf": 100,
+        "a11y": 100,
+        "bp": 77,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1073,
+        "fcp": 1073,
+        "cls": 0,
+        "tbt": 32
+      }
+    },
+    {
+      "url": "https://angular.dev/",
+      "site": "https://angular.dev",
+      "isHomepage": true,
+      "lhMs": 7807,
+      "lh": {
+        "perf": 82,
+        "a11y": 97,
+        "bp": 96,
+        "seo": 83
+      },
+      "metrics": {
+        "lcp": 1826,
+        "fcp": 1826,
+        "cls": 0.006,
+        "tbt": 621
+      }
+    },
+    {
+      "url": "https://angular.dev/docs",
+      "site": "https://angular.dev",
+      "isHomepage": false,
+      "lhMs": 7174,
+      "lh": {
+        "perf": 92,
+        "a11y": 95,
+        "bp": 96,
+        "seo": 83
+      },
+      "metrics": {
+        "lcp": 3177,
+        "fcp": 1077,
+        "cls": 0.016,
+        "tbt": 117
+      }
+    },
+    {
+      "url": "https://angular.dev/essentials",
+      "site": "https://angular.dev",
+      "isHomepage": false,
+      "lhMs": 6792,
+      "lh": {
+        "perf": 93,
+        "a11y": 100,
+        "bp": 96,
+        "seo": 83
+      },
+      "metrics": {
+        "lcp": 1794,
+        "fcp": 1794,
+        "cls": 0.125,
+        "tbt": 146
+      }
+    },
+    {
+      "url": "https://htmx.org/",
+      "site": "https://htmx.org",
+      "isHomepage": true,
+      "lhMs": 6796,
+      "lh": {
+        "perf": 96,
+        "a11y": 100,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 2679,
+        "fcp": 1727,
+        "cls": 0,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://htmx.org/docs/",
+      "site": "https://htmx.org",
+      "isHomepage": false,
+      "lhMs": 6341,
+      "lh": {
+        "perf": 98,
+        "a11y": 100,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1872,
+        "fcp": 1872,
+        "cls": 0,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://htmx.org/attributes/",
+      "site": "https://htmx.org",
+      "isHomepage": false,
+      "lhMs": 5571,
+      "lh": {
+        "perf": 99,
+        "a11y": 100,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1742,
+        "fcp": 1742,
+        "cls": 0,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://preactjs.com/",
+      "site": "https://preactjs.com",
+      "isHomepage": true,
+      "lhMs": 5717,
+      "lh": {
+        "perf": 100,
+        "a11y": 100,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 922,
+        "fcp": 922,
+        "cls": 0,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://preactjs.com/tutorial/",
+      "site": "https://preactjs.com",
+      "isHomepage": false,
+      "lhMs": 7015,
+      "lh": {
+        "perf": 98,
+        "a11y": 96,
+        "bp": 96,
+        "seo": 91
+      },
+      "metrics": {
+        "lcp": 2331,
+        "fcp": 933,
+        "cls": 0,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://preactjs.com/guide/v11/signals/",
+      "site": "https://preactjs.com",
+      "isHomepage": false,
+      "lhMs": 6225,
+      "lh": {
+        "perf": 100,
+        "a11y": 100,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1075,
+        "fcp": 1075,
+        "cls": 0,
+        "tbt": 4
+      }
+    },
+    {
+      "url": "https://alpinejs.dev/",
+      "site": "https://alpinejs.dev",
+      "isHomepage": true,
+      "lhMs": 6964,
+      "lh": {
+        "perf": 99,
+        "a11y": 93,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1717,
+        "fcp": 1717,
+        "cls": 0,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://alpinejs.dev/start-here",
+      "site": "https://alpinejs.dev",
+      "isHomepage": false,
+      "lhMs": 6404,
+      "lh": {
+        "perf": 97,
+        "a11y": 89,
+        "bp": 96,
+        "seo": 92
+      },
+      "metrics": {
+        "lcp": 2034,
+        "fcp": 2034,
+        "cls": 0,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://alpinejs.dev/essentials/lifecycle",
+      "site": "https://alpinejs.dev",
+      "isHomepage": false,
+      "lhMs": 6235,
+      "lh": {
+        "perf": 99,
+        "a11y": 88,
+        "bp": 96,
+        "seo": 92
+      },
+      "metrics": {
+        "lcp": 1650,
+        "fcp": 1650,
+        "cls": 0,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://lit.dev/",
+      "site": "https://lit.dev",
+      "isHomepage": true,
+      "lhMs": 9182,
+      "lh": {
+        "perf": 82,
+        "a11y": 100,
+        "bp": 92,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 4848,
+        "fcp": 1250,
+        "cls": 0.001,
+        "tbt": 15
+      }
+    },
+    {
+      "url": "https://lit.dev/docs/",
+      "site": "https://lit.dev",
+      "isHomepage": false,
+      "lhMs": 10363,
+      "lh": {
+        "perf": 99,
+        "a11y": 97,
+        "bp": 92,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1240,
+        "fcp": 1240,
+        "cls": 0,
+        "tbt": 4
+      }
+    },
+    {
+      "url": "https://lit.dev/blog/2025-10-14-openjs/",
+      "site": "https://lit.dev",
+      "isHomepage": false,
+      "lhMs": 8652,
+      "lh": {
+        "perf": 100,
+        "a11y": 100,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1243,
+        "fcp": 1243,
+        "cls": 0,
+        "tbt": 41
+      }
+    },
+    {
+      "url": "https://developer.mozilla.org/en-US/",
+      "site": "https://developer.mozilla.org",
+      "isHomepage": true,
+      "lhMs": 7952,
+      "lh": {
+        "perf": 99,
+        "a11y": 97,
+        "bp": 92,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1422,
+        "fcp": 1422,
+        "cls": 0.049,
+        "tbt": 14
+      }
+    },
+    {
+      "url": "https://developer.mozilla.org/en-US/docs/Web/HTML",
+      "site": "https://developer.mozilla.org",
+      "isHomepage": false,
+      "lhMs": 7521,
+      "lh": {
+        "perf": 100,
+        "a11y": 95,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1441,
+        "fcp": 1441,
+        "cls": 0,
+        "tbt": 10
+      }
+    },
+    {
+      "url": "https://developer.mozilla.org/en-US/docs/Web/XML",
+      "site": "https://developer.mozilla.org",
+      "isHomepage": false,
+      "lhMs": 7434,
+      "lh": {
+        "perf": 100,
+        "a11y": 95,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1437,
+        "fcp": 1437,
+        "cls": 0,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://docs.rs/",
+      "site": "https://docs.rs",
+      "isHomepage": true,
+      "lhMs": 6585,
+      "lh": {
+        "perf": 100,
+        "a11y": 90,
+        "bp": 100,
+        "seo": 91
+      },
+      "metrics": {
+        "lcp": 1533,
+        "fcp": 1076,
+        "cls": 0,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://docs.rs/about/badges",
+      "site": "https://docs.rs",
+      "isHomepage": false,
+      "lhMs": 5753,
+      "lh": {
+        "perf": 100,
+        "a11y": 94,
+        "bp": 100,
+        "seo": 91
+      },
+      "metrics": {
+        "lcp": 1560,
+        "fcp": 1103,
+        "cls": 0,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://docs.rs/miniter-render-plan/0.1.27/miniter_render_plan/",
+      "site": "https://docs.rs",
+      "isHomepage": false,
+      "lhMs": 6135,
+      "lh": {
+        "perf": 100,
+        "a11y": 85,
+        "bp": 100,
+        "seo": 63
+      },
+      "metrics": {
+        "lcp": 1251,
+        "fcp": 1251,
+        "cls": 0.005,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://www.typescriptlang.org/",
+      "site": "https://www.typescriptlang.org",
+      "isHomepage": true,
+      "lhMs": 7572,
+      "lh": {
+        "perf": 100,
+        "a11y": 100,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1450,
+        "fcp": 1450,
+        "cls": 0,
+        "tbt": 2
+      }
+    },
+    {
+      "url": "https://www.typescriptlang.org/docs/handbook/intro.html",
+      "site": "https://www.typescriptlang.org",
+      "isHomepage": false,
+      "lhMs": 7247,
+      "lh": {
+        "perf": 91,
+        "a11y": 97,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 3516,
+        "fcp": 1081,
+        "cls": 0.001,
+        "tbt": 60
+      }
+    },
+    {
+      "url": "https://www.typescriptlang.org/branding/",
+      "site": "https://www.typescriptlang.org",
+      "isHomepage": false,
+      "lhMs": 6810,
+      "lh": {
+        "perf": 98,
+        "a11y": 100,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1968,
+        "fcp": 1130,
+        "cls": 0.078,
+        "tbt": 16
+      }
+    },
+    {
+      "url": "https://web.dev/learn/html",
+      "site": "https://web.dev",
+      "isHomepage": true,
+      "lhMs": 11897,
+      "lh": {
+        "perf": 71,
+        "a11y": 95,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 4886,
+        "fcp": 2828,
+        "cls": 0.037,
+        "tbt": 256
+      }
+    },
+    {
+      "url": "https://web.dev/learn/ai",
+      "site": "https://web.dev",
+      "isHomepage": false,
+      "lhMs": 13322,
+      "lh": {
+        "perf": 62,
+        "a11y": 95,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 4814,
+        "fcp": 2864,
+        "cls": 0.111,
+        "tbt": 407
+      }
+    },
+    {
+      "url": "https://web.dev/learn/javascript",
+      "site": "https://web.dev",
+      "isHomepage": false,
+      "lhMs": 11811,
+      "lh": {
+        "perf": 68,
+        "a11y": 95,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 4802,
+        "fcp": 2848,
+        "cls": 0.096,
+        "tbt": 263
+      }
+    },
+    {
+      "url": "https://nodejs.org/en",
+      "site": "https://nodejs.org",
+      "isHomepage": true,
+      "lhMs": 6253,
+      "lh": {
+        "perf": 100,
+        "a11y": 100,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1408,
+        "fcp": 1408,
+        "cls": 0.029,
+        "tbt": 45
+      }
+    },
+    {
+      "url": "https://nodejs.org/learn",
+      "site": "https://nodejs.org",
+      "isHomepage": false,
+      "lhMs": 5933,
+      "lh": {
+        "perf": 94,
+        "a11y": 100,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 955,
+        "fcp": 955,
+        "cls": 0.029,
+        "tbt": 292
+      }
+    },
+    {
+      "url": "https://nodejs.org/learn/getting-started/how-much-javascript-do-you-need-to-know-to-use-nodejs",
+      "site": "https://nodejs.org",
+      "isHomepage": false,
+      "lhMs": 6031,
+      "lh": {
+        "perf": 94,
+        "a11y": 99,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 949,
+        "fcp": 949,
+        "cls": 0.029,
+        "tbt": 289
+      }
+    },
+    {
+      "url": "https://www.python.org/",
+      "site": "https://www.python.org",
+      "isHomepage": true,
+      "lhMs": 7145,
+      "lh": {
+        "perf": 86,
+        "a11y": 76,
+        "bp": 96,
+        "seo": 92
+      },
+      "metrics": {
+        "lcp": 3904,
+        "fcp": 2104,
+        "cls": 0.003,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://www.python.org/psf-landing/",
+      "site": "https://www.python.org",
+      "isHomepage": false,
+      "lhMs": 5802,
+      "lh": {
+        "perf": 85,
+        "a11y": 76,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 3930,
+        "fcp": 2289,
+        "cls": 0.002,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://www.python.org/downloads/macos/",
+      "site": "https://www.python.org",
+      "isHomepage": false,
+      "lhMs": 6689,
+      "lh": {
+        "perf": 84,
+        "a11y": 74,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 3954,
+        "fcp": 2471,
+        "cls": 0.002,
+        "tbt": 5
+      }
+    },
+    {
+      "url": "https://pypi.org/",
+      "site": "https://pypi.org",
+      "isHomepage": true,
+      "lhMs": 6110,
+      "lh": {
+        "perf": 89,
+        "a11y": 97,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1053,
+        "fcp": 1053,
+        "cls": 0.229,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://pypi.org/search/",
+      "site": "https://pypi.org",
+      "isHomepage": false,
+      "lhMs": 5964,
+      "lh": {
+        "perf": 100,
+        "a11y": 100,
+        "bp": 88,
+        "seo": 58
+      },
+      "metrics": {
+        "lcp": 1670,
+        "fcp": 1253,
+        "cls": 0,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://pypi.org/sponsors/",
+      "site": "https://pypi.org",
+      "isHomepage": false,
+      "lhMs": 11882,
+      "lh": {
+        "perf": 86,
+        "a11y": 97,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1068,
+        "fcp": 1068,
+        "cls": 0.283,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://go.dev/",
+      "site": "https://go.dev",
+      "isHomepage": true,
+      "lhMs": 10264,
+      "lh": {
+        "perf": 80,
+        "a11y": 89,
+        "bp": 92,
+        "seo": 85
+      },
+      "metrics": {
+        "lcp": 4678,
+        "fcp": 2138,
+        "cls": 0,
+        "tbt": 88
+      }
+    },
+    {
+      "url": "https://go.dev/solutions/case-studies",
+      "site": "https://go.dev",
+      "isHomepage": false,
+      "lhMs": 12857,
+      "lh": {
+        "perf": 85,
+        "a11y": 81,
+        "bp": 92,
+        "seo": 85
+      },
+      "metrics": {
+        "lcp": 3876,
+        "fcp": 1956,
+        "cls": 0.027,
+        "tbt": 127
+      }
+    },
+    {
+      "url": "https://go.dev/doc/devel/release",
+      "site": "https://go.dev",
+      "isHomepage": false,
+      "lhMs": 10960,
+      "lh": {
+        "perf": 74,
+        "a11y": 87,
+        "bp": 92,
+        "seo": 85
+      },
+      "metrics": {
+        "lcp": 2103,
+        "fcp": 2103,
+        "cls": 0.598,
+        "tbt": 118
+      }
+    },
+    {
+      "url": "https://rubygems.org/",
+      "site": "https://rubygems.org",
+      "isHomepage": true,
+      "lhMs": 6920,
+      "lh": {
+        "perf": 96,
+        "a11y": 96,
+        "bp": 100,
+        "seo": 91
+      },
+      "metrics": {
+        "lcp": 2088,
+        "fcp": 2088,
+        "cls": 0,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://rubygems.org/pages/about",
+      "site": "https://rubygems.org",
+      "isHomepage": false,
+      "lhMs": 6577,
+      "lh": {
+        "perf": 98,
+        "a11y": 96,
+        "bp": 100,
+        "seo": 91
+      },
+      "metrics": {
+        "lcp": 1854,
+        "fcp": 1854,
+        "cls": 0,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://rubygems.org/policies",
+      "site": "https://rubygems.org",
+      "isHomepage": false,
+      "lhMs": 6460,
+      "lh": {
+        "perf": 99,
+        "a11y": 100,
+        "bp": 100,
+        "seo": 91
+      },
+      "metrics": {
+        "lcp": 1654,
+        "fcp": 1654,
+        "cls": 0,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://www.ruby-lang.org/",
+      "site": "https://www.ruby-lang.org",
+      "isHomepage": true,
+      "lhMs": 10735,
+      "lh": {
+        "perf": 66,
+        "a11y": 89,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 17277,
+        "fcp": 2741,
+        "cls": 0.079,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://www.ruby-lang.org/en/",
+      "site": "https://www.ruby-lang.org",
+      "isHomepage": false,
+      "lhMs": 8314,
+      "lh": {
+        "perf": 94,
+        "a11y": 89,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 2247,
+        "fcp": 2247,
+        "cls": 0.079,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://www.ruby-lang.org/it/",
+      "site": "https://www.ruby-lang.org",
+      "isHomepage": false,
+      "lhMs": 7597,
+      "lh": {
+        "perf": 94,
+        "a11y": 89,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 2296,
+        "fcp": 2296,
+        "cls": 0.065,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://esbuild.github.io/",
+      "site": "https://esbuild.github.io",
+      "isHomepage": true,
+      "lhMs": 6180,
+      "lh": {
+        "perf": 100,
+        "a11y": 95,
+        "bp": 100,
+        "seo": 70
+      },
+      "metrics": {
+        "lcp": 974,
+        "fcp": 974,
+        "cls": 0,
+        "tbt": 15
+      }
+    },
+    {
+      "url": "https://esbuild.github.io/try/",
+      "site": "https://esbuild.github.io",
+      "isHomepage": false,
+      "lhMs": 6928,
+      "lh": {
+        "perf": 100,
+        "a11y": 72,
+        "bp": 100,
+        "seo": 80
+      },
+      "metrics": {
+        "lcp": 1154,
+        "fcp": 1154,
+        "cls": 0,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://esbuild.github.io/plugins/",
+      "site": "https://esbuild.github.io",
+      "isHomepage": false,
+      "lhMs": 6109,
+      "lh": {
+        "perf": 100,
+        "a11y": 95,
+        "bp": 100,
+        "seo": 80
+      },
+      "metrics": {
+        "lcp": 929,
+        "fcp": 929,
+        "cls": 0,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://pnpm.io/",
+      "site": "https://pnpm.io",
+      "isHomepage": true,
+      "lhMs": 8473,
+      "lh": {
+        "perf": 86,
+        "a11y": 94,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 3914,
+        "fcp": 1880,
+        "cls": 0.003,
+        "tbt": 56
+      }
+    },
+    {
+      "url": "https://pnpm.io/blog/whats-different-in-pnpm-12",
+      "site": "https://pnpm.io",
+      "isHomepage": false,
+      "lhMs": 6370,
+      "lh": {
+        "perf": 73,
+        "a11y": 93,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 3621,
+        "fcp": 1645,
+        "cls": 0.323,
+        "tbt": 4
+      }
+    },
+    {
+      "url": "https://pnpm.io/supply-chain-security",
+      "site": "https://pnpm.io",
+      "isHomepage": false,
+      "lhMs": 6213,
+      "lh": {
+        "perf": 66,
+        "a11y": 90,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 3619,
+        "fcp": 1637,
+        "cls": 0.737,
+        "tbt": 5
+      }
+    },
+    {
+      "url": "https://rolldown.rs/",
+      "site": "https://rolldown.rs",
+      "isHomepage": true,
+      "lhMs": 7046,
+      "lh": {
+        "perf": 77,
+        "a11y": 93,
+        "bp": 96,
+        "seo": 91
+      },
+      "metrics": {
+        "lcp": 6807,
+        "fcp": 835,
+        "cls": 0,
+        "tbt": 42
+      }
+    },
+    {
+      "url": "https://rolldown.rs/guide/getting-started",
+      "site": "https://rolldown.rs",
+      "isHomepage": false,
+      "lhMs": 6446,
+      "lh": {
+        "perf": 100,
+        "a11y": 97,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 832,
+        "fcp": 832,
+        "cls": 0.015,
+        "tbt": 52
+      }
+    },
+    {
+      "url": "https://rolldown.rs/in-depth/import-attributes",
+      "site": "https://rolldown.rs",
+      "isHomepage": false,
+      "lhMs": 6777,
+      "lh": {
+        "perf": 95,
+        "a11y": 97,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 852,
+        "fcp": 852,
+        "cls": 0.117,
+        "tbt": 116
+      }
+    },
+    {
+      "url": "https://kotlinlang.org/",
+      "site": "https://kotlinlang.org",
+      "isHomepage": true,
+      "lhMs": 25165,
+      "lh": {
+        "perf": 60,
+        "a11y": 100,
+        "bp": 73,
+        "seo": 92
+      },
+      "metrics": {
+        "lcp": 4905,
+        "fcp": 2988,
+        "cls": 0,
+        "tbt": 335
+      }
+    },
+    {
+      "url": "https://kotlinlang.org/docs/android-overview.html",
+      "site": "https://kotlinlang.org",
+      "isHomepage": false,
+      "lhMs": 14551,
+      "lh": {
+        "perf": 48,
+        "a11y": 85,
+        "bp": 73,
+        "seo": 83
+      },
+      "metrics": {
+        "lcp": 3999,
+        "fcp": 3999,
+        "cls": 0.081,
+        "tbt": 898
+      }
+    },
+    {
+      "url": "https://kotlinlang.org/multiplatform/",
+      "site": "https://kotlinlang.org",
+      "isHomepage": false,
+      "lhMs": 22190,
+      "lh": {
+        "perf": 68,
+        "a11y": 84,
+        "bp": 73,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 3763,
+        "fcp": 2499,
+        "cls": 0,
+        "tbt": 459
+      }
+    },
+    {
+      "url": "https://oxc.rs/",
+      "site": "https://oxc.rs",
+      "isHomepage": true,
+      "lhMs": 8703,
+      "lh": {
+        "perf": 76,
+        "a11y": 89,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 7636,
+        "fcp": 816,
+        "cls": 0.001,
+        "tbt": 18
+      }
+    },
+    {
+      "url": "https://oxc.rs/blog/2026-11-17-faster-type-aware-linting-with-tsrs",
+      "site": "https://oxc.rs",
+      "isHomepage": false,
+      "lhMs": 6333,
+      "lh": {
+        "perf": 94,
+        "a11y": 98,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 807,
+        "fcp": 807,
+        "cls": 0.148,
+        "tbt": 8
+      }
+    },
+    {
+      "url": "https://oxc.rs/docs/guide/usage/resolver",
+      "site": "https://oxc.rs",
+      "isHomepage": false,
+      "lhMs": 6225,
+      "lh": {
+        "perf": 100,
+        "a11y": 100,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 802,
+        "fcp": 802,
+        "cls": 0.003,
+        "tbt": 57
+      }
+    },
+    {
+      "url": "https://biomejs.dev/",
+      "site": "https://biomejs.dev",
+      "isHomepage": true,
+      "lhMs": 7396,
+      "lh": {
+        "perf": 100,
+        "a11y": 97,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1429,
+        "fcp": 1054,
+        "cls": 0,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://biomejs.dev/installation/quick-start/",
+      "site": "https://biomejs.dev",
+      "isHomepage": false,
+      "lhMs": 5786,
+      "lh": {
+        "perf": 100,
+        "a11y": 100,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1369,
+        "fcp": 1069,
+        "cls": 0.003,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://biomejs.dev/installation/install-biome/",
+      "site": "https://biomejs.dev",
+      "isHomepage": false,
+      "lhMs": 5787,
+      "lh": {
+        "perf": 100,
+        "a11y": 97,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1368,
+        "fcp": 1068,
+        "cls": 0.001,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://developers.cloudflare.com/",
+      "site": "https://developers.cloudflare.com",
+      "isHomepage": true,
+      "lhMs": 7885,
+      "lh": {
+        "perf": 100,
+        "a11y": 93,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1223,
+        "fcp": 1223,
+        "cls": 0.005,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://developers.cloudflare.com/api/",
+      "site": "https://developers.cloudflare.com",
+      "isHomepage": false,
+      "lhMs": 6629,
+      "lh": {
+        "perf": 99,
+        "a11y": 96,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1857,
+        "fcp": 1277,
+        "cls": 0,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://developers.cloudflare.com/pulumi/",
+      "site": "https://developers.cloudflare.com",
+      "isHomepage": false,
+      "lhMs": 6211,
+      "lh": {
+        "perf": 97,
+        "a11y": 93,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 2153,
+        "fcp": 2153,
+        "cls": 0.001,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://www.netlify.com/",
+      "site": "https://www.netlify.com",
+      "isHomepage": true,
+      "lhMs": 55719,
+      "lh": {
+        "perf": 93,
+        "a11y": 97,
+        "bp": 73,
+        "seo": 85
+      },
+      "metrics": {
+        "lcp": 1866,
+        "fcp": 1866,
+        "cls": 0,
+        "tbt": 218
+      }
+    },
+    {
+      "url": "https://www.netlify.com/platform/agent-runners/",
+      "site": "https://www.netlify.com",
+      "isHomepage": false,
+      "lhMs": 8633,
+      "lh": {
+        "perf": 78,
+        "a11y": 99,
+        "bp": 73,
+        "seo": 85
+      },
+      "metrics": {
+        "lcp": 4199,
+        "fcp": 1961,
+        "cls": 0,
+        "tbt": 248
+      }
+    },
+    {
+      "url": "https://www.netlify.com/platform/database/",
+      "site": "https://www.netlify.com",
+      "isHomepage": false,
+      "lhMs": 7954,
+      "lh": {
+        "perf": 86,
+        "a11y": 99,
+        "bp": 73,
+        "seo": 85
+      },
+      "metrics": {
+        "lcp": 3042,
+        "fcp": 1866,
+        "cls": 0.004,
+        "tbt": 260
+      }
+    },
+    {
+      "url": "https://vercel.com/",
+      "site": "https://vercel.com",
+      "isHomepage": true,
+      "lhMs": 9153,
+      "lh": {
+        "perf": 90,
+        "a11y": 91,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 2821,
+        "fcp": 2821,
+        "cls": 0,
+        "tbt": 69
+      }
+    },
+    {
+      "url": "https://vercel.com/home",
+      "site": "https://vercel.com",
+      "isHomepage": false,
+      "lhMs": 8246,
+      "lh": {
+        "perf": 90,
+        "a11y": 91,
+        "bp": 96,
+        "seo": 92
+      },
+      "metrics": {
+        "lcp": 3326,
+        "fcp": 2126,
+        "cls": 0,
+        "tbt": 52
+      }
+    },
+    {
+      "url": "https://vercel.com/products/previews",
+      "site": "https://vercel.com",
+      "isHomepage": false,
+      "lhMs": 9395,
+      "lh": {
+        "perf": 96,
+        "a11y": 92,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 2132,
+        "fcp": 2132,
+        "cls": 0,
+        "tbt": 44
+      }
+    },
+    {
+      "url": "https://fly.io/",
+      "site": "https://fly.io",
+      "isHomepage": true,
+      "lhMs": 13083,
+      "lh": {
+        "perf": 88,
+        "a11y": 96,
+        "bp": 77,
+        "seo": 85
+      },
+      "metrics": {
+        "lcp": 3095,
+        "fcp": 2345,
+        "cls": 0,
+        "tbt": 76
+      }
+    },
+    {
+      "url": "https://fly.io/object-storage",
+      "site": "https://fly.io",
+      "isHomepage": false,
+      "lhMs": 10251,
+      "lh": {
+        "perf": 78,
+        "a11y": 100,
+        "bp": 77,
+        "seo": 92
+      },
+      "metrics": {
+        "lcp": 4429,
+        "fcp": 2739,
+        "cls": 0,
+        "tbt": 88
+      }
+    },
+    {
+      "url": "https://fly.io/sprites/",
+      "site": "https://fly.io",
+      "isHomepage": false,
+      "lhMs": 10650,
+      "lh": {
+        "perf": 78,
+        "a11y": 93,
+        "bp": 77,
+        "seo": 92
+      },
+      "metrics": {
+        "lcp": 3843,
+        "fcp": 3843,
+        "cls": 0,
+        "tbt": 63
+      }
+    },
+    {
+      "url": "https://supabase.com/",
+      "site": "https://supabase.com",
+      "isHomepage": true,
+      "lhMs": 16724,
+      "lh": {
+        "perf": 59,
+        "a11y": 96,
+        "bp": 92,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 6477,
+        "fcp": 1790,
+        "cls": 0.001,
+        "tbt": 683
+      }
+    },
+    {
+      "url": "https://supabase.com/pricing",
+      "site": "https://supabase.com",
+      "isHomepage": false,
+      "lhMs": 15546,
+      "lh": {
+        "perf": 71,
+        "a11y": 91,
+        "bp": 92,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 5420,
+        "fcp": 1521,
+        "cls": 0.08,
+        "tbt": 331
+      }
+    },
+    {
+      "url": "https://supabase.com/database",
+      "site": "https://supabase.com",
+      "isHomepage": false,
+      "lhMs": 13458,
+      "lh": {
+        "perf": 67,
+        "a11y": 85,
+        "bp": 92,
+        "seo": 92
+      },
+      "metrics": {
+        "lcp": 8214,
+        "fcp": 1526,
+        "cls": 0,
+        "tbt": 323
+      }
+    },
+    {
+      "url": "https://turso.tech/",
+      "site": "https://turso.tech",
+      "isHomepage": true,
+      "lhMs": 9416,
+      "lh": {
+        "perf": 89,
+        "a11y": 94,
+        "bp": 73,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1066,
+        "fcp": 1066,
+        "cls": 0,
+        "tbt": 461
+      }
+    },
+    {
+      "url": "https://turso.tech/solutions",
+      "site": "https://turso.tech",
+      "isHomepage": false,
+      "lhMs": 6923,
+      "lh": {
+        "perf": 100,
+        "a11y": 96,
+        "bp": 73,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1074,
+        "fcp": 1074,
+        "cls": 0,
+        "tbt": 64
+      }
+    },
+    {
+      "url": "https://app.turso.tech/login",
+      "site": "https://turso.tech",
+      "isHomepage": false,
+      "lhMs": 9183,
+      "lh": {
+        "perf": 79,
+        "a11y": 98,
+        "bp": 73,
+        "seo": 83
+      },
+      "metrics": {
+        "lcp": 1681,
+        "fcp": 1681,
+        "cls": 0.02,
+        "tbt": 673
+      }
+    },
+    {
+      "url": "https://linear.app/",
+      "site": "https://linear.app",
+      "isHomepage": true,
+      "lhMs": 10838,
+      "lh": {
+        "perf": 69,
+        "a11y": 93,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 10885,
+        "fcp": 2806,
+        "cls": 0,
+        "tbt": 121
+      }
+    },
+    {
+      "url": "https://linear.app/pricing",
+      "site": "https://linear.app",
+      "isHomepage": false,
+      "lhMs": 9131,
+      "lh": {
+        "perf": 91,
+        "a11y": 89,
+        "bp": 96,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 2707,
+        "fcp": 2707,
+        "cls": 0,
+        "tbt": 105
+      }
+    },
+    {
+      "url": "https://linear.app/contact",
+      "site": "https://linear.app",
+      "isHomepage": false,
+      "lhMs": 8520,
+      "lh": {
+        "perf": 100,
+        "a11y": 93,
+        "bp": 92,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1461,
+        "fcp": 1461,
+        "cls": 0,
+        "tbt": 41
+      }
+    },
+    {
+      "url": "https://resend.com/",
+      "site": "https://resend.com",
+      "isHomepage": true,
+      "lhMs": 15878,
+      "lh": {
+        "perf": 66,
+        "a11y": 84,
+        "bp": 100,
+        "seo": 92
+      },
+      "metrics": {
+        "lcp": 2826,
+        "fcp": 2000,
+        "cls": 0,
+        "tbt": 1242
+      }
+    },
+    {
+      "url": "https://resend.com/signup",
+      "site": "https://resend.com",
+      "isHomepage": false,
+      "lhMs": 17129,
+      "lh": {
+        "perf": 65,
+        "a11y": 95,
+        "bp": 69,
+        "seo": 92
+      },
+      "metrics": {
+        "lcp": 3995,
+        "fcp": 921,
+        "cls": 0,
+        "tbt": 735
+      }
+    },
+    {
+      "url": "https://resend.com/docs/dashboard/emails/send-test-emails",
+      "site": "https://resend.com",
+      "isHomepage": false,
+      "lhMs": 9544,
+      "lh": {
+        "perf": 99,
+        "a11y": 100,
+        "bp": 92,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1872,
+        "fcp": 1068,
+        "cls": 0,
+        "tbt": 53
+      }
+    },
+    {
+      "url": "https://plausible.io/",
+      "site": "https://plausible.io",
+      "isHomepage": true,
+      "lhMs": 6458,
+      "lh": {
+        "perf": 100,
+        "a11y": 64,
+        "bp": 100,
+        "seo": 92
+      },
+      "metrics": {
+        "lcp": 1130,
+        "fcp": 1055,
+        "cls": 0,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://plausible.io/lightweight-web-analytics",
+      "site": "https://plausible.io",
+      "isHomepage": false,
+      "lhMs": 5595,
+      "lh": {
+        "perf": 100,
+        "a11y": 82,
+        "bp": 100,
+        "seo": 92
+      },
+      "metrics": {
+        "lcp": 925,
+        "fcp": 925,
+        "cls": 0,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://plausible.io/vs-google-analytics",
+      "site": "https://plausible.io",
+      "isHomepage": false,
+      "lhMs": 5978,
+      "lh": {
+        "perf": 100,
+        "a11y": 83,
+        "bp": 100,
+        "seo": 92
+      },
+      "metrics": {
+        "lcp": 916,
+        "fcp": 916,
+        "cls": 0,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://sentry.io/about/press-releases/",
+      "site": "https://sentry.io",
+      "isHomepage": true,
+      "lhMs": 7558,
+      "lh": {
+        "perf": 100,
+        "a11y": 100,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1502,
+        "fcp": 1502,
+        "cls": 0,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://sentry.io/about/media-resources/",
+      "site": "https://sentry.io",
+      "isHomepage": false,
+      "lhMs": 9018,
+      "lh": {
+        "perf": 100,
+        "a11y": 100,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1495,
+        "fcp": 1495,
+        "cls": 0,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://sentry.io/about/press-releases/sentry-adds-google-web-vitals-performance-monitoring-sdks-for-php-node-ruby-and-serverless/",
+      "site": "https://sentry.io",
+      "isHomepage": false,
+      "lhMs": 8158,
+      "lh": {
+        "perf": 100,
+        "a11y": 98,
+        "bp": 100,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 1493,
+        "fcp": 1493,
+        "cls": 0,
+        "tbt": 0
+      }
+    },
+    {
+      "url": "https://posthog.com/",
+      "site": "https://posthog.com",
+      "isHomepage": true,
+      "lhMs": 18612,
+      "lh": {
+        "perf": 34,
+        "a11y": 85,
+        "bp": 88,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 5574,
+        "fcp": 3506,
+        "cls": 0.101,
+        "tbt": 2597
+      }
+    },
+    {
+      "url": "https://posthog.com/pricing",
+      "site": "https://posthog.com",
+      "isHomepage": false,
+      "lhMs": 17835,
+      "lh": {
+        "perf": 55,
+        "a11y": 86,
+        "bp": 88,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 4034,
+        "fcp": 2797,
+        "cls": 0.101,
+        "tbt": 635
+      }
+    },
+    {
+      "url": "https://posthog.com/self-driving",
+      "site": "https://posthog.com",
+      "isHomepage": false,
+      "lhMs": 18114,
+      "lh": {
+        "perf": 52,
+        "a11y": 89,
+        "bp": 88,
+        "seo": 100
+      },
+      "metrics": {
+        "lcp": 3985,
+        "fcp": 2838,
+        "cls": 0.101,
+        "tbt": 749
+      }
+    }
+  ]
+}
