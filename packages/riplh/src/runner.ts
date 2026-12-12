@@ -1154,8 +1154,8 @@ export function createEngineApi(bindings: EngineBindings & {
       let pendingVerdictPromise: Promise<BundleBrowserVerdict | undefined> | undefined
 
       if (config.browser && effectiveLayer === 'auto') {
-        jsFingerprint = config.browser.fingerprint(finalUrl, html, manifest)
         profile = config.browser.extractProfile?.(finalUrl, html, manifest)
+        jsFingerprint = config.browser.fingerprint(finalUrl, html, manifest, profile)
         verdictKey = `${formFactor}:${jsFingerprint}`
         originKey = `${formFactor}:${origin}`
 
@@ -1295,8 +1295,8 @@ export function createEngineApi(bindings: EngineBindings & {
         return runLayer2(cruxResolved ?? null)
 
       if (config.browser && effectiveLayer === 'auto') {
-        const fp = jsFingerprint ?? config.browser.fingerprint(finalUrl, html, manifest)
         const prof = profile ?? config.browser.extractProfile?.(finalUrl, html, manifest)
+        const fp = jsFingerprint ?? config.browser.fingerprint(finalUrl, html, manifest, prof)
         const vKey = verdictKey ?? `${formFactor}:${fp}`
         const oKey = originKey ?? `${formFactor}:${origin}`
 

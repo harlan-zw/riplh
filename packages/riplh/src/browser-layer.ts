@@ -548,14 +548,16 @@ const DOM_INSPECT_EXPRESSION = `(() => {
 })()`
 
 function fnv1a64Hex(input: string): string {
-  let hash = 0xCBF29CE484222325n
-  const prime = 0x100000001B3n
-  const mask = 0xFFFFFFFFFFFFFFFFn
+  // The FNV prime is 2^40 + 435. Each half times 435 fits exactly in a JS number.
+  let high = 0xCBF29CE4
+  let low = 0x84222325
   for (let i = 0; i < input.length; i++) {
-    hash ^= BigInt(input.charCodeAt(i))
-    hash = (hash * prime) & mask
+    low = (low ^ input.charCodeAt(i)) >>> 0
+    const product = low * 435
+    high = (high * 435 + (low << 8) + Math.floor(product / 2 ** 32)) >>> 0
+    low = product >>> 0
   }
-  return hash.toString(16).padStart(16, '0')
+  return high.toString(16).padStart(8, '0') + low.toString(16).padStart(8, '0')
 }
 
 function base64ToBytes(b64: string): Uint8Array {
@@ -2540,7 +2542,9 @@ export function createBrowserLayer(
     scriptDiffThreshold,
     maxBrowserRunsPerOrigin,
     maxCachedBodyBytes,
-    fingerprint: computeJsFingerprint,
+    fingerprint: (url, html, manifest, profile) => profile
+      ? fingerprintFromProfile(new URL(url).origin, profile)
+      : computeJsFingerprint(url, html, manifest),
     extractProfile: extractBundleProfile,
     scoreVerdict(profile, candidate, opts) {
       return computeBundleDiffScore(profile, candidate, { domRatioThreshold, ...opts })
