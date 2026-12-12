@@ -2,7 +2,7 @@ import { finished } from 'node:stream/promises'
 import { SAXParser } from 'parse5-sax-parser'
 import { httpUrl } from './scan-discovery.mjs'
 
-async function visitTags(html, visit) {
+async function visitTags(html, visit, lastStart = html.length) {
   const parser = new SAXParser()
   let templateDepth = 0
   parser.on('startTag', (tag) => {
@@ -12,6 +12,8 @@ async function visitTags(html, visit) {
     if (tag.tagName === 'template' && !foreign)
       templateDepth++
     else if (templateDepth === 0 && visit(tag, foreign) === true)
+      return parser.stop()
+    if (parser.tokenizer.preprocessor.offset >= lastStart)
       parser.stop()
   })
   parser.on('endTag', ({ tagName }) => {
@@ -37,6 +39,12 @@ function attribute(attrs, name) {
  */
 export async function visitPageLinks(html, finalUrl, visit) {
   const page = httpUrl(finalUrl)
+  // Both <a> and <area> start with this prefix. Wait for a complete tag
+  // because quoted attributes can contain '>' or another apparent start tag.
+  const lower = html.lastIndexOf('<a')
+  const lastLink = html.includes('<A', lower + 1) ? html.lastIndexOf('<A') : lower
+  if (lastLink < 0)
+    return
   let base = page
   // Most pages never specify a base. Tokenize to locate it only if a start
   // tag could occur, then use it for links on either side of that tag.
@@ -76,5 +84,5 @@ export async function visitPageLinks(html, finalUrl, visit) {
     }
     if (url.origin === page.origin)
       return visit(url.href)
-  })
+  }, lastLink)
 }

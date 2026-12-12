@@ -75,6 +75,23 @@ describe('visitPageLinks', () => {
     `)).toEqual(['https://example.test/real/next'])
   })
 
+  it('keeps the last area and a later base across parser chunks', async () => {
+    const html = `<a href="first">First</a>${'🌐\r\n'.repeat(20000)}
+      <map><AREA alt="2 > 1" HREF="last"></map>
+      <base href="/docs/">
+      <script type="application/json">${' '.repeat(100000)}</script>`
+    expect(await collectLinks(html)).toEqual([
+      'https://example.test/docs/first',
+      'https://example.test/docs/last',
+    ])
+  })
+
+  it('ignores apparent links in attributes and trailing script data', async () => {
+    expect(await collectLinks(`<a title="<a href='bad'>" href="ok">One</a>
+      <script>const text = '<a href="hidden">'</script>`)).toEqual(['https://example.test/landing/ok'])
+    expect(await collectLinks('<p>No links</p>')).toEqual([])
+  })
+
   it('stops visiting when the visitor asks it to', async () => {
     const html = `
       <a href="https://other.test/ignored">Out of scope</a>
