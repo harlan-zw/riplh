@@ -96,7 +96,10 @@ pub struct ArdResource {
 #[serde(rename_all = "camelCase")]
 pub struct StylesheetInput {
   pub href: Option<String>,
+  #[serde(default)]
   pub content: String,
+  #[serde(default)]
+  pub content_hash: Option<String>,
   #[serde(default)]
   pub media: Option<String>,
   #[serde(default)]

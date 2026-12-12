@@ -16,6 +16,7 @@ export interface ArdResource {
 export interface StylesheetInput {
   href?: string | null
   content: string
+  contentHash?: string | null
   media?: string | null
   transferBytes?: number | null
 }
@@ -316,10 +317,21 @@ export interface EngineBindings {
   analyzeAssetJson: (inputJson: string) => string
   extractPageSnapshotJson: (inputJson: string) => string
   finalizePageAuditJson: (inputJson: string) => string
+  auditJsonAsync?: (inputJson: string) => Promise<string>
+  auditHtmlAsync?: (url: string, html: string) => Promise<string>
+  analyzeAssetJsonAsync?: (inputJson: string) => Promise<string>
+  extractSubresourceManifestJsonAsync?: (url: string, html: string) => Promise<string>
+  extractPageSnapshotJsonAsync?: (inputJson: string) => Promise<string>
+  finalizePageAuditJsonAsync?: (inputJson: string) => Promise<string>
+  registerStylesheet?: (content: string) => string
+  registerStylesheetAsync?: (content: string) => Promise<string>
+  hasStylesheet?: (contentHash: string) => boolean
+  clearStylesheetCache?: () => void
 }
 
 export interface CachedStylesheetEntry {
   content: string
+  contentHash?: string
   transferBytes: number
   summary: CachedAssetSummary
   responseHeaders?: Record<string, string>
@@ -332,6 +344,7 @@ export interface CachedHttpResponse {
   responseHeaders: Array<{ name: string, value: string }>
   bodyBase64: string
   bodyText: string
+  contentHash?: string
   transferBytes: number
   contentType: string
   protocol: string
@@ -400,7 +413,11 @@ export interface BrowserGapRunContext {
   signal?: AbortSignal
   fetchSiteFile: (origin: string, path: string) => Promise<FetchedResource>
   audit: (input: AuditInput) => FullAuditOutput
+  auditAsync?: (input: AuditInput) => Promise<FullAuditOutput>
   analyzeAsset: (input: AssetAnalyzeInput) => CachedAssetSummary
+  analyzeAssetAsync?: (input: AssetAnalyzeInput) => Promise<CachedAssetSummary>
+  registerStylesheetAsync?: (content: string) => Promise<string | undefined>
+  hasStylesheet?: (contentHash: string) => boolean
   extractSubresourceManifest: (input: { url: string, html: string, finalUrl?: string | null }) => SubresourceManifest
   onDocument?: (html: string, finalUrl: string) => void
 }

@@ -1,12 +1,22 @@
 import { describe, expect, it } from 'vitest'
 import {
   analyzeAsset,
+  analyzeAssetAsync,
   audit,
+  auditAsync,
   auditHtml,
+  auditHtmlAsync,
+  clearStylesheetCache,
   createAuditor,
   extractPageSnapshot,
+  extractPageSnapshotAsync,
   extractSubresourceManifest,
+  extractSubresourceManifestAsync,
   finalizePageAudit,
+  finalizePageAuditAsync,
+  hasStylesheet,
+  registerStylesheet,
+  registerStylesheetAsync,
 } from '../../src/index.js'
 import { expectedManifest, manifestInput } from '../fixtures/manifest.js'
 
@@ -140,5 +150,112 @@ describe('riplh native NAPI engine', () => {
     expect(result.lhr.requestedUrl).toBe(url)
     expect(result.lhr.finalDisplayedUrl).toBe('http://localhost/page')
     expect(result.lhr.audits['redirects-http']).toMatchObject({ score: null, scoreDisplayMode: 'notApplicable' })
+  })
+
+  it('runs async N-API worker tasks concurrently with identical output to sync', async () => {
+    const fetchTime = '2026-12-12T00:00:00.000Z'
+    const syncAudit = audit({ url: 'https://example.com/', html: CLEAN_HTML, fetchTime })
+    const syncHtml = auditHtml('https://example.com/', CLEAN_HTML)
+    const syncManifest = extractSubresourceManifest(manifestInput)
+    const syncSnap = extractPageSnapshot({ url: 'https://example.com/p1', html: CLEAN_HTML, fetchTime })
+    const syncAsset = analyzeAsset({
+      url: 'https://example.com/app.js',
+      kind: 'script',
+      content: 'export const x = 1;',
+      transferBytes: 64,
+    })
+    const syncFinal = finalizePageAudit({ snapshot: syncSnap, cachedAssets: [syncAsset] })
+
+    const [a1, a2, aHtml, aManifest, aSnap, aAsset, aFinal] = await Promise.all([
+      auditAsync({ url: 'https://example.com/', html: CLEAN_HTML, fetchTime }),
+      auditAsync({ url: 'https://example.com/', html: CLEAN_HTML, fetchTime }),
+      auditHtmlAsync('https://example.com/', CLEAN_HTML),
+      extractSubresourceManifestAsync(manifestInput),
+      extractPageSnapshotAsync({ url: 'https://example.com/p1', html: CLEAN_HTML, fetchTime }),
+      analyzeAssetAsync({
+        url: 'https://example.com/app.js',
+        kind: 'script',
+        content: 'export const x = 1;',
+        transferBytes: 64,
+      }),
+      finalizePageAuditAsync({ snapshot: syncSnap, cachedAssets: [syncAsset] }),
+    ])
+
+    expect(a1).toEqual(syncAudit)
+    expect(a2).toEqual(syncAudit)
+    expect(aHtml).toEqual(syncHtml)
+    expect(aManifest).toEqual(syncManifest)
+    expect(aSnap).toEqual(syncSnap)
+    expect(aAsset).toEqual(syncAsset)
+    expect(aFinal).toEqual(syncFinal)
+  })
+
+  it('caches parsed stylesheets by contentHash across sibling pages and recovers from eviction', async () => {
+    clearStylesheetCache()
+    const css = [
+      'body { color: #111827; background: #ffffff; }',
+      '.muted { color: #d1d5db; }',
+      ...Array.from({ length: 300 }, (_, i) => `.unused-${i} { padding: 12px; margin: 8px; }`),
+    ].join('\n')
+
+    const syncHash = registerStylesheet(css)
+    expect(syncHash).toBeTruthy()
+    expect(hasStylesheet(syncHash!)).toBe(true)
+
+    const asyncHash = await registerStylesheetAsync(css)
+    expect(asyncHash).toBe(syncHash)
+
+    const html = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Cached CSS</title><meta name="description" content="Tests hash-only CSS audits."><link rel="stylesheet" href="https://example.com/site.css"></head><body><main><h1>Hello</h1><p class="muted">Low contrast</p></main></body></html>`
+    const fetchTime = '2026-12-12T00:00:00.000Z'
+
+    const rawOut = await auditAsync({
+      url: 'https://example.com/a',
+      html,
+      fetchTime,
+      stylesheets: [{ href: 'https://example.com/site.css', content: css, transferBytes: css.length }],
+    })
+    const cachedOut = await auditAsync({
+      url: 'https://example.com/a',
+      html,
+      fetchTime,
+      stylesheets: [{ href: 'https://example.com/site.css', content: '', contentHash: syncHash!, transferBytes: css.length }],
+    })
+    expect(cachedOut.lhr).toEqual(rawOut.lhr)
+    expect(cachedOut.lhr.audits['color-contrast']?.score).toBe(0)
+
+    // Verify createAuditor registers on page 1, reuses hash on page 2, and re-registers after cache eviction on page 3.
+    clearStylesheetCache()
+    let cssFetches = 0
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      if (url.endsWith('/robots.txt'))
+        return new Response('User-agent: *\nAllow: /\n', { status: 200 })
+      if (url.endsWith('/llms.txt'))
+        return new Response('# Site\n\n> Docs.\n', { status: 200 })
+      if (url.endsWith('/site.css')) {
+        cssFetches++
+        return new Response(css, { status: 200, headers: { 'cache-control': 'public, max-age=31536000' } })
+      }
+      return new Response(html, { status: 200, headers: { 'content-type': 'text/html' } })
+    }
+
+    const auditor = createAuditor({ fetch: mockFetch })
+    const p1 = await auditor.auditUrl('https://example.com/p1')
+    const cachedSheet = await auditor.cache.getStylesheet?.('https://example.com/site.css')
+    expect(cachedSheet?.contentHash).toBe(syncHash)
+    expect(hasStylesheet(syncHash!)).toBe(true)
+
+    const p2 = await auditor.auditUrl('https://example.com/p2')
+    expect(p2.lhr.audits['color-contrast']?.score).toBe(0)
+    expect(p1.lhr.audits['color-contrast']?.score).toBe(0)
+
+    // Simulate LRU eviction: page 3 re-registers from memory cache without refetching over HTTP.
+    clearStylesheetCache()
+    expect(hasStylesheet(syncHash!)).toBe(false)
+    const p3 = await auditor.auditUrl('https://example.com/p3')
+    expect(p3.lhr.audits['color-contrast']?.score).toBe(0)
+    expect(p3.lhr.runWarnings.some(w => w.includes('Stylesheet cache miss'))).toBe(false)
+    expect(hasStylesheet(syncHash!)).toBe(true)
+    expect(cssFetches).toBe(1)
   })
 })

@@ -17,6 +17,7 @@ description = "Zero-Chrome Lighthouse and axe-core SSR auditor written in Rust"
 [features]
 default = [
   "css",
+  "css-cache",
   "layout",
   "js-ast"
 ]
@@ -25,6 +26,7 @@ css = [
   "dep:selectors",
   "dep:precomputed-hash"
 ]
+css-cache = [ "css" ]
 layout = [ "dep:taffy" ]
 js-ast = [
   "dep:oxc_allocator",

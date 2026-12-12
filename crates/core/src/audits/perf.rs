@@ -200,7 +200,7 @@ pub fn run_perf_audits(
   let mut blocking_table_items: Vec<(String, usize)> = Vec::new();
   let mut css_raw_total: usize = doc.inline_styles.iter().map(|s| s.len()).sum();
   for ss in &input.stylesheets {
-    css_raw_total += ss.content.len();
+    css_raw_total += crate::css::stylesheet_raw_len(ss);
   }
 
   // Align blocking/repainting webfont detection with `font-display-insight`

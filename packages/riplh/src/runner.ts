@@ -228,24 +228,89 @@ export function createEngineApi(bindings: EngineBindings & {
     return JSON.parse(bindings.auditJson(JSON.stringify(input))) as FullAuditOutput
   }
 
+  async function auditAsync(input: AuditInput): Promise<FullAuditOutput> {
+    const json = JSON.stringify(input)
+    const raw = bindings.auditJsonAsync
+      ? await bindings.auditJsonAsync(json)
+      : bindings.auditJson(json)
+    return JSON.parse(raw) as FullAuditOutput
+  }
+
   function auditHtml(url: string, html: string): FullAuditOutput {
     return JSON.parse(bindings.auditHtml(url, html)) as FullAuditOutput
+  }
+
+  async function auditHtmlAsync(url: string, html: string): Promise<FullAuditOutput> {
+    const raw = bindings.auditHtmlAsync
+      ? await bindings.auditHtmlAsync(url, html)
+      : bindings.auditHtml(url, html)
+    return JSON.parse(raw) as FullAuditOutput
   }
 
   function analyzeAsset(input: AssetAnalyzeInput): CachedAssetSummary {
     return JSON.parse(bindings.analyzeAssetJson(JSON.stringify(input))) as CachedAssetSummary
   }
 
+  async function analyzeAssetAsync(input: AssetAnalyzeInput): Promise<CachedAssetSummary> {
+    const json = JSON.stringify(input)
+    const raw = bindings.analyzeAssetJsonAsync
+      ? await bindings.analyzeAssetJsonAsync(json)
+      : bindings.analyzeAssetJson(json)
+    return JSON.parse(raw) as CachedAssetSummary
+  }
+
   function extractPageSnapshot(input: PageSnapshotInput): PageSnapshot {
     return JSON.parse(bindings.extractPageSnapshotJson(JSON.stringify(input))) as PageSnapshot
+  }
+
+  async function extractPageSnapshotAsync(input: PageSnapshotInput): Promise<PageSnapshot> {
+    const json = JSON.stringify(input)
+    const raw = bindings.extractPageSnapshotJsonAsync
+      ? await bindings.extractPageSnapshotJsonAsync(json)
+      : bindings.extractPageSnapshotJson(json)
+    return JSON.parse(raw) as PageSnapshot
   }
 
   function extractSubresourceManifest({ url, html, finalUrl }: Pick<PageSnapshotInput, 'url' | 'html' | 'finalUrl'>): SubresourceManifest {
     return JSON.parse(bindings.extractSubresourceManifestJson(finalUrl ?? url, html)) as SubresourceManifest
   }
 
+  async function extractSubresourceManifestAsync({ url, html, finalUrl }: Pick<PageSnapshotInput, 'url' | 'html' | 'finalUrl'>): Promise<SubresourceManifest> {
+    const target = finalUrl ?? url
+    const raw = bindings.extractSubresourceManifestJsonAsync
+      ? await bindings.extractSubresourceManifestJsonAsync(target, html)
+      : bindings.extractSubresourceManifestJson(target, html)
+    return JSON.parse(raw) as SubresourceManifest
+  }
+
   function finalizePageAudit(input: FinalizePageInput): FullAuditOutput {
     return JSON.parse(bindings.finalizePageAuditJson(JSON.stringify(input))) as FullAuditOutput
+  }
+
+  async function finalizePageAuditAsync(input: FinalizePageInput): Promise<FullAuditOutput> {
+    const json = JSON.stringify(input)
+    const raw = bindings.finalizePageAuditJsonAsync
+      ? await bindings.finalizePageAuditJsonAsync(json)
+      : bindings.finalizePageAuditJson(json)
+    return JSON.parse(raw) as FullAuditOutput
+  }
+
+  function registerStylesheet(content: string): string | undefined {
+    return bindings.registerStylesheet?.(content)
+  }
+
+  async function registerStylesheetAsync(content: string): Promise<string | undefined> {
+    if (bindings.registerStylesheetAsync)
+      return bindings.registerStylesheetAsync(content)
+    return bindings.registerStylesheet?.(content)
+  }
+
+  function hasStylesheet(contentHash: string): boolean {
+    return bindings.hasStylesheet?.(contentHash) ?? false
+  }
+
+  function clearStylesheetCache(): void {
+    bindings.clearStylesheetCache?.()
   }
 
   function createAuditor(config: AuditorOptions = {}) {
@@ -383,6 +448,7 @@ export function createEngineApi(bindings: EngineBindings & {
       headersObj: Record<string, string>,
       bodyText: string,
       transferBytes: number,
+      contentHash?: string,
     ): Promise<void> {
       if (!config.browser || !cache.setHttpResponse)
         return
@@ -400,6 +466,7 @@ export function createEngineApi(bindings: EngineBindings & {
         responseHeaders,
         bodyBase64: bytesToBase64(encoded),
         bodyText,
+        contentHash,
         transferBytes,
         contentType,
         protocol: 'h2',
@@ -514,19 +581,22 @@ export function createEngineApi(bindings: EngineBindings & {
               content.length,
               'stylesheet',
             )
-            const summary = analyzeAsset({
-              url: href,
-              kind: 'stylesheet',
-              content,
-              transferBytes,
-              decodedBytes: content.length,
-              statusCode: response.status,
-              cacheControl: responseHeaders['cache-control'],
-              expires: responseHeaders.expires,
-              pragma: responseHeaders.pragma,
-              contentType: responseHeaders['content-type'],
-            })
-            entry = { content, transferBytes, summary, responseHeaders, cachedAt }
+            const [summary, contentHash] = await Promise.all([
+              analyzeAssetAsync({
+                url: href,
+                kind: 'stylesheet',
+                content,
+                transferBytes,
+                decodedBytes: content.length,
+                statusCode: response.status,
+                cacheControl: responseHeaders['cache-control'],
+                expires: responseHeaders.expires,
+                pragma: responseHeaders.pragma,
+                contentType: responseHeaders['content-type'],
+              }),
+              bindings.hasStylesheet && content ? registerStylesheetAsync(content) : Promise.resolve(undefined),
+            ])
+            entry = { content, contentHash, transferBytes, summary, responseHeaders, cachedAt }
           }
           else {
             await response.body?.cancel().catch(() => {})
@@ -544,7 +614,7 @@ export function createEngineApi(bindings: EngineBindings & {
           sessionStylesheetFetchedAt.set(href, cachedAt)
           await cache.setAsset(href, entry.summary)
           await cache.setStylesheet?.(href, entry)
-          await cacheTextHttpResponse(href, response.status === 304 ? 200 : response.status, responseHeaders['content-type'] || 'text/css', responseHeaders, entry.content, entry.transferBytes)
+          await cacheTextHttpResponse(href, response.status === 304 ? 200 : response.status, responseHeaders['content-type'] || 'text/css', responseHeaders, entry.content, entry.transferBytes, entry.contentHash)
         }
         else {
           if (/\bprivate\b/i.test(ccHeader) && !/\bno-store\b/i.test(ccHeader) && !/\bno-cache\b/i.test(ccHeader)) {
@@ -614,7 +684,7 @@ export function createEngineApi(bindings: EngineBindings & {
           content.length,
           'script',
         )
-        const summary = analyzeAsset({
+        const summary = await analyzeAssetAsync({
           url: src,
           kind: 'script',
           content,
@@ -673,7 +743,7 @@ export function createEngineApi(bindings: EngineBindings & {
         const rangeHeader = r.headers.get('content-range')
         const totalMatch = rangeHeader?.match(/\/(\d+)$/)
         const transferBytes = totalMatch ? Number(totalMatch[1]) : (Number(r.headers.get('content-length')) || buf.byteLength)
-        const summary = analyzeAsset({
+        const summary = await analyzeAssetAsync({
           url: src,
           kind: 'image',
           headerBytesB64: bytesToBase64(buf.subarray(0, 4096)),
@@ -762,7 +832,11 @@ export function createEngineApi(bindings: EngineBindings & {
           signal,
           fetchSiteFile: resolveSiteFile,
           audit,
+          auditAsync,
           analyzeAsset,
+          analyzeAssetAsync,
+          registerStylesheetAsync: bindings.hasStylesheet ? registerStylesheetAsync : undefined,
+          hasStylesheet: bindings.hasStylesheet,
           extractSubresourceManifest,
           onDocument: overrides.onDocument,
         })
@@ -933,7 +1007,7 @@ export function createEngineApi(bindings: EngineBindings & {
       }
 
       const origin = new URL(finalUrl).origin
-      const manifest = extractSubresourceManifest({ url, html, finalUrl })
+      const manifest = await extractSubresourceManifestAsync({ url, html, finalUrl })
 
       let jsFingerprint: string | undefined
       let profile: BundleScriptProfile | undefined
@@ -994,11 +1068,29 @@ export function createEngineApi(bindings: EngineBindings & {
         signal,
       )
 
-      for (const { href, entry } of stylesheetEntries) {
-        if (!entry)
-          continue
-        const { content, transferBytes, summary } = entry
-        stylesheets.push({ href, content, transferBytes })
+      const toStylesheetInput = async (href: string, entry: CachedStylesheetEntry): Promise<StylesheetInput> => {
+        if (bindings.hasStylesheet && entry.content) {
+          let hash = entry.contentHash
+          if (!hash || !bindings.hasStylesheet(hash)) {
+            hash = await registerStylesheetAsync(entry.content)
+            if (hash)
+              entry.contentHash = hash
+          }
+          if (hash && bindings.hasStylesheet(hash))
+            return { href, content: '', contentHash: hash, transferBytes: entry.transferBytes }
+        }
+        return { href, content: entry.content, transferBytes: entry.transferBytes }
+      }
+
+      const resolvedStylesheets = await Promise.all(
+        stylesheetEntries
+          .filter((item): item is { href: string, entry: CachedStylesheetEntry } => Boolean(item.entry))
+          .map(async ({ href, entry }) => ({ href, entry, input: await toStylesheetInput(href, entry) })),
+      )
+
+      for (const { href, entry, input } of resolvedStylesheets) {
+        const { transferBytes, summary } = entry
+        stylesheets.push(input)
         cachedAssets.push(summary)
         resources.push({ url: href, resourceType: 'stylesheet', transferBytes, decodedBytes: summary.decodedBytes, renderBlocking: true, statusCode: summary.statusCode, cacheControl: summary.cacheControl })
       }
@@ -1024,7 +1116,7 @@ export function createEngineApi(bindings: EngineBindings & {
         'html',
       )
 
-      const out = audit({
+      const out = await auditAsync({
         url,
         html,
         finalUrl,
@@ -1096,11 +1188,16 @@ export function createEngineApi(bindings: EngineBindings & {
 
     return {
       audit,
+      auditAsync,
       auditHtml,
+      auditHtmlAsync,
       auditUrl,
       analyzeAsset,
+      analyzeAssetAsync,
       extractPageSnapshot,
+      extractPageSnapshotAsync,
       finalizePageAudit,
+      finalizePageAuditAsync,
       cache,
       close,
     }
@@ -1108,11 +1205,21 @@ export function createEngineApi(bindings: EngineBindings & {
 
   return {
     audit,
+    auditAsync,
     auditHtml,
+    auditHtmlAsync,
     analyzeAsset,
+    analyzeAssetAsync,
     extractPageSnapshot,
+    extractPageSnapshotAsync,
     extractSubresourceManifest,
+    extractSubresourceManifestAsync,
     finalizePageAudit,
+    finalizePageAuditAsync,
+    registerStylesheet,
+    registerStylesheetAsync,
+    hasStylesheet,
+    clearStylesheetCache,
     createAuditor,
     auditUrl: (url: string, opts?: AuditorOptions & AuditUrlOptions) =>
       createAuditor(opts).auditUrl(url, opts),

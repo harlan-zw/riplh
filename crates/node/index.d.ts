@@ -11,12 +11,32 @@ export declare const __napiBindingTarget: 'native' | 'wasm32-wasi' | 'wasm32-was
 
 export declare function analyzeAssetJson(inputJson: string): string
 
+export declare function analyzeAssetJsonAsync(inputJson: string): Promise<string>
+
 export declare function auditHtml(url: string, html: string): string
+
+export declare function auditHtmlAsync(url: string, html: string): Promise<string>
 
 export declare function auditJson(inputJson: string): string
 
+export declare function auditJsonAsync(inputJson: string): Promise<string>
+
+export declare function clearStylesheetCache(): void
+
 export declare function extractPageSnapshotJson(inputJson: string): string
+
+export declare function extractPageSnapshotJsonAsync(inputJson: string): Promise<string>
 
 export declare function extractSubresourceManifestJson(url: string, html: string): string
 
+export declare function extractSubresourceManifestJsonAsync(url: string, html: string): Promise<string>
+
 export declare function finalizePageAuditJson(inputJson: string): string
+
+export declare function finalizePageAuditJsonAsync(inputJson: string): Promise<string>
+
+export declare function hasStylesheet(contentHash: string): boolean
+
+export declare function registerStylesheet(content: string): string
+
+export declare function registerStylesheetAsync(content: string): Promise<string>
