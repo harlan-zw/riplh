@@ -207,10 +207,15 @@ describe('built site scan CLI', () => {
     expect(invalid).toMatchObject({ exitCode: 2, stdout: '', stderr: expect.stringContaining('Specify either') })
   }, 10_000)
 
-  it('starts the next URL before a slow sibling finishes and preserves output order', async () => {
+  it.each(['urls', 'sitemap'])('starts the next %s page before a slow sibling finishes and preserves output order', async (mode) => {
     const third = Promise.withResolvers<void>()
     const pages: string[] = []
+    const paths = ['/page/1', '/page/2', '/page/3', '/page/4']
     const origin = await serve(async (request, response) => {
+      if (request.url === '/pages.xml') {
+        response.end(`<urlset>${paths.map(path => `<url><loc>${origin}${path}</loc></url>`).join('')}</urlset>`)
+        return
+      }
       if (request.url?.startsWith('/page/'))
         pages.push(request.url)
       if (request.url === '/page/2') {
@@ -221,8 +226,10 @@ describe('built site scan CLI', () => {
         third.resolve()
       response.writeHead(200, { 'content-type': 'text/html' }).end(html)
     })
-    const urls = [1, 2, 3, 4].map(index => `${origin}/page/${index}`)
-    const result = await output(spawnCli(['scan', '--urls', '-', '--concurrency', '2', '--limit', '3'], urls.join('\n')))
+    const urls = paths.map(path => origin + path)
+    const source = mode === 'urls' ? '-' : `${origin}/pages.xml`
+    const input = mode === 'urls' ? urls.join('\n') : ''
+    const result = await output(spawnCli(['scan', `--${mode}`, source, '--concurrency', '2', '--limit', '3'], input))
     expect(result.exitCode).toBe(0)
     expect(pages).toContain('/page/3')
     expect(pages.indexOf('/page/3')).toBeLessThan(pages.indexOf('finish second'))
@@ -230,6 +237,34 @@ describe('built site scan CLI', () => {
     const records = parseRecords(result.stdout)
     expect(records.pop()).toMatchObject({ succeeded: 3, limited: true, complete: true })
     expect(records.map(page => page.url)).toEqual(urls.slice(0, 3))
+  })
+
+  it('drains pending pages before fetching another sitemap to refill a slot', async () => {
+    const events: string[] = []
+    const origin = await serve(async (request, response) => {
+      if (request.url === '/index.xml') {
+        response.end(`<sitemapindex><sitemap><loc>${origin}/a.xml</loc></sitemap><sitemap><loc>${origin}/b.xml</loc></sitemap></sitemapindex>`)
+        return
+      }
+      if (request.url === '/a.xml') {
+        response.end(`<urlset><url><loc>${origin}/one</loc></url><url><loc>${origin}/slow</loc></url></urlset>`)
+        return
+      }
+      if (request.url === '/b.xml') {
+        events.push('next sitemap')
+        response.end(`<urlset><url><loc>${origin}/last</loc></url></urlset>`)
+        return
+      }
+      if (request.url === '/slow') {
+        await delay(150)
+        events.push('slow page')
+      }
+      response.writeHead(200, { 'content-type': 'text/html' }).end(html)
+    })
+    const result = await output(spawnCli(['scan', '--sitemap', `${origin}/index.xml`, '--concurrency', '2']))
+    expect(result.exitCode).toBe(0)
+    expect(events).toEqual(['slow page', 'next sitemap'])
+    expect(parseRecords(result.stdout).at(-1)).toMatchObject({ succeeded: 3, complete: true })
   })
 
   it('stops scheduling page batches while a slow consumer applies backpressure', async () => {
