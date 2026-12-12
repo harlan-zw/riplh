@@ -6,7 +6,12 @@
 //! - DOM-class pre-filtering, `by_attr`/`root_only`/`:where`/`:is` bucketing, simple `.class` fast path,
 //!   and parent-chained custom-property overlay (zero HashMap clones).
 
+#[cfg(feature = "css-cache")]
+pub mod cache;
 pub mod color;
+
+#[cfg(feature = "css-cache")]
+pub use cache::{clear_stylesheet_cache, has_stylesheet, register_stylesheet};
 
 use std::collections::{HashMap, HashSet};
 
@@ -240,6 +245,8 @@ pub struct StyleEngine {
   pub used_font_families: HashSet<String>,
   pub has_ascii_text: bool,
   pub used_non_ascii_chars: HashSet<u32>,
+  #[cfg(feature = "css-cache")]
+  pub cache_warnings: Vec<String>,
   pub enabled: bool,
 }
 
@@ -256,6 +263,8 @@ impl StyleEngine {
       used_font_families: HashSet::new(),
       has_ascii_text: false,
       used_non_ascii_chars: HashSet::new(),
+      #[cfg(feature = "css-cache")]
+      cache_warnings: Vec::new(),
       enabled: false,
     }
   }
@@ -403,6 +412,21 @@ pub const MAX_CSS_BYTES_PER_SHEET: usize = 1024 * 1024;
 
 /// Maximum cumulative CSS bytes parsed across all inline + external stylesheets per page.
 pub const MAX_TOTAL_CSS_BYTES: usize = 2 * 1024 * 1024;
+
+/// Returns the uncapped raw byte length of a stylesheet input, falling back to the parsed CSS
+/// cache when the caller passed a `content_hash` with empty `content`.
+pub(crate) fn stylesheet_raw_len(sheet: &StylesheetInput) -> usize {
+  if !sheet.content.is_empty() {
+    return sheet.content.len();
+  }
+  #[cfg(feature = "css-cache")]
+  if let Some(hash) = sheet.content_hash.as_deref()
+    && let Some(raw_bytes) = cache::get_raw_bytes(hash)
+  {
+    return raw_bytes;
+  }
+  0
+}
 
 #[cfg(not(feature = "css"))]
 pub fn compute_styles(
@@ -902,6 +926,7 @@ mod engine {
     important: bool,
   }
 
+  #[cfg(not(feature = "css-cache"))]
   struct StyleRule {
     selectors: SelectorList<DomSelectorImpl>,
     decls: Vec<Decl>,
@@ -911,6 +936,7 @@ mod engine {
     rule_bytes: u32,
   }
 
+  #[cfg(not(feature = "css-cache"))]
   struct SimpleClassRule {
     class_name: String,
     decls: Vec<Decl>,
@@ -918,6 +944,7 @@ mod engine {
     layer_rank: u16,
   }
 
+  #[cfg(not(feature = "css-cache"))]
   enum ParsedRule {
     Style(StyleRule),
     SimpleClass(SimpleClassRule),
@@ -948,6 +975,7 @@ mod engine {
     }
   }
 
+  #[cfg(not(feature = "css-cache"))]
   enum SelPrelude {
     SimpleClass(String, usize),
     Full(SelectorList<DomSelectorImpl>, usize),
@@ -955,6 +983,7 @@ mod engine {
     SkipUnused(usize),
   }
 
+  #[cfg(not(feature = "css-cache"))]
   struct TopParser<'a> {
     order: &'a mut usize,
     layers: &'a mut LayerTracker,
@@ -1021,6 +1050,7 @@ mod engine {
     false
   }
 
+  #[cfg(not(feature = "css-cache"))]
   impl<'i, 'a> QualifiedRuleParser<'i> for TopParser<'a> {
     type Prelude = SelPrelude;
     type QualifiedRule = ParsedRule;
@@ -1183,6 +1213,7 @@ mod engine {
     }
   }
 
+  #[cfg(not(feature = "css-cache"))]
   enum AtPrelude {
     Media(bool),
     Layer(u16, usize),
@@ -1191,6 +1222,7 @@ mod engine {
     Ignore,
   }
 
+  #[cfg(not(feature = "css-cache"))]
   impl<'i, 'a> AtRuleParser<'i> for TopParser<'a> {
     type Prelude = AtPrelude;
     type AtRule = ParsedRule;
@@ -1631,6 +1663,7 @@ mod engine {
 
   use super::eval_media_query;
 
+  #[cfg(not(feature = "css-cache"))]
   fn flatten_rules(
     parsed: Vec<ParsedRule>,
     rules: &mut Vec<StyleRule>,
@@ -1653,9 +1686,697 @@ mod engine {
     }
   }
 
+  #[cfg(feature = "css-cache")]
+  struct MediaCond {
+    parent: Option<u32>,
+    query: String,
+  }
+
+  #[cfg(feature = "css-cache")]
+  struct CachedSimpleClassRule {
+    decls: Vec<Decl>,
+    local_order: usize,
+    local_layer: u16,
+    media_id: Option<u32>,
+    layer_block_id: Option<u32>,
+    rule_bytes: u32,
+  }
+
+  #[cfg(feature = "css-cache")]
+  struct CachedStyleRule {
+    selectors: SelectorList<DomSelectorImpl>,
+    decls: Vec<Decl>,
+    local_order: usize,
+    local_layer: u16,
+    media_id: Option<u32>,
+    rule_bytes: u32,
+  }
+
+  #[cfg(feature = "css-cache")]
+  struct CachedEmptyComplexRule {
+    selectors: SelectorList<DomSelectorImpl>,
+    media_id: Option<u32>,
+    layer_block_id: Option<u32>,
+    rule_bytes: u32,
+  }
+
+  #[cfg(feature = "css-cache")]
+  enum PseudoTarget {
+    Class(String),
+    Tag(String),
+  }
+
+  #[cfg(feature = "css-cache")]
+  struct CachedPseudoRule {
+    target: PseudoTarget,
+    has_content: bool,
+    media_id: Option<u32>,
+    layer_block_id: Option<u32>,
+    rule_bytes: u32,
+  }
+
+  #[cfg(feature = "css-cache")]
+  struct CachedFontFace {
+    rule: FontFaceRule,
+    media_id: Option<u32>,
+  }
+
+  #[cfg(feature = "css-cache")]
+  struct CachedLayerBlock {
+    parent_block_id: Option<u32>,
+    media_id: Option<u32>,
+    block_bytes: usize,
+    local_order_start: usize,
+    local_order_end: usize,
+    has_complex_rules: bool,
+  }
+
+  #[cfg(feature = "css-cache")]
+  pub(crate) struct ParsedSheet {
+    pub(crate) raw_bytes: usize,
+    parsed_bytes: usize,
+    token_length: usize,
+    media_queries: Vec<MediaCond>,
+    layer_names: Vec<String>,
+    imports: Vec<String>,
+    simple_classes: HashMap<String, Vec<CachedSimpleClassRule>>,
+    complex_rules: Vec<CachedStyleRule>,
+    empty_complex_rules: Vec<CachedEmptyComplexRule>,
+    pseudo_rules: Vec<CachedPseudoRule>,
+    font_faces: Vec<CachedFontFace>,
+    layer_blocks: Vec<CachedLayerBlock>,
+    order_count: usize,
+    pub(crate) approx_heap_bytes: usize,
+  }
+
+  #[cfg(feature = "css-cache")]
+  #[derive(Clone, Copy)]
+  struct DomFilter<'a> {
+    viewport_width_px: f64,
+    dark_mode: bool,
+    classes: &'a HashSet<String>,
+    tags: &'a HashSet<&'a str>,
+    ids: &'a HashSet<&'a str>,
+    attrs: &'a HashSet<&'a str>,
+  }
+
+  #[cfg(feature = "css-cache")]
+  enum SheetSelPrelude {
+    SimpleClass(String, usize),
+    Full(SelectorList<DomSelectorImpl>, usize),
+    Pseudo(PseudoTarget, usize),
+    Skip,
+  }
+
+  #[cfg(feature = "css-cache")]
+  enum SheetAtPrelude {
+    Media(String),
+    Layer(u16, usize),
+    Supports,
+    FontFace,
+    Ignore,
+  }
+
+  #[cfg(feature = "css-cache")]
+  struct SheetParser<'a> {
+    local_order: &'a mut usize,
+    layers: &'a mut LayerTracker,
+    current_layer_rank: u16,
+    current_layer_block_id: Option<u32>,
+    current_media_id: Option<u32>,
+    in_inactive_media: bool,
+    dom_filter: Option<DomFilter<'a>>,
+    media_queries: &'a mut Vec<MediaCond>,
+    imports: &'a mut Vec<String>,
+    simple_classes: &'a mut HashMap<String, Vec<CachedSimpleClassRule>>,
+    complex_rules: &'a mut Vec<CachedStyleRule>,
+    empty_complex_rules: &'a mut Vec<CachedEmptyComplexRule>,
+    pseudo_rules: &'a mut Vec<CachedPseudoRule>,
+    font_faces: &'a mut Vec<CachedFontFace>,
+    layer_blocks: &'a mut Vec<CachedLayerBlock>,
+  }
+
+  #[cfg(feature = "css-cache")]
+  fn raw_block_has_pseudo_content(raw_block: &str) -> bool {
+    if let Some(ci) = raw_block.to_ascii_lowercase().find("content:") {
+      let val = raw_block[ci + 8..].split(';').next().unwrap_or("").trim();
+      !val.is_empty() && !matches!(val, "none" | "normal" | "\"\"" | "''" | "\" \"" | "' '")
+    } else {
+      false
+    }
+  }
+
+  #[cfg(feature = "css-cache")]
+  impl<'i, 'a> QualifiedRuleParser<'i> for SheetParser<'a> {
+    type Prelude = SheetSelPrelude;
+    type QualifiedRule = ();
+    type Error = ();
+
+    fn parse_prelude<'t>(
+      &mut self,
+      input: &mut Parser<'i, 't>,
+    ) -> Result<Self::Prelude, ParseError<'i, Self::Error>> {
+      let start_byte = input.position().byte_index();
+      if self.in_inactive_media {
+        let _ = collect_raw(input);
+        return Ok(SheetSelPrelude::Skip);
+      }
+      let state = input.state();
+      if let Some(cls) = try_parse_single_class_selector(input) {
+        if let Some(df) = self.dom_filter
+          && !df.classes.contains(&cls)
+        {
+          return Ok(SheetSelPrelude::Skip);
+        }
+        return Ok(SheetSelPrelude::SimpleClass(cls, start_byte));
+      }
+      input.reset(&state);
+      let raw_sel = collect_raw(input);
+      let trimmed = raw_sel.trim();
+      if !trimmed.contains(',') && !trimmed.contains(":not(") {
+        if trimmed.contains(":hover")
+          || trimmed.contains(":focus")
+          || trimmed.contains(":active")
+          || trimmed.contains("::placeholder")
+          || trimmed.contains("::selection")
+        {
+          return Ok(SheetSelPrelude::Skip);
+        }
+        if trimmed.contains("::before") || trimmed.contains("::after") || trimmed.contains("::marker") {
+          let base = trimmed.split("::").next().unwrap_or("").trim();
+          if let Some(dot) = base.rfind('.') {
+            let cls_tok = base[dot + 1..]
+              .split(|c: char| c.is_ascii_whitespace() || matches!(c, ':' | '[' | '>' | '+' | '~'))
+              .next()
+              .unwrap_or("")
+              .replace('\\', "");
+            if cls_tok.is_empty() {
+              return Ok(SheetSelPrelude::Skip);
+            }
+            if let Some(df) = self.dom_filter
+              && !df.classes.contains(&cls_tok)
+            {
+              return Ok(SheetSelPrelude::Skip);
+            }
+            return Ok(SheetSelPrelude::Pseudo(PseudoTarget::Class(cls_tok), start_byte));
+          }
+          let tag_tok = base
+            .split(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '+' | '~'))
+            .next_back()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+          if let Some(df) = self.dom_filter
+            && !(tag_tok.is_empty() || tag_tok == "*" || df.tags.contains(tag_tok.as_str()))
+          {
+            return Ok(SheetSelPrelude::Skip);
+          }
+          return Ok(SheetSelPrelude::Pseudo(PseudoTarget::Tag(tag_tok), start_byte));
+        }
+      }
+
+      let mut pi = ParserInput::new(trimmed);
+      let mut sp = Parser::new(&mut pi);
+      SelectorList::parse(&DomSelParser, &mut sp, ParseRelative::No)
+        .map(|list| SheetSelPrelude::Full(list, start_byte))
+        .map_err(|_| state.source_location().new_custom_error(()))
+    }
+
+    fn parse_block<'t>(
+      &mut self,
+      prelude: Self::Prelude,
+      _start: &cssparser::ParserState,
+      input: &mut Parser<'i, 't>,
+    ) -> Result<Self::QualifiedRule, ParseError<'i, Self::Error>> {
+      match prelude {
+        SheetSelPrelude::Skip => {
+          while input.next_including_whitespace_and_comments().is_ok() {}
+          Ok(())
+        }
+        SheetSelPrelude::Pseudo(target, start_byte) => {
+          let raw_block = collect_raw(input);
+          let len = input.position().byte_index().saturating_sub(start_byte) + 1;
+          let has_content =
+            matches!(&target, PseudoTarget::Class(_)) && raw_block_has_pseudo_content(&raw_block);
+          self.pseudo_rules.push(CachedPseudoRule {
+            target,
+            has_content,
+            media_id: self.current_media_id,
+            layer_block_id: self.current_layer_block_id,
+            rule_bytes: len.min(u32::MAX as usize) as u32,
+          });
+          Ok(())
+        }
+        SheetSelPrelude::SimpleClass(cls, start_byte) => {
+          let decls = parse_declarations(input);
+          let len = input.position().byte_index().saturating_sub(start_byte) + 1;
+          let local_order = if decls.is_empty() {
+            0
+          } else {
+            let ord = *self.local_order;
+            *self.local_order += 1;
+            ord
+          };
+          self
+            .simple_classes
+            .entry(cls)
+            .or_default()
+            .push(CachedSimpleClassRule {
+              decls,
+              local_order,
+              local_layer: self.current_layer_rank,
+              media_id: self.current_media_id,
+              layer_block_id: self.current_layer_block_id,
+              rule_bytes: len.min(u32::MAX as usize) as u32,
+            });
+          Ok(())
+        }
+        SheetSelPrelude::Full(list, start_byte) => {
+          let decls = parse_declarations(input);
+          let len = input.position().byte_index().saturating_sub(start_byte) + 1;
+          let rule_bytes = len.min(u32::MAX as usize) as u32;
+          if decls.is_empty() {
+            if self.dom_filter.is_none_or(|df| {
+              selector_list_possibly_matches(&list, df.classes, df.tags, df.ids, df.attrs)
+            }) {
+              self.empty_complex_rules.push(CachedEmptyComplexRule {
+                selectors: list,
+                media_id: self.current_media_id,
+                layer_block_id: self.current_layer_block_id,
+                rule_bytes,
+              });
+            }
+            return Ok(());
+          }
+          let ord = *self.local_order;
+          *self.local_order += 1;
+          self.complex_rules.push(CachedStyleRule {
+            selectors: list,
+            decls,
+            local_order: ord,
+            local_layer: self.current_layer_rank,
+            media_id: self.current_media_id,
+            rule_bytes,
+          });
+          Ok(())
+        }
+      }
+    }
+  }
+
+  #[cfg(feature = "css-cache")]
+  impl<'i, 'a> AtRuleParser<'i> for SheetParser<'a> {
+    type Prelude = SheetAtPrelude;
+    type AtRule = ();
+    type Error = ();
+
+    fn parse_prelude<'t>(
+      &mut self,
+      name: CowRcStr<'i>,
+      input: &mut Parser<'i, 't>,
+    ) -> Result<Self::Prelude, ParseError<'i, Self::Error>> {
+      let start_byte = input.position().byte_index();
+      let lower = name.to_ascii_lowercase();
+      let prelude_text = collect_raw(input);
+      match lower.as_str() {
+        "media" => Ok(SheetAtPrelude::Media(prelude_text)),
+        "layer" => {
+          let trimmed = prelude_text.trim();
+          if trimmed.contains(',') {
+            for part in trimmed.split(',') {
+              let _ = self.layers.rank(part);
+            }
+            Ok(SheetAtPrelude::Ignore)
+          } else {
+            let rank = self.layers.rank(trimmed);
+            Ok(SheetAtPrelude::Layer(rank, start_byte))
+          }
+        }
+        "supports" | "container" => Ok(SheetAtPrelude::Supports),
+        "font-face" => Ok(SheetAtPrelude::FontFace),
+        "import" => {
+          let trimmed = prelude_text.trim();
+          let raw_url = if let Some(rest) = trimmed.strip_prefix("url(") {
+            rest.split(')').next().unwrap_or("").trim().trim_matches(|c| c == '"' || c == '\'')
+          } else {
+            trimmed
+              .split_ascii_whitespace()
+              .next()
+              .unwrap_or("")
+              .trim_matches(|c| c == '"' || c == '\'')
+          };
+          if !raw_url.is_empty() && !raw_url.starts_with("data:") {
+            self.imports.push(raw_url.to_string());
+          }
+          Ok(SheetAtPrelude::Ignore)
+        }
+        _ => Ok(SheetAtPrelude::Ignore),
+      }
+    }
+
+    fn rule_without_block(
+      &mut self,
+      _prelude: Self::Prelude,
+      _start: &cssparser::ParserState,
+    ) -> Result<Self::AtRule, ()> {
+      Ok(())
+    }
+
+    fn parse_block<'t>(
+      &mut self,
+      prelude: Self::Prelude,
+      _start: &cssparser::ParserState,
+      input: &mut Parser<'i, 't>,
+    ) -> Result<Self::AtRule, ParseError<'i, Self::Error>> {
+      match prelude {
+        SheetAtPrelude::Media(query) => {
+          let (next_media_id, next_inactive) = if let Some(df) = self.dom_filter {
+            let active = eval_media_query(&query, df.viewport_width_px, df.dark_mode);
+            (self.current_media_id, self.in_inactive_media || !active)
+          } else {
+            let id = self.media_queries.len() as u32;
+            self.media_queries.push(MediaCond {
+              parent: self.current_media_id,
+              query,
+            });
+            (Some(id), false)
+          };
+          let mut inner = SheetParser {
+            local_order: self.local_order,
+            layers: self.layers,
+            current_layer_rank: self.current_layer_rank,
+            current_layer_block_id: self.current_layer_block_id,
+            current_media_id: next_media_id,
+            in_inactive_media: next_inactive,
+            dom_filter: self.dom_filter,
+            media_queries: self.media_queries,
+            imports: self.imports,
+            simple_classes: self.simple_classes,
+            complex_rules: self.complex_rules,
+            empty_complex_rules: self.empty_complex_rules,
+            pseudo_rules: self.pseudo_rules,
+            font_faces: self.font_faces,
+            layer_blocks: self.layer_blocks,
+          };
+          let iter = StyleSheetParser::new(input, &mut inner);
+          for _ in iter {}
+          Ok(())
+        }
+        SheetAtPrelude::Supports => {
+          let mut inner = SheetParser {
+            local_order: self.local_order,
+            layers: self.layers,
+            current_layer_rank: self.current_layer_rank,
+            current_layer_block_id: self.current_layer_block_id,
+            current_media_id: self.current_media_id,
+            in_inactive_media: self.in_inactive_media,
+            dom_filter: self.dom_filter,
+            media_queries: self.media_queries,
+            imports: self.imports,
+            simple_classes: self.simple_classes,
+            complex_rules: self.complex_rules,
+            empty_complex_rules: self.empty_complex_rules,
+            pseudo_rules: self.pseudo_rules,
+            font_faces: self.font_faces,
+            layer_blocks: self.layer_blocks,
+          };
+          let iter = StyleSheetParser::new(input, &mut inner);
+          for _ in iter {}
+          Ok(())
+        }
+        SheetAtPrelude::Layer(rank, start_byte) => {
+          let block_id = if !self.in_inactive_media {
+            let id = self.layer_blocks.len() as u32;
+            self.layer_blocks.push(CachedLayerBlock {
+              parent_block_id: self.current_layer_block_id,
+              media_id: self.current_media_id,
+              block_bytes: 0,
+              local_order_start: *self.local_order,
+              local_order_end: *self.local_order,
+              has_complex_rules: false,
+            });
+            Some(id)
+          } else {
+            None
+          };
+          let complex_before = self.complex_rules.len();
+          let mut inner = SheetParser {
+            local_order: self.local_order,
+            layers: self.layers,
+            current_layer_rank: rank,
+            current_layer_block_id: block_id.or(self.current_layer_block_id),
+            current_media_id: self.current_media_id,
+            in_inactive_media: self.in_inactive_media,
+            dom_filter: self.dom_filter,
+            media_queries: self.media_queries,
+            imports: self.imports,
+            simple_classes: self.simple_classes,
+            complex_rules: self.complex_rules,
+            empty_complex_rules: self.empty_complex_rules,
+            pseudo_rules: self.pseudo_rules,
+            font_faces: self.font_faces,
+            layer_blocks: self.layer_blocks,
+          };
+          let iter = StyleSheetParser::new(input, &mut inner);
+          for _ in iter {}
+          if let Some(id) = block_id {
+            let block_bytes = input.position().byte_index().saturating_sub(start_byte) + 1;
+            let lb = &mut self.layer_blocks[id as usize];
+            lb.block_bytes = block_bytes;
+            lb.local_order_end = *self.local_order;
+            lb.has_complex_rules = self.complex_rules.len() > complex_before;
+          }
+          Ok(())
+        }
+        SheetAtPrelude::FontFace => {
+          if self.in_inactive_media {
+            while input.next_including_whitespace_and_comments().is_ok() {}
+            return Ok(());
+          }
+          let decls = parse_declarations(input);
+          let mut family = String::new();
+          let mut display = None;
+          let mut src = None;
+          let mut unicode_range = None;
+          for d in decls {
+            match d.prop {
+              PropKey::Std(PropId::FontFamily) => {
+                family = d.val.trim_matches(|c| c == '"' || c == '\'').to_string()
+              }
+              PropKey::Std(PropId::FontDisplay) => display = Some(d.val.trim().to_ascii_lowercase()),
+              PropKey::Std(PropId::Src) => src = Some(d.val),
+              PropKey::Std(PropId::UnicodeRange) => unicode_range = Some(d.val),
+              _ => {}
+            }
+          }
+          self.font_faces.push(CachedFontFace {
+            rule: FontFaceRule {
+              font_family: family,
+              font_display: display,
+              src,
+              unicode_range,
+            },
+            media_id: self.current_media_id,
+          });
+          Ok(())
+        }
+        SheetAtPrelude::Ignore => {
+          while input.next_including_whitespace_and_comments().is_ok() {}
+          Ok(())
+        }
+      }
+    }
+  }
+
+  #[cfg(feature = "css-cache")]
+  fn estimate_decls_heap(decls: &[Decl]) -> usize {
+    std::mem::size_of_val(decls)
+      + decls
+        .iter()
+        .map(|d| {
+          d.val.capacity()
+            + match &d.prop {
+              PropKey::Custom(s) => s.capacity(),
+              PropKey::Std(_) => 0,
+            }
+        })
+        .sum::<usize>()
+  }
+
+  #[cfg(feature = "css-cache")]
+  fn estimate_parsed_sheet_heap(sheet: &ParsedSheet) -> usize {
+    let mut bytes = std::mem::size_of::<ParsedSheet>();
+    bytes += sheet.media_queries.capacity() * std::mem::size_of::<MediaCond>();
+    for mq in &sheet.media_queries {
+      bytes += mq.query.capacity();
+    }
+    bytes += sheet.layer_names.capacity() * std::mem::size_of::<String>();
+    for name in &sheet.layer_names {
+      bytes += name.capacity();
+    }
+    bytes += sheet.imports.capacity() * std::mem::size_of::<String>();
+    for imp in &sheet.imports {
+      bytes += imp.capacity();
+    }
+    bytes += sheet.simple_classes.capacity()
+      * (std::mem::size_of::<String>() + std::mem::size_of::<Vec<CachedSimpleClassRule>>() + 8);
+    for (k, list) in &sheet.simple_classes {
+      bytes += k.capacity() + list.capacity() * std::mem::size_of::<CachedSimpleClassRule>();
+      for r in list {
+        bytes += estimate_decls_heap(&r.decls);
+      }
+    }
+    bytes += sheet.complex_rules.capacity() * std::mem::size_of::<CachedStyleRule>();
+    for r in &sheet.complex_rules {
+      bytes += 128 + estimate_decls_heap(&r.decls);
+    }
+    bytes += sheet.empty_complex_rules.capacity() * (std::mem::size_of::<CachedEmptyComplexRule>() + 128);
+    bytes += sheet.pseudo_rules.capacity() * std::mem::size_of::<CachedPseudoRule>();
+    for pr in &sheet.pseudo_rules {
+      bytes += match &pr.target {
+        PseudoTarget::Class(s) | PseudoTarget::Tag(s) => s.capacity(),
+      };
+    }
+    bytes += sheet.font_faces.capacity() * std::mem::size_of::<CachedFontFace>();
+    for ff in &sheet.font_faces {
+      bytes += ff.rule.font_family.capacity()
+        + ff.rule.font_display.as_ref().map_or(0, String::capacity)
+        + ff.rule.src.as_ref().map_or(0, String::capacity)
+        + ff.rule.unicode_range.as_ref().map_or(0, String::capacity);
+    }
+    bytes += sheet.layer_blocks.capacity() * std::mem::size_of::<CachedLayerBlock>();
+    bytes
+  }
+
+  fn slice_utf8_cap(css: &str, cap: usize) -> &str {
+    if css.len() > cap {
+      let mut end = cap;
+      while end > 0 && !css.is_char_boundary(end) {
+        end -= 1;
+      }
+      &css[..end]
+    } else {
+      css
+    }
+  }
+
+  #[cfg(feature = "css-cache")]
+  fn parse_sheet_impl(slice: &str, raw_bytes: usize, dom_filter: Option<DomFilter<'_>>) -> ParsedSheet {
+    let token_length = if slice.len() >= 2048 {
+      compute_css_token_length(slice)
+    } else {
+      slice.len()
+    };
+    let mut local_order = 0usize;
+    let mut layers = LayerTracker::new();
+    let mut media_queries = Vec::new();
+    let mut imports = Vec::new();
+    let mut simple_classes = HashMap::new();
+    let mut complex_rules = Vec::new();
+    let mut empty_complex_rules = Vec::new();
+    let mut pseudo_rules = Vec::new();
+    let mut font_faces = Vec::new();
+    let mut layer_blocks = Vec::new();
+
+    let mut pi = ParserInput::new(slice);
+    let mut parser = Parser::new(&mut pi);
+    let mut sp = SheetParser {
+      local_order: &mut local_order,
+      layers: &mut layers,
+      current_layer_rank: u16::MAX,
+      current_layer_block_id: None,
+      current_media_id: None,
+      in_inactive_media: false,
+      dom_filter,
+      media_queries: &mut media_queries,
+      imports: &mut imports,
+      simple_classes: &mut simple_classes,
+      complex_rules: &mut complex_rules,
+      empty_complex_rules: &mut empty_complex_rules,
+      pseudo_rules: &mut pseudo_rules,
+      font_faces: &mut font_faces,
+      layer_blocks: &mut layer_blocks,
+    };
+    let iter = StyleSheetParser::new(&mut parser, &mut sp);
+    for _ in iter {}
+
+    let mut sheet = ParsedSheet {
+      raw_bytes,
+      parsed_bytes: slice.len(),
+      token_length,
+      media_queries,
+      layer_names: layers.order,
+      imports,
+      simple_classes,
+      complex_rules,
+      empty_complex_rules,
+      pseudo_rules,
+      font_faces,
+      layer_blocks,
+      order_count: local_order,
+      approx_heap_bytes: 0,
+    };
+    if dom_filter.is_none() {
+      sheet.approx_heap_bytes = estimate_parsed_sheet_heap(&sheet);
+    }
+    sheet
+  }
+
+  #[cfg(feature = "css-cache")]
+  pub(crate) fn parse_sheet_for_cache(css: &str) -> ParsedSheet {
+    let slice = slice_utf8_cap(css, MAX_CSS_BYTES_PER_SHEET);
+    parse_sheet_impl(slice, css.len(), None)
+  }
+
+  #[cfg(feature = "css-cache")]
+  struct ActiveComplexRule<'a> {
+    selectors: &'a SelectorList<DomSelectorImpl>,
+    decls: &'a [Decl],
+    order: usize,
+    layer_rank: u16,
+    sheet_idx: u16,
+    rule_bytes: u32,
+  }
+
+  #[cfg(feature = "css-cache")]
+  struct ActiveSimpleClassRule<'a> {
+    decls: &'a [Decl],
+    order: usize,
+    layer_rank: u16,
+  }
+
+  #[cfg(feature = "css-cache")]
+  enum HeldSheet {
+    Owned(Box<ParsedSheet>),
+    Shared(std::sync::Arc<ParsedSheet>),
+    Inactive { parsed_bytes: usize, token_length: usize },
+  }
+
+  #[cfg(feature = "css-cache")]
+  struct HeldEntry<'a> {
+    label: Cow<'a, str>,
+    transfer_bytes: usize,
+    active: bool,
+    sheet: HeldSheet,
+  }
+
+  #[cfg(feature = "css-cache")]
+  #[inline]
+  fn remap_layer(local_layer: u16, layer_remap: &[u16]) -> u16 {
+    if local_layer >= u16::MAX - 1 {
+      local_layer
+    } else {
+      layer_remap.get(local_layer as usize).copied().unwrap_or(u16::MAX - 2)
+    }
+  }
+
   struct StylesheetSource<'a> {
     label: Cow<'a, str>,
     css: &'a str,
+    #[cfg(feature = "css-cache")]
+    content_hash: Option<&'a str>,
+    #[cfg(feature = "css-cache")]
+    cacheable: bool,
     transfer_bytes: usize,
     active: bool,
   }
@@ -1665,6 +2386,10 @@ mod engine {
     StylesheetSource {
       label: Cow::Owned(format!("inline-style#{index}")),
       css,
+      #[cfg(feature = "css-cache")]
+      content_hash: None,
+      #[cfg(feature = "css-cache")]
+      cacheable: false,
       transfer_bytes: (css.len() as f64 * ratio).round() as usize,
       active: true,
     }
@@ -1678,7 +2403,14 @@ mod engine {
     let inline = doc.inline_styles.iter().enumerate()
       .map(|(index, css)| inline_stylesheet(index, css, opts));
     let external = external_css.iter().map(|&(label, css, transfer_bytes)| StylesheetSource {
-      label: Cow::Borrowed(label), css, transfer_bytes, active: true,
+      label: Cow::Borrowed(label),
+      css,
+      #[cfg(feature = "css-cache")]
+      content_hash: None,
+      #[cfg(feature = "css-cache")]
+      cacheable: false,
+      transfer_bytes,
+      active: true,
     });
     compute_styles_impl(doc, &mut inline.chain(external), opts)
   }
@@ -1733,7 +2465,7 @@ mod engine {
       }
       let sheet = &external_css[index];
       let active = active_element(id, el) && external(sheet);
-      let mut transfer_bytes = sheet.transfer_bytes.unwrap_or(sheet.content.len());
+      let mut transfer_bytes = sheet.transfer_bytes.unwrap_or_else(|| stylesheet_raw_len(sheet));
       if let Some(previous) = reported[index] {
         // Count transferred bytes once, attributing them to an active occurrence when possible.
         if !active {
@@ -1748,7 +2480,16 @@ mod engine {
       } else {
         reported[index] = Some(sources.len());
       }
-      sources.push(StylesheetSource { label: Cow::Owned(href), css: &sheet.content, transfer_bytes, active });
+      sources.push(StylesheetSource {
+        label: Cow::Owned(href),
+        css: &sheet.content,
+        #[cfg(feature = "css-cache")]
+        content_hash: sheet.content_hash.as_deref(),
+        #[cfg(feature = "css-cache")]
+        cacheable: true,
+        transfer_bytes,
+        active,
+      });
     }
     sources.extend(inline.map(|(_, sheet)| sheet));
     for (sheet, occurrence) in external_css.iter().zip(reported) {
@@ -1756,7 +2497,11 @@ mod engine {
         sources.push(StylesheetSource {
           label: Cow::Borrowed(sheet.href.as_deref().unwrap_or("external-stylesheet")),
           css: &sheet.content,
-          transfer_bytes: sheet.transfer_bytes.unwrap_or(sheet.content.len()),
+          #[cfg(feature = "css-cache")]
+          content_hash: sheet.content_hash.as_deref(),
+          #[cfg(feature = "css-cache")]
+          cacheable: true,
+          transfer_bytes: sheet.transfer_bytes.unwrap_or_else(|| stylesheet_raw_len(sheet)),
           active: external(sheet),
         });
       }
@@ -1795,13 +2540,21 @@ mod engine {
       }
     }
 
+    #[cfg(not(feature = "css-cache"))]
     let mut rules: Vec<StyleRule> = Vec::new();
+    #[cfg(not(feature = "css-cache"))]
     let mut simple_classes: HashMap<String, Vec<SimpleClassRule>> = HashMap::new();
+    #[cfg(feature = "css-cache")]
+    let mut rules: Vec<ActiveComplexRule<'_>> = Vec::new();
+    #[cfg(feature = "css-cache")]
+    let mut simple_classes: HashMap<&str, Vec<ActiveSimpleClassRule<'_>>> = HashMap::new();
     let mut font_faces: Vec<FontFaceRule> = Vec::new();
     let mut unminified_css: Vec<(String, usize, usize, f64)> = Vec::new();
     let mut css_imports: Vec<(String, String)> = Vec::new();
     let mut pending_layer_blocks: Vec<(u16, usize, usize, usize)> = Vec::new();
     let mut pseudo_content_classes: HashSet<String> = HashSet::new();
+    #[cfg(feature = "css-cache")]
+    let mut cache_warnings: Vec<String> = Vec::new();
     // Per-sheet usage stats: (label, transfer_bytes, content_len, used_rule_bytes)
     let mut sheet_stats: Vec<(String, usize, usize, usize)> = Vec::new();
     let mut order = 0usize;
@@ -1809,20 +2562,14 @@ mod engine {
 
     // Parse inline <style> + external stylesheets under bounded per-sheet and total budgets.
     let mut budget = MAX_TOTAL_CSS_BYTES;
+
+    #[cfg(not(feature = "css-cache"))]
     for StylesheetSource { label, css, transfer_bytes, active } in stylesheets {
       if budget == 0 {
         continue;
       }
       let sheet_cap = budget.min(MAX_CSS_BYTES_PER_SHEET);
-      let slice = if css.len() > sheet_cap {
-        let mut end = sheet_cap;
-        while end > 0 && !css.is_char_boundary(end) {
-          end -= 1;
-        }
-        &css[..end]
-      } else {
-        css
-      };
+      let slice = slice_utf8_cap(css, sheet_cap);
       budget = budget.saturating_sub(slice.len());
 
       // Unminified CSS check (exact Lighthouse `computeCSSTokenLength`: >=5% and >=2048B)
@@ -1875,6 +2622,282 @@ mod engine {
       flatten_rules(parsed, &mut rules, &mut simple_classes, &mut font_faces);
       // Exact LH `unused-css.js` denominator: full `slice.len()` (includes @keyframes, comments, etc.)
       sheet_stats.push((label.into_owned(), transfer_bytes, slice.len(), sheet_used_bytes));
+    }
+
+    #[cfg(feature = "css-cache")]
+    let held_entries: Vec<HeldEntry<'a>> = {
+      let dom_filter = DomFilter {
+        viewport_width_px: opts.viewport_width_px,
+        dark_mode: opts.dark_mode_emulated,
+        classes: &dom_classes,
+        tags: &dom_tags,
+        ids: &dom_ids,
+        attrs: &dom_attrs,
+      };
+      let mut entries: Vec<HeldEntry<'a>> = Vec::new();
+      for StylesheetSource {
+        label,
+        css,
+        content_hash,
+        cacheable,
+        transfer_bytes,
+        active,
+      } in stylesheets
+      {
+        if budget == 0 {
+          continue;
+        }
+        let sheet_cap = budget.min(MAX_CSS_BYTES_PER_SHEET);
+        let non_empty_hash = content_hash.filter(|h| !h.is_empty());
+
+        if cacheable && css.is_empty()
+          && let Some(hash) = non_empty_hash
+        {
+          if let Some(arc) = super::cache::get_parsed(hash) {
+            budget = budget.saturating_sub(arc.parsed_bytes);
+            entries.push(HeldEntry {
+              label,
+              transfer_bytes,
+              active,
+              sheet: HeldSheet::Shared(arc),
+            });
+          } else {
+            cache_warnings.push(format!(
+              "Stylesheet cache miss for '{label}' (contentHash '{hash}'): stylesheet was evicted or never registered."
+            ));
+          }
+          continue;
+        }
+
+        let budget_truncated = css.len() > sheet_cap && sheet_cap < MAX_CSS_BYTES_PER_SHEET;
+        if cacheable && !budget_truncated {
+          if !active {
+            if let Some(hash) = non_empty_hash
+              && let Some(arc) = super::cache::get_parsed(hash)
+            {
+              budget = budget.saturating_sub(arc.parsed_bytes);
+              entries.push(HeldEntry {
+                label,
+                transfer_bytes,
+                active: false,
+                sheet: HeldSheet::Shared(arc),
+              });
+              continue;
+            }
+            let slice = slice_utf8_cap(css, sheet_cap);
+            budget = budget.saturating_sub(slice.len());
+            let token_length = if slice.len() >= 2048 {
+              compute_css_token_length(slice)
+            } else {
+              slice.len()
+            };
+            entries.push(HeldEntry {
+              label,
+              transfer_bytes,
+              active: false,
+              sheet: HeldSheet::Inactive {
+                parsed_bytes: slice.len(),
+                token_length,
+              },
+            });
+            continue;
+          }
+          let arc = super::cache::get_or_parse(non_empty_hash, css);
+          budget = budget.saturating_sub(arc.parsed_bytes);
+          entries.push(HeldEntry {
+            label,
+            transfer_bytes,
+            active: true,
+            sheet: HeldSheet::Shared(arc),
+          });
+          continue;
+        }
+
+        // Inline <style> or budget-truncated sheet: DOM-filtered fast path (never cached).
+        let slice = slice_utf8_cap(css, sheet_cap);
+        budget = budget.saturating_sub(slice.len());
+        if !active {
+          let token_length = if slice.len() >= 2048 {
+            compute_css_token_length(slice)
+          } else {
+            slice.len()
+          };
+          entries.push(HeldEntry {
+            label,
+            transfer_bytes,
+            active: false,
+            sheet: HeldSheet::Inactive {
+              parsed_bytes: slice.len(),
+              token_length,
+            },
+          });
+          continue;
+        }
+        let parsed = parse_sheet_impl(slice, css.len(), Some(dom_filter));
+        entries.push(HeldEntry {
+          label,
+          transfer_bytes,
+          active: true,
+          sheet: HeldSheet::Owned(Box::new(parsed)),
+        });
+      }
+      entries
+    };
+
+    #[cfg(feature = "css-cache")]
+    for entry in &held_entries {
+      let (parsed_bytes, token_length) = match &entry.sheet {
+        HeldSheet::Owned(s) => (s.parsed_bytes, s.token_length),
+        HeldSheet::Shared(s) => (s.parsed_bytes, s.token_length),
+        HeldSheet::Inactive { parsed_bytes, token_length } => (*parsed_bytes, *token_length),
+      };
+
+      // Unminified CSS check (exact Lighthouse `computeCSSTokenLength`: >=5% and >=2048B)
+      if parsed_bytes >= 2048 && parsed_bytes > token_length {
+        let ratio = (parsed_bytes - token_length) as f64 / parsed_bytes as f64;
+        let wasted = (entry.transfer_bytes as f64 * ratio).round() as usize;
+        if ratio >= 0.05 && wasted >= 2048 {
+          unminified_css.push((entry.label.to_string(), entry.transfer_bytes, wasted, ratio * 100.0));
+        }
+      }
+
+      if !entry.active {
+        sheet_stats.push((entry.label.to_string(), entry.transfer_bytes, parsed_bytes, 0));
+        continue;
+      }
+
+      let sheet: &ParsedSheet = match &entry.sheet {
+        HeldSheet::Owned(s) => s,
+        HeldSheet::Shared(s) => s,
+        HeldSheet::Inactive { .. } => {
+          sheet_stats.push((entry.label.to_string(), entry.transfer_bytes, parsed_bytes, 0));
+          continue;
+        }
+      };
+
+      let sheet_idx = sheet_stats.len().min(u16::MAX as usize) as u16;
+      let order_base = order;
+      order += sheet.order_count;
+
+      let layer_remap: Vec<u16> = sheet.layer_names.iter().map(|n| layers.rank(n)).collect();
+      for imp in &sheet.imports {
+        css_imports.push((entry.label.to_string(), imp.clone()));
+      }
+
+      let mut mq_active = Vec::with_capacity(sheet.media_queries.len());
+      for mq in &sheet.media_queries {
+        let parent_ok = mq.parent.is_none_or(|p| mq_active[p as usize]);
+        mq_active.push(parent_ok && eval_media_query(&mq.query, opts.viewport_width_px, opts.dark_mode_emulated));
+      }
+      let is_mq_active = |id: Option<u32>| id.is_none_or(|i| mq_active[i as usize]);
+
+      for ff in &sheet.font_faces {
+        if is_mq_active(ff.media_id) {
+          font_faces.push(ff.rule.clone());
+        }
+      }
+
+      let mut sheet_used_bytes = 0usize;
+      let mut layer_block_used = vec![false; sheet.layer_blocks.len()];
+      let mark_layer_used = |bid: Option<u32>, used: &mut [bool]| {
+        let mut cur = bid;
+        while let Some(i) = cur {
+          let idx = i as usize;
+          if used[idx] {
+            break;
+          }
+          used[idx] = true;
+          cur = sheet.layer_blocks[idx].parent_block_id;
+        }
+      };
+
+      // O(|dom_classes|) lookup into cached single-class rules (zero clones!)
+      for cls in &dom_classes {
+        if let Some(list) = sheet.simple_classes.get(cls.as_str()) {
+          for sr in list {
+            if !is_mq_active(sr.media_id) {
+              continue;
+            }
+            sheet_used_bytes += sr.rule_bytes as usize;
+            mark_layer_used(sr.layer_block_id, &mut layer_block_used);
+            if !sr.decls.is_empty() {
+              let layer_rank = remap_layer(sr.local_layer, &layer_remap);
+              simple_classes.entry(cls.as_str()).or_default().push(ActiveSimpleClassRule {
+                decls: &sr.decls,
+                order: order_base + sr.local_order,
+                layer_rank,
+              });
+            }
+          }
+        }
+      }
+
+      for pr in &sheet.pseudo_rules {
+        if !is_mq_active(pr.media_id) {
+          continue;
+        }
+        let matched = match &pr.target {
+          PseudoTarget::Class(cls) => {
+            if dom_classes.contains(cls.as_str()) {
+              if pr.has_content {
+                pseudo_content_classes.insert(cls.clone());
+              }
+              true
+            } else {
+              false
+            }
+          }
+          PseudoTarget::Tag(tag) => tag.is_empty() || tag == "*" || dom_tags.contains(tag.as_str()),
+        };
+        if matched {
+          sheet_used_bytes += pr.rule_bytes as usize;
+          mark_layer_used(pr.layer_block_id, &mut layer_block_used);
+        }
+      }
+
+      for ecr in &sheet.empty_complex_rules {
+        if !is_mq_active(ecr.media_id) {
+          continue;
+        }
+        if selector_list_possibly_matches(&ecr.selectors, &dom_classes, &dom_tags, &dom_ids, &dom_attrs) {
+          sheet_used_bytes += ecr.rule_bytes as usize;
+          mark_layer_used(ecr.layer_block_id, &mut layer_block_used);
+        }
+      }
+
+      for cr in &sheet.complex_rules {
+        if !is_mq_active(cr.media_id) {
+          continue;
+        }
+        let layer_rank = remap_layer(cr.local_layer, &layer_remap);
+        rules.push(ActiveComplexRule {
+          selectors: &cr.selectors,
+          decls: &cr.decls,
+          order: order_base + cr.local_order,
+          layer_rank,
+          sheet_idx,
+          rule_bytes: cr.rule_bytes,
+        });
+      }
+
+      for (bid, lb) in sheet.layer_blocks.iter().enumerate() {
+        if !is_mq_active(lb.media_id) {
+          continue;
+        }
+        if layer_block_used[bid] {
+          sheet_used_bytes += lb.block_bytes;
+        } else if lb.has_complex_rules {
+          pending_layer_blocks.push((
+            sheet_idx,
+            lb.block_bytes,
+            order_base + lb.local_order_start,
+            order_base + lb.local_order_end,
+          ));
+        }
+      }
+
+      // Exact LH `unused-css.js` denominator: full `parsed_bytes` (includes @keyframes, comments, etc.)
+      sheet_stats.push((entry.label.to_string(), entry.transfer_bytes, parsed_bytes, sheet_used_bytes));
     }
 
     // 2) Bucket complex selectors by id / class / tag / attr / root_only (eliminating universal explosion!)
@@ -2116,7 +3139,7 @@ mod engine {
         && let Some(synth) = opts.synthetic_root_class
           && let Some(srules) = simple_classes.get(synth) {
             for sr in srules {
-              for d in &sr.decls {
+              for d in sr.decls.iter() {
                 let eff_layer = effective_layer(sr.layer_rank, d.important);
                 matched_rules.push((d.important, eff_layer, 1 << 10, sr.order, d));
               }
@@ -2125,7 +3148,7 @@ mod engine {
       for cls in el.classes() {
         if let Some(srules) = simple_classes.get(cls) {
           for sr in srules {
-            for d in &sr.decls {
+            for d in sr.decls.iter() {
               let eff_layer = effective_layer(sr.layer_rank, d.important);
               matched_rules.push((d.important, eff_layer, 1 << 10, sr.order, d));
             }
@@ -2185,7 +3208,7 @@ mod engine {
             rule_used[r_idx] = true;
             if !rule.decls.is_empty() {
               let spec = sel.specificity();
-              for d in &rule.decls {
+              for d in rule.decls.iter() {
                 let eff_layer = effective_layer(rule.layer_rank, d.important);
                 matched_rules.push((d.important, eff_layer, spec, rule.order, d));
               }
@@ -3050,6 +4073,8 @@ mod engine {
       used_font_families,
       has_ascii_text,
       used_non_ascii_chars,
+      #[cfg(feature = "css-cache")]
+      cache_warnings,
       enabled: true,
     }
   }

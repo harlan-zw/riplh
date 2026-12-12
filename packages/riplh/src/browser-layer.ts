@@ -1506,13 +1506,17 @@ export interface BrowserGapRunParams {
   pendingDisposals?: Set<Promise<void>>
   fetchSiteFile: (origin: string, path: string) => Promise<FetchedResource>
   audit: (input: AuditInput) => FullAuditOutput
+  auditAsync?: (input: AuditInput) => Promise<FullAuditOutput>
   analyzeAsset: (input: AssetAnalyzeInput) => CachedAssetSummary
+  analyzeAssetAsync?: (input: AssetAnalyzeInput) => Promise<CachedAssetSummary>
+  registerStylesheetAsync?: (content: string) => Promise<string | undefined>
+  hasStylesheet?: (contentHash: string) => boolean
   extractSubresourceManifest: (input: { url: string, html: string, finalUrl?: string | null }) => SubresourceManifest
   onDocument?: (html: string, finalUrl: string) => void
 }
 
 export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<FullAuditOutput> {
-  const { cdp, url, cache, options, crux, staticJsFingerprint, staticProfile, signal, browserOptions, defaultMobileCpuRate, pendingDisposals, fetchSiteFile, audit, analyzeAsset, extractSubresourceManifest, onDocument } = params
+  const { cdp, url, cache, options, crux, staticJsFingerprint, staticProfile, signal, browserOptions, defaultMobileCpuRate, pendingDisposals, fetchSiteFile, audit, auditAsync, analyzeAsset, analyzeAssetAsync, registerStylesheetAsync, hasStylesheet, extractSubresourceManifest, onDocument } = params
   if (signal?.aborted)
     throw createAbortError(signal)
 
@@ -2116,8 +2120,21 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       const isHero = Boolean(lcpUrl && reqUrl === lcpUrl)
       if (cachedSummary && (kind !== 'stylesheet' || cachedHttp)) {
         cachedAssets.push(cachedSummary)
-        if (kind === 'stylesheet' && cachedHttp)
-          stylesheets.push({ href: reqUrl, content: cachedHttp.bodyText, transferBytes: cachedSummary.transferBytes })
+        if (kind === 'stylesheet' && cachedHttp) {
+          let hash = cachedHttp.contentHash
+          if (hasStylesheet && cachedHttp.bodyText) {
+            if (!hash || !hasStylesheet(hash)) {
+              hash = await registerStylesheetAsync?.(cachedHttp.bodyText)
+              if (hash)
+                cachedHttp.contentHash = hash
+            }
+          }
+          stylesheets.push(
+            hash && hasStylesheet?.(hash)
+              ? { href: reqUrl, content: '', contentHash: hash, transferBytes: cachedSummary.transferBytes }
+              : { href: reqUrl, content: cachedHttp.bodyText, transferBytes: cachedSummary.transferBytes },
+          )
+        }
         resources.push({
           url: reqUrl,
           resourceType: kind,
@@ -2238,25 +2255,8 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
           const reqHeaders = req.headers || {}
           const hasSetCookie = Boolean(reqHeaders['set-cookie'])
           const hasNoStore = /\bno-store\b/i.test(reqHeaders['cache-control'] ?? '')
-          if (cache.setHttpResponse && !hasSetCookie && !hasNoStore && rawBytes.byteLength <= maxCachedBodyBytes) {
-            const bodyBase64 = b.base64Encoded ? b.body : bytesToBase64(rawBytes)
-            const responseHeaders = Object.entries(reqHeaders)
-              .filter(([k]) => !k.startsWith(':') && k !== 'content-encoding' && k !== 'content-length' && k !== 'transfer-encoding' && k !== 'set-cookie')
-              .map(([name, value]) => ({ name, value: String(value) }))
-            const httpEntry: CachedHttpResponse = {
-              status: req.status || 200,
-              headers: reqHeaders,
-              responseHeaders,
-              bodyBase64,
-              bodyText,
-              transferBytes,
-              contentType: reqHeaders['content-type'] || req.mimeType || '',
-              protocol: req.protocol || 'h2',
-            }
-            await cache.setHttpResponse(reqUrl, httpEntry)
-          }
 
-          const summary = analyzeAsset({
+          const analyzeInput: AssetAnalyzeInput = {
             url: reqUrl,
             kind,
             content: bodyText,
@@ -2270,13 +2270,44 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
             contentType: reqHeaders['content-type'] || req.mimeType || null,
             protocol: req.protocol || null,
             isFirstParty: new URL(reqUrl).origin === finalOrigin,
-          })
+          }
+          const [summary, contentHash] = await Promise.all([
+            analyzeAssetAsync ? analyzeAssetAsync(analyzeInput) : Promise.resolve(analyzeAsset(analyzeInput)),
+            kind === 'stylesheet' && bodyText && registerStylesheetAsync
+              ? registerStylesheetAsync(bodyText)
+              : Promise.resolve(undefined),
+          ])
+
+          if (cache.setHttpResponse && !hasSetCookie && !hasNoStore && rawBytes.byteLength <= maxCachedBodyBytes) {
+            const bodyBase64 = b.base64Encoded ? b.body : bytesToBase64(rawBytes)
+            const responseHeaders = Object.entries(reqHeaders)
+              .filter(([k]) => !k.startsWith(':') && k !== 'content-encoding' && k !== 'content-length' && k !== 'transfer-encoding' && k !== 'set-cookie')
+              .map(([name, value]) => ({ name, value: String(value) }))
+            const httpEntry: CachedHttpResponse = {
+              status: req.status || 200,
+              headers: reqHeaders,
+              responseHeaders,
+              bodyBase64,
+              bodyText,
+              contentHash,
+              transferBytes,
+              contentType: reqHeaders['content-type'] || req.mimeType || '',
+              protocol: req.protocol || 'h2',
+            }
+            await cache.setHttpResponse(reqUrl, httpEntry)
+          }
+
           await cache.setAsset(reqUrl, summary)
           cachedAssets.push(summary)
           if (kind === 'stylesheet') {
-            stylesheets.push({ href: reqUrl, content: bodyText, transferBytes })
+            stylesheets.push(
+              contentHash && hasStylesheet?.(contentHash)
+                ? { href: reqUrl, content: '', contentHash, transferBytes }
+                : { href: reqUrl, content: bodyText, transferBytes },
+            )
             await cache.setStylesheet?.(reqUrl, {
               content: bodyText,
+              contentHash,
               transferBytes,
               summary,
               responseHeaders: reqHeaders,
@@ -2336,7 +2367,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       cls: crux?.cls ?? (metrics?.cls ?? 0),
     }
 
-    const out = audit({
+    const auditInput: AuditInput = {
       url,
       html,
       finalUrl: resolvedFinalUrl,
@@ -2354,7 +2385,8 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       httpProtocol: mainDoc?.protocol || 'h2',
       crux: mergedCrux,
       options,
-    })
+    }
+    const out = auditAsync ? await auditAsync(auditInput) : audit(auditInput)
 
     // Refine Lantern LCP using Chrome's observed LCP element
     if (options.gatherMode !== 'snapshot' && !crux?.lcpMs) {
@@ -2546,7 +2578,11 @@ export function createBrowserLayer(
         pendingDisposals,
         fetchSiteFile: ctx.fetchSiteFile,
         audit: ctx.audit,
+        auditAsync: ctx.auditAsync,
         analyzeAsset: ctx.analyzeAsset,
+        analyzeAssetAsync: ctx.analyzeAssetAsync,
+        registerStylesheetAsync: ctx.registerStylesheetAsync,
+        hasStylesheet: ctx.hasStylesheet,
         extractSubresourceManifest: ctx.extractSubresourceManifest,
         onDocument: ctx.onDocument,
       })

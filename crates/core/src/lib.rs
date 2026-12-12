@@ -280,6 +280,8 @@ fn run_audit_with_document(input: &AuditInput, mut doc: Document) -> FullAuditOu
       "Experimental static AST TBT prediction enabled; total-blocking-time is estimated statically, not from a live V8 trace.".to_string(),
     );
   }
+  #[cfg(feature = "css-cache")]
+  run_warnings.extend(styles.cache_warnings.iter().cloned());
 
   let timestamp = input
     .fetch_time
@@ -649,6 +651,7 @@ mod tests {
       stylesheets: vec![StylesheetInput {
         href: Some("https://example.com/app.css".to_string()),
         content: big_css.clone(),
+        content_hash: None,
         media: None,
         transfer_bytes: Some(big_css.len()),
       }],
@@ -789,6 +792,7 @@ mod tests {
     let external = |href: &str, color: &str| StylesheetInput {
       href: Some(href.to_string()),
       content: format!("p {{ color: {color}; }}"),
+      content_hash: None,
       media: None,
       transfer_bytes: None,
     };
@@ -872,6 +876,7 @@ mod tests {
     inp_layer.stylesheets.push(StylesheetInput {
       href: Some("https://example.com/tw4.css".to_string()),
       content: layer_css.clone(),
+      content_hash: None,
       media: None,
       transfer_bytes: Some(layer_css.len()),
     });
@@ -1626,6 +1631,129 @@ mod tests {
     assert_eq!(brute.len(), 2);
     assert_eq!(sweep.len(), 2);
     assert!(sweep.contains(&a1) && sweep.contains(&a2) && !sweep.contains(&a3));
+  }
+
+  #[cfg(feature = "css-cache")]
+  #[test]
+  fn css_cache_produces_bit_for_bit_identical_lhr_and_handles_eviction() {
+    let mut css = String::from(
+      r#"
+      @import url("https://example.com/extra.css");
+      @layer base, components, utilities;
+      @font-face {
+        font-family: "BrandSans";
+        src: url("https://example.com/brand.woff2");
+        font-display: fallback;
+      }
+      @media (min-width: 900px) {
+        @font-face {
+          font-family: "DesktopOnly";
+          src: url("https://example.com/desktop.woff2");
+          font-display: block;
+        }
+        .responsive-muted { color: #d1d5db; }
+      }
+      @layer base {
+        body { color: #111827; background: #ffffff; font-family: "BrandSans", sans-serif; }
+        .empty-used { transform: translateZ(0); }
+        .icon-star::before { content: "\e001"; }
+      }
+      @layer components {
+        @layer nested {
+          .card { padding: 16px; color: #111827; }
+          main > .complex-target { color: #111827; }
+        }
+      }
+      @layer utilities {
+        .muted-text { color: #d1d5db; }
+      }
+      /* Long comment and whitespace to exercise unminified-css calculation */
+      "#,
+    );
+    for i in 0..420 {
+      css.push_str(&format!(
+        "/* unused rule {i} */  .unused-cls-{i}  {{  padding: 12px;  margin: 8px;  color: #333333;  }}\n"
+      ));
+    }
+
+    let html = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CSS Cache Parity</title>
+  <meta name="description" content="Verifies bit-for-bit LHR parity between raw and cached CSS.">
+  <link rel="stylesheet" href="https://example.com/app.css">
+</head>
+<body>
+  <main>
+    <h1 class="card">Hello Cached CSS</h1>
+    <p class="empty-used muted-text">Muted contrast text</p>
+    <p class="responsive-muted">Desktop muted contrast text</p>
+    <div class="complex-target"><span class="icon-star"></span>Complex target</div>
+  </main>
+</body>
+</html>"#;
+
+    for form_factor in ["mobile", "desktop"] {
+      css::clear_stylesheet_cache();
+      let mut raw_input = minimal_input(html);
+      raw_input.options.form_factor = form_factor.to_string();
+      raw_input.stylesheets = vec![StylesheetInput {
+        href: Some("https://example.com/app.css".to_string()),
+        content: css.clone(),
+        content_hash: None,
+        media: None,
+        transfer_bytes: None,
+      }];
+      let raw_out = run_audit(&raw_input);
+
+      let hash = css::register_stylesheet(&css);
+      assert!(css::has_stylesheet(&hash));
+
+      let mut cached_input = minimal_input(html);
+      cached_input.options.form_factor = form_factor.to_string();
+      cached_input.stylesheets = vec![StylesheetInput {
+        href: Some("https://example.com/app.css".to_string()),
+        content: String::new(),
+        content_hash: Some(hash.clone()),
+        media: None,
+        transfer_bytes: None,
+      }];
+      let cached_out = run_audit(&cached_input);
+
+      assert_eq!(
+        serde_json::to_string(&raw_out.lhr).unwrap(),
+        serde_json::to_string(&cached_out.lhr).unwrap(),
+        "LHR diverged between raw and cached stylesheet on {form_factor}"
+      );
+      assert_eq!(
+        serde_json::to_string(&raw_out.axe).unwrap(),
+        serde_json::to_string(&cached_out.axe).unwrap(),
+        "Axe results diverged between raw and cached stylesheet on {form_factor}"
+      );
+      assert_eq!(cached_out.lhr.audits["unused-css-rules"].score, Some(0.0));
+      assert_eq!(cached_out.lhr.audits["unminified-css"].score, Some(0.0));
+      assert_eq!(cached_out.lhr.audits["color-contrast"].score, Some(0.0));
+      assert_eq!(cached_out.lhr.audits["font-display-insight"].score, Some(0.0));
+    }
+
+    // Evicted contentHash must emit a run warning rather than failing silently.
+    css::clear_stylesheet_cache();
+    let mut evicted_input = minimal_input(html);
+    evicted_input.stylesheets = vec![StylesheetInput {
+      href: Some("https://example.com/app.css".to_string()),
+      content: String::new(),
+      content_hash: Some("999:deadbeef00000000deadbeef00000000".to_string()),
+      media: None,
+      transfer_bytes: Some(1234),
+    }];
+    let evicted_out = run_audit(&evicted_input);
+    assert!(
+      evicted_out.lhr.run_warnings.iter().any(|w| w.contains("Stylesheet cache miss")),
+      "Expected run_warnings to report stylesheet cache miss, got: {:?}",
+      evicted_out.lhr.run_warnings
+    );
   }
 
   fn encode_b64(bytes: &[u8]) -> String {

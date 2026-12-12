@@ -98,6 +98,7 @@ fn make_input(html: String, css: &str, js: &str, url: &str) -> AuditInput {
       vec![StylesheetInput {
         href: Some("https://example.com/assets/app.css".to_string()),
         content: css.to_string(),
+        content_hash: None,
         media: None,
         transfer_bytes: Some(css.len() / 4),
       }]
@@ -224,6 +225,7 @@ fn main() {
     let warm_css = StylesheetInput {
       href: Some("https://example.com/assets/app.css".to_string()),
       content: docs_css.clone(),
+      content_hash: None,
       media: None,
       transfer_bytes: Some(docs_css.len() / 4),
     };
