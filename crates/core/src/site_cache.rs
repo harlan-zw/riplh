@@ -284,6 +284,8 @@ pub struct SubresourceManifest {
   pub script_urls: Vec<String>,
   pub image_urls: Vec<String>,
   pub preload_urls: Vec<String>,
+  #[serde(skip_serializing_if = "Vec::is_empty")]
+  pub eager_frame_origins: Vec<String>,
 }
 
 /// Compact ~4-8 KB snapshot emitted inside `pro:crawl-slice` right before discarding raw HTML.
@@ -384,6 +386,7 @@ fn collect_subresource_manifest(doc: &Document, page_url: &str) -> SubresourceMa
   let mut preload_urls = Vec::new();
   let mut script_urls = Vec::new();
   let mut image_urls = Vec::new();
+  let mut eager_frame_origins = Vec::new();
   let mut seen = HashSet::new();
   let mut seen_stylesheets = HashSet::new();
   let mut seen_scripts = HashSet::new();
@@ -394,50 +397,67 @@ fn collect_subresource_manifest(doc: &Document, page_url: &str) -> SubresourceMa
     path.len() >= 4 && path.as_bytes()[path.len() - 4..].eq_ignore_ascii_case(b".svg")
   };
 
-  for id in doc.elements_by_tag("link") {
-    let Some(el) = doc.element(id) else { continue };
-    if el.in_template || doc.has_ancestor_tag(id, "noscript") {
+  // Discover the four resource types in document order with one pass over the nodes.
+  for node in &doc.nodes {
+    let Some(el) = node.as_element() else { continue };
+    let tag = el.tag.as_str();
+    if !matches!(tag, "link" | "script" | "img" | "iframe")
+      || el.in_template || doc.has_ancestor_tag(node.id, "noscript") {
       continue;
     }
-    let Some(href) = el.attr("href") else { continue };
-    if el.has_link_rel("stylesheet") {
-      if el
-        .attr("media")
-        .is_some_and(|m| m.trim().eq_ignore_ascii_case("print"))
-      {
-        continue;
+    match tag {
+      "link" => {
+        let Some(href) = el.attr("href") else { continue };
+        if el.has_link_rel("stylesheet") {
+          if el
+            .attr("media")
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("print"))
+          {
+            continue;
+          }
+          if let Some(href) = resolve_stylesheet_url(stylesheet_base.as_ref(), href)
+            && seen_stylesheets.insert(href.clone()) {
+            seen.insert(href.clone());
+            stylesheet_urls.push(href);
+          }
+        } else if (el.has_link_rel("preload") || el.has_link_rel("modulepreload"))
+          && let Some(href) = resolve_url(href)
+          && seen.insert(href.clone()) {
+            preload_urls.push(href);
+          }
       }
-      if let Some(href) = resolve_stylesheet_url(stylesheet_base.as_ref(), href)
-        && seen_stylesheets.insert(href.clone()) {
-        seen.insert(href.clone());
-        stylesheet_urls.push(href);
+      "script" => {
+        if let Some(src) = el.attr("src").and_then(resolve_url)
+          && seen_scripts.insert(src.clone()) {
+            script_urls.push(src);
+          }
       }
-    } else if (el.has_link_rel("preload") || el.has_link_rel("modulepreload"))
-      && let Some(href) = resolve_url(href)
-      && seen.insert(href.clone()) {
-        preload_urls.push(href);
+      "img" => {
+        if let Some(src) = el.attr("src").and_then(resolve_url)
+          && !is_svg_url(&src)
+          && seen_images.insert(src.clone()) {
+            image_urls.push(src);
+          }
       }
-  }
-  for id in doc.elements_by_tag("script") {
-    let Some(el) = doc.element(id) else { continue };
-    if el.in_template || doc.has_ancestor_tag(id, "noscript") {
-      continue;
+      "iframe" => {
+        if el.attr("loading").is_some_and(|v| v.trim().eq_ignore_ascii_case("lazy")) {
+          continue;
+        }
+        // Keep duplicates and empty frames that scripts can populate after load.
+        let origin = if el.has_attr("srcdoc") {
+          "about:srcdoc".to_string()
+        } else {
+          el.attr("src")
+            .filter(|src| !src.trim().is_empty())
+            .and_then(|src| stylesheet_base.as_ref()?.resolve(src))
+            .filter(ParsedUrl::is_http_or_https)
+            .map(|url| url.origin())
+            .unwrap_or_else(|| "about:blank".to_string())
+        };
+        eager_frame_origins.push(origin);
+      }
+      _ => {}
     }
-    if let Some(src) = el.attr("src").and_then(resolve_url)
-      && seen_scripts.insert(src.clone()) {
-        script_urls.push(src);
-      }
-  }
-  for id in doc.elements_by_tag("img") {
-    let Some(el) = doc.element(id) else { continue };
-    if el.in_template || doc.has_ancestor_tag(id, "noscript") {
-      continue;
-    }
-    if let Some(src) = el.attr("src").and_then(resolve_url)
-      && !is_svg_url(&src)
-      && seen_images.insert(src.clone()) {
-        image_urls.push(src);
-      }
   }
 
   SubresourceManifest {
@@ -445,6 +465,7 @@ fn collect_subresource_manifest(doc: &Document, page_url: &str) -> SubresourceMa
     script_urls,
     image_urls,
     preload_urls,
+    eager_frame_origins,
   }
 }
 

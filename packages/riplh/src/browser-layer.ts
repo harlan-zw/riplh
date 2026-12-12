@@ -149,14 +149,16 @@ const OBSERVER_SCRIPT = `
     obs.cls = co;
     obs.recordCls = recordCls;
   } catch {}
+  const recordTasks = (entries) => {
+    for (const e of entries) {
+      m.longTasks.push({ start: e.startTime, duration: e.duration });
+    }
+  };
   try {
-    const to = new PerformanceObserver((list) => {
-      for (const e of list.getEntries()) {
-        m.longTasks.push({ start: e.startTime, duration: e.duration });
-      }
-    });
+    const to = new PerformanceObserver((list) => recordTasks(list.getEntries()));
     to.observe({ type: 'longtask', buffered: true });
     obs.lt = to;
+    obs.recordTasks = recordTasks;
   } catch {}
   try {
     if (navigator.geolocation) {
@@ -184,6 +186,13 @@ const OBSERVER_SCRIPT = `
 const DOM_INSPECT_EXPRESSION = `(() => {
   try {
     const obs = window.__riplhObs;
+    // A child frame can block the parent's observer callback until inspection.
+    // Keep the parent's existing cutoff for its own tasks.
+    if (obs?.lt && obs.recordTasks) {
+      obs.recordTasks(obs.lt.takeRecords().filter(e =>
+        e.name === 'same-origin-descendant' || e.name === 'cross-origin-descendant'
+      ));
+    }
     if (obs?.lcp && obs.recordLcp) obs.recordLcp(obs.lcp.takeRecords());
     if (obs?.cls && obs.recordCls) obs.recordCls(obs.cls.takeRecords());
     if (obs?.paint && window.__riplhCdp && window.__riplhCdp.fcp === null) {
@@ -678,7 +687,7 @@ function normalizeInlineScript(code: string, pageDomain = ''): string {
 
 function fingerprintFromProfile(origin: string, profile: BundleScriptProfile): string {
   const externalScripts = [...profile.firstPartyScripts, ...profile.thirdPartyScripts].sort()
-  return fnv1a64Hex(JSON.stringify({ origin, externalScripts, inlineHashes: profile.inlineHashes }))
+  return fnv1a64Hex(JSON.stringify({ origin, externalScripts, inlineHashes: profile.inlineHashes, frameFingerprint: profile.frameFingerprint }))
 }
 
 /**
@@ -744,6 +753,9 @@ export function extractBundleProfile(
   return {
     firstPartyScripts,
     thirdPartyScripts,
+    ...(manifest.eagerFrameOrigins?.length
+      ? { frameFingerprint: fnv1a64Hex(JSON.stringify([...manifest.eagerFrameOrigins].sort())) }
+      : {}),
     inlineHashes,
     inlineBytes,
     inlineDetails,
@@ -915,7 +927,8 @@ export function matchBundleVerdict(
   let best: { verdict: BundleBrowserVerdict, score: number, ratio: number } | undefined
 
   for (const cand of candidates) {
-    if (!cand.profile && !options.allowBudgetFallback)
+    // A new frame can load its own scripts without changing the parent's bundle.
+    if (!options.allowBudgetFallback && (!cand.profile || cand.profile.frameFingerprint !== profile.frameFingerprint))
       continue
     const score = computeBundleDiffScore(profile, cand, {
       elementCount: options.elementCount,
@@ -941,8 +954,8 @@ export function matchBundleVerdict(
 }
 
 /**
- * Computes a deterministic JS bundle fingerprint for a page from its `<script src>` entries
- * and structurally normalized executable inline scripts (excluding JSON/hydration state blobs).
+ * Fingerprint external scripts, normalized executable inline scripts and eager frame origins.
+ * JSON and hydration data do not affect the key.
  */
 export function computeJsFingerprint(
   url: string,
@@ -2423,9 +2436,12 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
     }
 
     const fcpFloor = metrics?.fcp ?? 0
-    const tbtMs = (metrics?.longTasks || [])
-      .filter(t => t.start + t.duration > fcpFloor)
-      .reduce((acc, t) => acc + Math.max(0, t.duration - 50), 0)
+    // Apply the long-task allowance only to time within the post-FCP window.
+    let tbtMs = 0
+    for (const task of metrics.longTasks ?? []) {
+      const afterFcp = task.start + task.duration - Math.max(task.start, fcpFloor)
+      tbtMs += Math.max(0, afterFcp - 50)
+    }
     setTbtAudit(out.lhr, tbtMs, isDesktop)
     setBinaryAudit(out.lhr, 'errors-in-console', 'Browser errors were logged to the console', consoleErrors.length === 0, consoleErrors.slice(0, 3).join('; '))
     setBinaryAudit(out.lhr, 'deprecations', 'Avoids deprecated APIs', deprecations.length === 0, deprecations.slice(0, 3).join('; '))

@@ -1,4 +1,5 @@
 import type { CdpSessionTransport } from '../../src/types.js'
+import { runInNewContext } from 'node:vm'
 import { describe, expect, it } from 'vitest'
 import { computeBundleDiffScore, computeJsFingerprint, createBrowserLayer, extractBundleProfile, matchBundleVerdict } from '../../src/browser.js'
 import { createAuditor, createMemoryCache } from '../../src/index.js'
@@ -517,6 +518,89 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     expect(mock.navigations).toEqual([page1])
 
     await auditor.close()
+  })
+
+  it('counts queued long tasks from child frames and clips work to first contentful paint', async () => {
+    const mock = createMockCdpTransport({ [page1]: { html: html1 } })
+    const send = mock.transport.send
+    const context = {
+      window: {},
+      location: { href: page1 },
+      document: { documentElement: { outerHTML: html1 }, querySelectorAll: () => [] },
+      performance: { getEntriesByType: () => [{ name: 'first-contentful-paint', startTime: 300 }] },
+      PerformanceObserver: class {
+        constructor(private callback: (list: { getEntries: () => unknown[] }) => void) {}
+        private queued: unknown[] = []
+        observe({ type }: { type: string }) {
+          if (type === 'longtask') {
+            this.callback({ getEntries: () => [{ name: 'self', startTime: 220, duration: 160 }] })
+            this.queued.push(
+              { name: 'same-origin-descendant', startTime: 400, duration: 100 },
+              { name: 'cross-origin-descendant', startTime: 510, duration: 400 },
+              { name: 'self', startTime: 920, duration: 500 },
+            )
+          }
+        }
+
+        takeRecords() {
+          return this.queued.splice(0)
+        }
+      },
+    }
+    mock.transport.send = async (method, params, session, opts) => {
+      if (method === 'Page.addScriptToEvaluateOnNewDocument')
+        runInNewContext(String(params?.source), context)
+      if (method === 'Runtime.evaluate')
+        return { result: { value: runInNewContext(String(params?.expression), context) } }
+      return send(method, params, session, opts)
+    }
+    const auditor = createAuditor({ fetch: mockFetch, browser: createBrowserLayer(mock.transport, { quietMs: 0 }), layer: 'auto' })
+    try {
+      const first = await auditor.auditUrl(page1)
+      const sibling = await auditor.auditUrl(page2)
+      // 30 ms after FCP plus 50 and 350 ms in frames. The parent keeps its existing cutoff.
+      expect(first.lhr.audits['total-blocking-time']!.numericValue).toBe(430)
+      expect(sibling.lhr.audits['total-blocking-time']!.numericValue).toBe(430)
+      expect(mock.navigations).toEqual([page1])
+    }
+    finally {
+      await auditor.close()
+    }
+  })
+
+  it('separates eager iframe workloads on pages with identical scripts', async () => {
+    const withFrames = (frames: string) => html2.replace('</main>', `${frames}</main>`)
+    const placeholder = withFrames('<iframe title="Preview"></iframe>')
+    const embed = withFrames('<iframe src="https://preview.test/demo"></iframe>')
+    const mock = createMockCdpTransport({
+      [page1]: { html: html1 },
+      [page2]: { html: placeholder, longTasks: [{ start: 460, duration: 550 }] },
+      [page3]: { html: embed, longTasks: [{ start: 460, duration: 350 }] },
+    })
+    const auditor = createAuditor({ fetch: mockFetch, browser: createBrowserLayer(mock.transport, { quietMs: 0 }), layer: 'auto' })
+    try {
+      await auditor.auditUrl(page1)
+      const audit = (url: string, html: string) => auditor.auditUrl(url, { prefetchedDocument: { html } })
+      const lazy = await audit(page2, withFrames('<iframe loading="lazy" src="/video"></iframe><template><iframe></iframe></template><noscript><iframe></iframe></noscript>'))
+      expect(lazy.layer).toBe('hybrid-deduped')
+      const preview = await audit(page2, placeholder)
+      expect(preview.lhr.audits['total-blocking-time']!.numericValue).toBe(500)
+      const external = await audit(page3, embed)
+      expect(external.lhr.audits['total-blocking-time']!.numericValue).toBe(300)
+      const sameOrigin = await audit(`${origin}/another`, embed.replace('/demo', '/another'))
+      expect(sameOrigin.browserProvenance?.inheritedFrom).toBe(page3)
+      const capped = await auditor.auditUrl(`${origin}/more`, {
+        prefetchedDocument: { html: withFrames('<iframe></iframe><iframe></iframe>') },
+        maxBrowserRunsPerOrigin: 3,
+      })
+      expect(capped.browserProvenance?.budgetFallback).toBe(true)
+      const plain = await audit(page1, html1)
+      expect(plain.browserProvenance?.inheritedFrom).toBe(page1)
+      expect(mock.navigations).toEqual([page1, page2, page3])
+    }
+    finally {
+      await auditor.close()
+    }
   })
 
   it('captures child-iframe OOPIF CookieIssues, Blink DOM overrides, and same-frame text LCP parity', async () => {
