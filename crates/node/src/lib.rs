@@ -29,12 +29,15 @@ fn catch_panic<F: FnOnce() -> Result<T> + std::panic::UnwindSafe, T>(f: F) -> Re
   }
 }
 
-fn audit_json_impl(input_json: String) -> Result<String> {
+fn audit_json_impl(input_json: String, html: Option<String>) -> Result<String> {
   catch_panic(move || {
-    let input: AuditInput = serde_json::from_str(&input_json)
+    let mut input: AuditInput = serde_json::from_str(&input_json)
       .map_err(|e| napi::Error::new(napi::Status::InvalidArg, format!("Invalid AuditInput JSON: {e}")))?;
     // Release the wire buffer before allocating the DOM and layout tree.
     drop(input_json);
+    if let Some(html) = html {
+      input.html = html;
+    }
     let result = run_audit(&input);
     serde_json::to_string(&result)
       .map_err(|e| napi::Error::new(napi::Status::GenericFailure, format!("Serialization error: {e}")))
@@ -97,7 +100,7 @@ fn register_stylesheet_impl(content: String) -> Result<String> {
 
 #[napi(js_name = "auditJson")]
 pub fn audit_json(input_json: String) -> Result<String> {
-  audit_json_impl(input_json)
+  audit_json_impl(input_json, None)
 }
 
 #[napi(js_name = "auditHtml")]
@@ -145,6 +148,7 @@ pub fn clear_stylesheet_cache() -> Result<()> {
 
 pub struct AuditJsonTask {
   input_json: String,
+  html: Option<String>,
 }
 
 impl Task for AuditJsonTask {
@@ -152,7 +156,7 @@ impl Task for AuditJsonTask {
   type JsValue = String;
 
   fn compute(&mut self) -> Result<Self::Output> {
-    audit_json_impl(std::mem::take(&mut self.input_json))
+    audit_json_impl(std::mem::take(&mut self.input_json), self.html.take())
   }
 
   fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
@@ -162,7 +166,12 @@ impl Task for AuditJsonTask {
 
 #[napi(js_name = "auditJsonAsync", ts_return_type = "Promise<string>")]
 pub fn audit_json_async(input_json: String) -> AsyncTask<AuditJsonTask> {
-  AsyncTask::new(AuditJsonTask { input_json })
+  AsyncTask::new(AuditJsonTask { input_json, html: None })
+}
+
+#[napi(js_name = "auditWithHtmlAsync", ts_return_type = "Promise<string>")]
+pub fn audit_with_html_async(input_json: String, html: String) -> AsyncTask<AuditJsonTask> {
+  AsyncTask::new(AuditJsonTask { input_json, html: Some(html) })
 }
 
 pub struct AuditHtmlTask {

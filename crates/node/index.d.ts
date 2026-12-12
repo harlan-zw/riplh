@@ -21,6 +21,8 @@ export declare function auditJson(inputJson: string): string
 
 export declare function auditJsonAsync(inputJson: string): Promise<string>
 
+export declare function auditWithHtmlAsync(inputJson: string, html: string): Promise<string>
+
 export declare function clearStylesheetCache(): void
 
 export declare function extractPageSnapshotJson(inputJson: string): string

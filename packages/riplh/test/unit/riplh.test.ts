@@ -190,6 +190,25 @@ describe('riplh native NAPI engine', () => {
     expect(aFinal).toEqual(syncFinal)
   })
 
+  it('preserves HTML and page metadata across concurrent async audits', async () => {
+    const inputs = ['café 🧭', '東京', 'a\u0000b'].map((title, i) => ({
+      url: `https://example.com/${i}`,
+      finalUrl: `https://example.com/docs/${i}`,
+      fetchTime: '2026-12-12T00:00:00.000Z',
+      statusCode: i === 0 ? 404 : 200,
+      headers: { 'content-language': 'en' },
+      html: CLEAN_HTML.replace('riplh Test Page', title).replace('</main>', `<p>${'a"b\\c\n'.repeat(4096)}</p></main>`),
+    }))
+    expect(await Promise.all(inputs.map(auditAsync))).toEqual(inputs.map(audit))
+  })
+
+  it('keeps custom JSON input and invalid Unicode handling consistent with sync audits', async () => {
+    const page = { url: 'https://example.com/', html: CLEAN_HTML, fetchTime: '2026-12-12T00:00:00.000Z' }
+    const custom = { ...page, html: '', toJSON: () => page }
+    expect(await auditAsync(custom)).toEqual(audit(page))
+    await expect(auditAsync({ ...page, html: '\uD800' })).rejects.toThrow('Invalid AuditInput JSON')
+  })
+
   it('caches parsed stylesheets by contentHash across sibling pages and recovers from eviction', async () => {
     clearStylesheetCache()
     const css = [
