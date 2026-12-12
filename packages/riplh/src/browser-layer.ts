@@ -28,7 +28,9 @@ const DESKTOP_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/
 const DEFAULT_QUIET_MS = 300
 const DEFAULT_MAX_SETTLE_MS = 1200
 const DEFAULT_TIMEOUT_MS = 15_000
-const DEFAULT_DOM_RATIO_THRESHOLD = 4.0
+const DEFAULT_DOM_RATIO_THRESHOLD = 5.0
+const DEFAULT_SCRIPT_DIFF_THRESHOLD = 0.35
+const DEFAULT_MAX_BROWSER_RUNS_PER_ORIGIN = 4
 const DEFAULT_MAX_CACHED_BODY_BYTES = 512 * 1024
 const MAX_SCRIPT_BODY_BYTES = 1_048_576
 
@@ -37,7 +39,7 @@ const SCRIPT_TYPE_RE = /\btype\s*=\s*["']?([^"'\s>]+)/i
 const SCRIPT_SRC_RE = /\bsrc\s*=/i
 const HYDRATION_DATA_RE = /__NUXT|__NEXT_DATA__|__next_f\b|__next_s\b|__next_c\b|__BUILD_MANIFEST|__sveltekit_|kit\.start\(|window\.__INITIAL_STATE__|__REMIX_CONTEXT|__remixContext|__ASTRO|___chunkMapping|q:func|window\.pagePath\b|___webpackCompilationHash|__staticRouterHydrationData|__GATSBY|__Docusaurus|GoogleDevelopersObject|import\(["']\/build\/q-|__CF\$cv\$params|\$RC\(|\$RB=\[\];\$RV=|\$RX\(|\$RT=performance\.now|vinext\.navigationRuntime|__reactRouterContext|__reactRouterManifest|\$_TSR\b|__TSR_|qFuncs_|qwikevents|Drupal\.settings|mw\.config\.set|RLCONF\s*=|RLSTATE\s*=|RLPAGEMODULES\s*=|__REQUEST_CONTEXT__|_wpemojiSettings|wp\.i18n\.setLocaleData|elementorFrontendConfig|wc_add_to_cart_params|wpApiSettings|var\s+Shopify\s*=|ShopifyAnalytics|Shopify\.theme|trekkie\.load|window\.BOOMR|web-pixels-manager|__VP_HASH_MAP__|__VP_SITE_DATA__|window\.hubConfig|window\.digitalData|window\._googlesitekit|window\.__INITIAL_DATA__|window\.__WEBAPP_CONFIG__/i
 const IGNORED_FINGERPRINT_SCRIPT_RE = /\/cdn-cgi\/scripts\//i
-const FRAMEWORK_CHUNK_PATH_RE = /\/(?:_next\/static\/|_nuxt\/|_astro\/|_app\/immutable\/|build\/q-|component---|webpack-runtime|chunks\/|assets\/[^/]*-\w{6,}\.m?js)/
+const FRAMEWORK_CHUNK_PATH_RE = /(?:^|\/)(?:_next\/static\/|_nuxt\/|_astro\/|_app\/immutable\/|build\/q-|component---|webpack-runtime|chunks\/|assets\/[^/-]*-[\w-]{6,}\.m?js|core\/bundle-[^/]*\.[0-9a-f]{8,}\.m?js|[^/]+\.[0-9a-f]{12,}\.m?js)/i
 const RISKY_INLINE_RE = /createElement|document\.write|importScripts|geolocation|Notification|\beval\s*\(|new\s+Function\b|https?:\/\/[^\s"'`]+\.m?js(?:[?#"'\s`]|$)/i
 const INLINE_TOKEN_RE = /\/\*[\s\S]*?\*\/|<!--[\s\S]*?-->|\/\/[^\r\n]*|(['"])(?:\\[\s\S]|(?!\1)[^\\])*\1|`(?:\\[\s\S]|[^\\`$])*`|\b\d+(?:\.\d+)?\b/g
 const KEEP_STRING_RE = /https?:\/\/|\.m?js(?:[?#"'\s`]|$)/i
@@ -756,158 +758,194 @@ export function extractBundleProfile(
   }
 }
 
-export interface MatchBundleVerdictOptions {
+export interface ComputeBundleDiffScoreOptions {
   elementCount?: number
   domRatioThreshold?: number
 }
 
+export interface MatchBundleVerdictOptions extends ComputeBundleDiffScoreOptions {
+  scriptDiffThreshold?: number
+  allowBudgetFallback?: boolean
+}
+
+/**
+ * Computes a continuous bundle divergence score in `[0, 1]` between a page's `BundleScriptProfile`
+ * and a cached Layer 2 `BundleBrowserVerdict` (`0.0` = identical, `1.0` = totally different app).
+ */
+export function computeBundleDiffScore(
+  profile: BundleScriptProfile,
+  candidate: BundleBrowserVerdict,
+  options: ComputeBundleDiffScoreOptions = {},
+): number {
+  const cp = candidate.profile
+  if (!cp)
+    return 1
+
+  // 1. First-party scripts
+  const pageFp = new Set(profile.firstPartyScripts)
+  const candFp = new Set(cp.firstPartyScripts)
+  let shared = 0
+  let newCount = 0
+  let removedCount = 0
+  let allDiffAreFrameworkChunks = true
+  for (const s of pageFp) {
+    if (candFp.has(s)) {
+      shared++
+    }
+    else {
+      newCount++
+      if (!FRAMEWORK_CHUNK_PATH_RE.test(s))
+        allDiffAreFrameworkChunks = false
+    }
+  }
+  for (const s of candFp) {
+    if (!pageFp.has(s)) {
+      removedCount++
+      if (!FRAMEWORK_CHUNK_PATH_RE.test(s))
+        allDiffAreFrameworkChunks = false
+    }
+  }
+  const union = shared + newCount + removedCount
+  const fpJaccard = union === 0 ? 1 : shared / union
+  const fpNewRatio = newCount / Math.max(1, pageFp.size)
+  let fpScore = union === 0 ? 0 : (0.60 * (1 - fpJaccard) + 0.40 * fpNewRatio)
+  const cleanBp = (candidate.consoleErrors?.length ?? 0) === 0
+    && (candidate.deprecations?.length ?? 0) === 0
+    && (candidate.thirdPartyCookies?.length ?? 0) === 0
+  if (allDiffAreFrameworkChunks && ((shared >= 1 && newCount <= 2) || (shared >= 3 && fpJaccard >= 0.30)))
+    fpScore *= 0.45
+  else if (newCount === 0 && shared >= 1 && cleanBp && (candidate.tbtMs ?? 0) < 100)
+    fpScore *= 0.35
+  fpScore = Math.min(1, Math.max(0, fpScore))
+
+  // 2. Third-party scripts
+  const pageTp = new Set(profile.thirdPartyScripts)
+  const candTp = new Set(cp.thirdPartyScripts)
+  let tpShared = 0
+  let tpNew = 0
+  let tpRemoved = 0
+  for (const s of pageTp) {
+    if (candTp.has(s))
+      tpShared++
+    else
+      tpNew++
+  }
+  for (const s of candTp) {
+    if (!pageTp.has(s))
+      tpRemoved++
+  }
+  const tpUnion = tpShared + tpNew + tpRemoved
+  const tpJaccard = tpUnion === 0 ? 1 : tpShared / tpUnion
+  const tpScore = tpUnion === 0
+    ? 0
+    : Math.min(1, 0.50 * (1 - tpJaccard) + 0.50 * Math.min(1, tpNew * 0.35 + tpRemoved * 0.15))
+
+  // 3. Inline scripts (use max of page-only vs candidate-only bytes to avoid double-counting)
+  const pageInlines = new Set(profile.inlineHashes)
+  const candInlines = new Set(cp.inlineHashes)
+  let inlinesDiffer = false
+  let pageOnlyBytes = 0
+  let candOnlyBytes = 0
+  let hasRiskyInline = false
+  for (const h of pageInlines) {
+    if (!candInlines.has(h)) {
+      inlinesDiffer = true
+      const detail = profile.inlineDetails?.[h]
+      pageOnlyBytes += detail ? detail.bytes : profile.inlineBytes
+      if (detail?.risky)
+        hasRiskyInline = true
+    }
+  }
+  for (const h of candInlines) {
+    if (!pageInlines.has(h)) {
+      inlinesDiffer = true
+      const detail = cp.inlineDetails?.[h]
+      candOnlyBytes += detail ? detail.bytes : cp.inlineBytes
+      if (detail?.risky)
+        hasRiskyInline = true
+    }
+  }
+  const effInlineBytes = Math.max(pageOnlyBytes, candOnlyBytes)
+  const bytesNorm = Math.min(1, effInlineBytes / 16_384)
+  const inlineScore = !inlinesDiffer
+    ? 0
+    : hasRiskyInline
+      ? Math.min(1, 0.55 + 0.45 * bytesNorm)
+      : bytesNorm
+
+  // 4. DOM element ratio
+  const hasDom = options.elementCount !== undefined
+    && options.elementCount > 0
+    && candidate.elementCount > 0
+  const lowTbtSafe = candidate.tbtMs !== null && candidate.tbtMs < 50
+  let domScore = 0
+  let ratio = 1
+  if (hasDom) {
+    ratio = Math.max(
+      options.elementCount! / candidate.elementCount,
+      candidate.elementCount / options.elementCount!,
+    )
+    domScore = Math.max(0, Math.min(1, (Math.log2(ratio) - 0.5) / 3.0))
+    if (lowTbtSafe)
+      domScore *= 0.40
+  }
+
+  // Composite + dominance floors
+  let score = hasDom
+    ? (0.40 * fpScore + 0.25 * tpScore + 0.15 * inlineScore + 0.20 * domScore)
+    : ((0.40 * fpScore + 0.25 * tpScore + 0.15 * inlineScore) / 0.80)
+
+  if (pageFp.size > 0 && candFp.size > 0 && shared === 0)
+    score = Math.max(score, 0.75)
+
+  const extremeDomRatio = options.domRatioThreshold ?? DEFAULT_DOM_RATIO_THRESHOLD
+  if (
+    hasDom
+    && ratio >= extremeDomRatio
+    && !(lowTbtSafe && fpScore <= 0.10 && tpScore === 0 && !hasRiskyInline)
+  ) {
+    score = Math.max(score, 0.55)
+  }
+
+  return Math.min(1, Math.max(0, score))
+}
+
 /**
  * Matches a page's `BundleScriptProfile` against an origin pool of cached Layer 2 verdicts
- * using strict third-party parity, bounded first-party chunk Jaccard overlap, tiny non-risky
- * inline tolerance, and DOM element ratio safety.
+ * using continuous `computeBundleDiffScore` ranking and optional budget fallback.
  */
 export function matchBundleVerdict(
   profile: BundleScriptProfile,
   candidates: BundleBrowserVerdict[],
   options: MatchBundleVerdictOptions = {},
 ): BundleBrowserVerdict | undefined {
-  const threshold = options.domRatioThreshold ?? DEFAULT_DOM_RATIO_THRESHOLD
-  const pageFp = new Set(profile.firstPartyScripts)
-  const pageTp = profile.thirdPartyScripts
-  const pageInlines = new Set(profile.inlineHashes)
-
-  let best: { verdict: BundleBrowserVerdict, jaccard: number, ratio: number } | undefined
+  const threshold = options.scriptDiffThreshold ?? DEFAULT_SCRIPT_DIFF_THRESHOLD
+  let best: { verdict: BundleBrowserVerdict, score: number, ratio: number } | undefined
 
   for (const cand of candidates) {
-    const cp = cand.profile
-    if (!cp)
+    if (!cand.profile && !options.allowBudgetFallback)
       continue
-
-    // 1. 100% third-party parity
-    if (cp.thirdPartyScripts.length !== pageTp.length)
-      continue
-    let tpSame = true
-    for (let i = 0; i < pageTp.length; i++) {
-      if (cp.thirdPartyScripts[i] !== pageTp[i]) {
-        tpSame = false
-        break
-      }
-    }
-    if (!tpSame)
-      continue
-
-    // 2. First-party overlap + bounded additions
-    const candFp = new Set(cp.firstPartyScripts)
-    let shared = 0
-    let newCount = 0
-    let allDiffAreFrameworkChunks = true
-    for (const s of pageFp) {
-      if (candFp.has(s)) {
-        shared++
-      }
-      else {
-        newCount++
-        if (!FRAMEWORK_CHUNK_PATH_RE.test(s))
-          allDiffAreFrameworkChunks = false
-      }
-    }
-    let removedCount = 0
-    for (const s of candFp) {
-      if (!pageFp.has(s)) {
-        removedCount++
-        if (!FRAMEWORK_CHUNK_PATH_RE.test(s))
-          allDiffAreFrameworkChunks = false
-      }
-    }
-
-    const union = shared + newCount + removedCount
-    const exactFp = newCount === 0 && removedCount === 0
-    let jaccard = union === 0 ? 1 : shared / union
-
-    if (!exactFp) {
-      const cleanBp = cand.consoleErrors.length === 0
-        && cand.deprecations.length === 0
-        && cand.thirdPartyCookies.length === 0
-      const strictSubsetOk = newCount === 0
-        && shared >= 1
-        && cleanBp
-        && (cand.tbtMs ?? 0) < 100
-      const smallFrameworkOk = allDiffAreFrameworkChunks
-        && shared >= 1
-        && newCount <= 2
-      const coreFrameworkOk = allDiffAreFrameworkChunks
-        && shared >= 4
-        && jaccard >= 0.35
-        && newCount <= 12
-      const minJaccard = allDiffAreFrameworkChunks ? 0.60 : 0.65
-      const defaultOk = shared >= 2
-        && jaccard >= minJaccard
-        && newCount <= 6
-        && newCount <= 0.35 * Math.max(1, pageFp.size)
-      if (!strictSubsetOk && !smallFrameworkOk && !coreFrameworkOk && !defaultOk)
-        continue
-    }
-
-    // 3. Tiny inline tolerance
-    const candInlines = new Set(cp.inlineHashes)
-    let inlinesDiffer = false
-    let diffBytes = 0
-    let hasRiskyInline = false
-    for (const h of pageInlines) {
-      if (!candInlines.has(h)) {
-        inlinesDiffer = true
-        const detail = profile.inlineDetails?.[h]
-        if (detail) {
-          diffBytes += detail.bytes
-          if (detail.risky)
-            hasRiskyInline = true
-        }
-        else {
-          diffBytes += profile.inlineBytes
-        }
-      }
-    }
-    for (const h of candInlines) {
-      if (!pageInlines.has(h)) {
-        inlinesDiffer = true
-        const detail = cp.inlineDetails?.[h]
-        if (detail) {
-          diffBytes += detail.bytes
-          if (detail.risky)
-            hasRiskyInline = true
-        }
-        else {
-          diffBytes += cp.inlineBytes
-        }
-      }
-    }
-    if (inlinesDiffer && (hasRiskyInline || diffBytes > 4096))
-      continue
-
-    // 4. DOM ratio check (when page elementCount is known)
-    let ratio = 1
-    if (options.elementCount !== undefined) {
-      const pageEls = Math.max(1, options.elementCount)
-      const refEls = Math.max(1, cand.elementCount)
-      ratio = Math.max(pageEls / refEls, refEls / pageEls)
-      const lowTbtSafe = cand.tbtMs !== null && cand.tbtMs < 50
-      if (ratio > threshold && !lowTbtSafe)
-        continue
-    }
-
-    if (inlinesDiffer)
-      jaccard -= 0.0001
-
+    const score = computeBundleDiffScore(profile, cand, {
+      elementCount: options.elementCount,
+      domRatioThreshold: options.domRatioThreshold,
+    })
+    const ratio = options.elementCount !== undefined && options.elementCount > 0 && cand.elementCount > 0
+      ? Math.max(options.elementCount / cand.elementCount, cand.elementCount / options.elementCount)
+      : 1
     if (
       !best
-      || jaccard > best.jaccard
-      || (jaccard === best.jaccard && ratio < best.ratio)
+      || score < best.score
+      || (score === best.score && ratio < best.ratio)
     ) {
-      best = { verdict: cand, jaccard, ratio }
+      best = { verdict: cand, score, ratio }
     }
   }
 
-  return best?.verdict
+  if (!best)
+    return undefined
+  if (options.allowBudgetFallback || best.score <= threshold)
+    return best.verdict
+  return undefined
 }
 
 /**
@@ -1328,12 +1366,20 @@ function setClsAudit(lhr: LighthouseResult, cls: number, note?: string): void {
   }
 }
 
+export interface ApplyBundleVerdictOptions {
+  domRatioThreshold?: number
+  scriptDiffScore?: number
+  budgetFallback?: boolean
+}
+
 export function applyBundleVerdict(
   output: FullAuditOutput,
   verdict: BundleBrowserVerdict,
-  options: { domRatioThreshold?: number } = {},
+  options: ApplyBundleVerdictOptions = {},
 ): FullAuditOutput {
-  const threshold = options.domRatioThreshold ?? DEFAULT_DOM_RATIO_THRESHOLD
+  const threshold = options.budgetFallback
+    ? Number.POSITIVE_INFINITY
+    : (options.domRatioThreshold ?? DEFAULT_DOM_RATIO_THRESHOLD)
   const lhr = output.lhr
   setBinaryAudit(lhr, 'errors-in-console', 'Browser errors were logged to the console', verdict.consoleErrors.length === 0, verdict.consoleErrors.slice(0, 3).join('; '))
   setBinaryAudit(lhr, 'deprecations', 'Avoids deprecated APIs', verdict.deprecations.length === 0, verdict.deprecations.slice(0, 3).join('; '))
@@ -1346,12 +1392,13 @@ export function applyBundleVerdict(
   const refEls = Math.max(1, verdict.elementCount)
   const ratio = Math.max(pageEls / refEls, refEls / pageEls)
   const lowTbtSafe = verdict.tbtMs !== null && verdict.tbtMs < 50
+  const reason = options.budgetFallback ? 'origin budget fallback' : 'matching JS fingerprint'
   if (verdict.tbtMs !== null && (ratio <= threshold || lowTbtSafe)) {
-    setTbtAudit(lhr, verdict.tbtMs, verdict.formFactor === 'desktop', `Inherited from ${verdict.sourceUrl} (matching JS fingerprint)`)
+    setTbtAudit(lhr, verdict.tbtMs, verdict.formFactor === 'desktop', `Inherited from ${verdict.sourceUrl} (${reason})`)
   }
   const hasClsAlready = lhr.audits['cumulative-layout-shift']?.score !== null && lhr.audits['cumulative-layout-shift']?.score !== undefined
   if (!hasClsAlready && verdict.cls !== null && verdict.cls !== undefined && (ratio <= threshold || verdict.cls <= 0.05)) {
-    setClsAudit(lhr, verdict.cls, `Inherited from ${verdict.sourceUrl} (matching JS fingerprint)`)
+    setClsAudit(lhr, verdict.cls, `Inherited from ${verdict.sourceUrl} (${reason})`)
   }
 
   recomputeCategoryScores(lhr)
@@ -1360,6 +1407,8 @@ export function applyBundleVerdict(
     layer: 'hybrid-deduped',
     jsFingerprint: verdict.jsFingerprint,
     inheritedFrom: verdict.sourceUrl,
+    ...(options.scriptDiffScore !== undefined ? { scriptDiffScore: Math.round(options.scriptDiffScore * 10_000) / 10_000 } : {}),
+    ...(options.budgetFallback ? { budgetFallback: true } : {}),
   }
   return output
 }
@@ -2490,6 +2539,8 @@ export function createBrowserLayer(
   let connPromise: Promise<ConnectedBrowser> | undefined
   const pendingDisposals = new Set<Promise<void>>()
   const domRatioThreshold = browserOptions.domRatioThreshold ?? DEFAULT_DOM_RATIO_THRESHOLD
+  const scriptDiffThreshold = browserOptions.scriptDiffThreshold ?? DEFAULT_SCRIPT_DIFF_THRESHOLD
+  const maxBrowserRunsPerOrigin = browserOptions.maxBrowserRunsPerOrigin ?? DEFAULT_MAX_BROWSER_RUNS_PER_ORIGIN
   const maxCachedBodyBytes = browserOptions.maxCachedBodyBytes ?? DEFAULT_MAX_CACHED_BODY_BYTES
 
   function getConnection(): Promise<ConnectedBrowser> {
@@ -2500,11 +2551,16 @@ export function createBrowserLayer(
 
   return {
     domRatioThreshold,
+    scriptDiffThreshold,
+    maxBrowserRunsPerOrigin,
     maxCachedBodyBytes,
     fingerprint: computeJsFingerprint,
     extractProfile: extractBundleProfile,
+    scoreVerdict(profile, candidate, opts) {
+      return computeBundleDiffScore(profile, candidate, { domRatioThreshold, ...opts })
+    },
     matchVerdict(profile, candidates, opts) {
-      return matchBundleVerdict(profile, candidates, { domRatioThreshold, ...opts })
+      return matchBundleVerdict(profile, candidates, { domRatioThreshold, scriptDiffThreshold, ...opts })
     },
     async run(ctx: BrowserGapRunContext): Promise<FullAuditOutput> {
       const conn = await getConnection()
@@ -2531,8 +2587,8 @@ export function createBrowserLayer(
         onDocument: ctx.onDocument,
       })
     },
-    applyVerdict(output: FullAuditOutput, verdict: BundleBrowserVerdict): FullAuditOutput {
-      return applyBundleVerdict(output, verdict, { domRatioThreshold })
+    applyVerdict(output: FullAuditOutput, verdict: BundleBrowserVerdict, opts): FullAuditOutput {
+      return applyBundleVerdict(output, verdict, { domRatioThreshold, ...opts })
     },
     async close(): Promise<void> {
       if (pendingDisposals.size > 0)

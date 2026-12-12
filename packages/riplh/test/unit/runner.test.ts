@@ -1,7 +1,7 @@
-import type { AuditInput } from '../../src/types.js'
+import type { AuditInput, BrowserLayerAdapter, BundleBrowserVerdict, FullAuditOutput } from '../../src/types.js'
 import { describe, expect, it } from 'vitest'
 import { readCachePolicy } from '../../src/cache-policy.js'
-import { createEngineApi } from '../../src/runner.js'
+import { createEngineApi, createMemoryCache } from '../../src/runner.js'
 
 function captureAudits(stylesheetUrls: string[]) {
   const inputs: AuditInput[] = []
@@ -227,5 +227,119 @@ describe('prefetch, site-file pass-through, and network hygiene', () => {
 
     expect(fontFetches).toBe(1)
     expect(inputs[1]?.resources?.[0]?.cacheControl).toBe('private, max-age=86400')
+  })
+})
+
+describe('origin verdict pool cap and browser budget recovery', () => {
+  it('retains up to 24 origin verdicts before evicting the oldest entry', () => {
+    const cache = createMemoryCache()
+    const originKey = 'mobile:https://pool.test'
+    for (let i = 1; i <= 25; i++) {
+      const verdict: BundleBrowserVerdict = {
+        jsFingerprint: `fp-${i}`,
+        sourceUrl: `https://pool.test/p-${i}`,
+        elementCount: 100,
+        formFactor: 'mobile',
+        deprecations: [],
+        thirdPartyCookies: [],
+        consoleErrors: [],
+        inspectorIssues: [],
+        geoOnStart: false,
+        notifOnStart: false,
+        tbtMs: 20,
+      }
+      cache.addOriginVerdict?.(originKey, verdict)
+      const list = cache.getOriginVerdicts?.(originKey) as BundleBrowserVerdict[]
+      expect(list).toHaveLength(Math.min(i, 24))
+    }
+    const finalList = cache.getOriginVerdicts?.(originKey) as BundleBrowserVerdict[]
+    expect(finalList).toHaveLength(24)
+    expect(finalList[0]?.jsFingerprint).toBe('fp-2')
+    expect(finalList[23]?.jsFingerprint).toBe('fp-25')
+  })
+
+  it('decrements origin browser budget when a Layer 2 run fails before producing a verdict', async () => {
+    const origin = 'https://budget-recover.test'
+    const api = createEngineApi({
+      auditJson: () => JSON.stringify({
+        lhr: { timing: {}, audits: {}, categories: {}, finalUrl: `${origin}/p2` },
+        stats: { elementCount: 100 },
+        needsBrowser: { emptySpaShell: false },
+      }),
+      auditHtml: () => '',
+      analyzeAssetJson: json => json,
+      extractPageSnapshotJson: () => '',
+      extractSubresourceManifestJson: () => JSON.stringify({ stylesheetUrls: [], scriptUrls: [], imageUrls: [], preloadUrls: [] }),
+      finalizePageAuditJson: () => '',
+    })
+
+    let runs = 0
+    const browser: BrowserLayerAdapter = {
+      fingerprint: url => `fp:${url}`,
+      extractProfile: url => ({
+        firstPartyScripts: [`${url}.js`],
+        thirdPartyScripts: [],
+        inlineHashes: [],
+        inlineBytes: 0,
+      }),
+      matchVerdict: (_profile, candidates, opts) => opts?.allowBudgetFallback ? candidates[0] : undefined,
+      async run(ctx) {
+        runs++
+        if (runs === 1)
+          throw new Error('transient cdp failure')
+        const verdict: BundleBrowserVerdict = {
+          jsFingerprint: `fp:${ctx.url}`,
+          sourceUrl: ctx.url,
+          elementCount: 100,
+          formFactor: 'mobile',
+          deprecations: [],
+          thirdPartyCookies: [],
+          consoleErrors: [],
+          inspectorIssues: [],
+          geoOnStart: false,
+          notifOnStart: false,
+          tbtMs: 10,
+        }
+        await ctx.cache.setBundleVerdict?.(`mobile:fp:${ctx.url}`, verdict)
+        await ctx.cache.addOriginVerdict?.(`mobile:${origin}`, verdict)
+        return {
+          lhr: { timing: {}, audits: {}, categories: {}, finalUrl: ctx.url },
+          stats: { elementCount: 100 },
+          needsBrowser: { emptySpaShell: false },
+          layer: 'browser',
+          browserProvenance: { layer: 'browser', jsFingerprint: `fp:${ctx.url}` },
+        } as unknown as FullAuditOutput
+      },
+      applyVerdict(output, verdict, opts) {
+        output.layer = 'hybrid-deduped'
+        output.browserProvenance = {
+          layer: 'hybrid-deduped',
+          jsFingerprint: verdict.jsFingerprint,
+          inheritedFrom: verdict.sourceUrl,
+          ...(opts?.budgetFallback ? { budgetFallback: true } : {}),
+        }
+        return output
+      },
+      close: async () => {},
+    }
+
+    const html = '<!doctype html><html><body><main><h1>Hello</h1><p>This is a full SSR page with plenty of visible text so emptySpaHint does not trigger during the test run.</p><p>More editorial copy to keep visible length well above threshold.</p></main></body></html>'
+    const auditor = api.createAuditor({
+      browser,
+      layer: 'auto',
+      maxBrowserRunsPerOrigin: 1,
+      fetch: async () => new Response(html, { headers: { 'content-type': 'text/html' } }),
+    })
+
+    // First run throws -> budget slot must be released back to 0
+    await expect(auditor.auditUrl(`${origin}/p1`)).rejects.toThrow('transient cdp failure')
+    // Second run succeeds and uses the 1 allowed budget slot
+    const r2 = await auditor.auditUrl(`${origin}/p2`)
+    expect(r2.layer).toBe('browser')
+    // Third run with a different bundle hits the 1-run budget and falls back cleanly
+    const r3 = await auditor.auditUrl(`${origin}/p3`)
+    expect(r3.layer).toBe('hybrid-deduped')
+    expect(r3.browserProvenance?.budgetFallback).toBe(true)
+    expect(runs).toBe(2)
   })
 })
