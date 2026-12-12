@@ -216,6 +216,20 @@ function makeDoc(title: string, scripts: string[], extraBody = '<p>This server-r
 }
 
 describe('computeJsFingerprint', () => {
+  it('preserves stored fingerprint keys for non-ASCII scripts and external URLs', () => {
+    const url = 'https://shop.example:8443/p'
+    const manifest = {
+      scriptUrls: ['https://shop.example:8443/app.js?ver=3', 'https://cdn.test/global.js'],
+      stylesheetUrls: [],
+      imageUrls: [],
+      preloadUrls: [],
+    }
+    const html = '<script>const 𝒯 = location.href</script>'
+    expect(extractBundleProfile(url, html, manifest).inlineHashes).toEqual(['b105070b39557b21'])
+    expect(computeJsFingerprint(url, html, manifest)).toBe('b74549bb8e249784')
+    expect(computeJsFingerprint(url, '<main></main>', manifest)).toBe('62917b577c089f91')
+  })
+
   it('matches identical external scripts + modulepreloads and ignores hydration state scripts', () => {
     const a = `${makeDoc('Page A', ['/assets/app.js'])}<script id="__NUXT_DATA__" type="application/json">{"page":"a"}</script><script>window.__NUXT__={a:1}</script>`
     const b = `${makeDoc('Page B', ['/assets/app.js'])}<script id="__NUXT_DATA__" type="application/json">{"page":"b"}</script><script>window.__NUXT__={b:2}</script>`

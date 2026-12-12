@@ -433,7 +433,7 @@ export interface BrowserLayerAdapter {
   readonly scriptDiffThreshold?: number
   readonly maxBrowserRunsPerOrigin?: number
   readonly maxCachedBodyBytes?: number
-  fingerprint: (url: string, html: string, manifest: SubresourceManifest) => string
+  fingerprint: (url: string, html: string, manifest: SubresourceManifest, profile?: BundleScriptProfile) => string
   extractProfile?: (url: string, html: string, manifest: SubresourceManifest) => BundleScriptProfile
   scoreVerdict?: (
     profile: BundleScriptProfile,
