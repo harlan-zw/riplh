@@ -869,6 +869,7 @@ name = "riplh"
 version = "0.2.5"
 dependencies = [
  "cssparser",
+ "memchr",
  "oxc_allocator",
  "oxc_ast",
  "oxc_parser",
