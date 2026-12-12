@@ -29,6 +29,10 @@ const stylesheetCacheHeaders = ['cache-control', 'date', 'age', 'expires', 'etag
 const MAX_TEXT_SUBRESOURCE_BYTES = 1_048_576
 const MAX_SITE_FILE_BYTES = 65_536
 const MAX_IMAGE_PROBE_BYTES = 8_192
+const MAX_ORIGIN_VERDICTS = 24
+const DEFAULT_DOM_RATIO_THRESHOLD = 5.0
+const DEFAULT_SCRIPT_DIFF_THRESHOLD = 0.35
+const DEFAULT_MAX_BROWSER_RUNS_PER_ORIGIN = 4
 const textDecoder = new TextDecoder('utf-8', { fatal: false })
 
 function estimateTransferBytes(
@@ -96,7 +100,7 @@ export function createMemoryCache(): SiteAssetCache {
         list.push(verdict)
       }
       else {
-        if (list.length >= 12)
+        if (list.length >= MAX_ORIGIN_VERDICTS)
           list.shift()
         list.push(verdict)
       }
@@ -263,9 +267,10 @@ export function createEngineApi(bindings: EngineBindings & {
     const failedUrls = new Set<string>()
     const sessionStylesheetFetchedAt = new Map<string, number>()
     const sessionPrivateStylesheets = new Map<string, { entry: CachedStylesheetEntry, fetchedAt: number }>()
-    const pendingVerdicts = new Map<string, Promise<BundleBrowserVerdict | undefined>>()
-    const pendingOriginRuns = new Map<string, Array<{ profile?: BundleScriptProfile, promise: Promise<BundleBrowserVerdict | undefined> }>>()
+    const pendingVerdicts = new Map<string, Array<{ elementCount?: number, promise: Promise<BundleBrowserVerdict | undefined> }>>()
+    const pendingOriginRuns = new Map<string, Array<{ profile?: BundleScriptProfile, elementCount?: number, promise: Promise<BundleBrowserVerdict | undefined> }>>()
     const localOriginVerdicts = new Map<string, BundleBrowserVerdict[]>()
+    const originBrowserRuns = new Map<string, number>()
 
     async function close(): Promise<void> {
       await config.browser?.close()
@@ -289,20 +294,32 @@ export function createEngineApi(bindings: EngineBindings & {
         list.push(verdict)
       }
       else {
-        if (list.length >= 12)
+        if (list.length >= MAX_ORIGIN_VERDICTS)
           list.shift()
         list.push(verdict)
       }
       localOriginVerdicts.set(originKey, list)
     }
 
+    function incrementOriginBrowserRuns(originKey: string): void {
+      originBrowserRuns.set(originKey, (originBrowserRuns.get(originKey) ?? 0) + 1)
+    }
+
+    function decrementOriginBrowserRuns(originKey: string): void {
+      const next = (originBrowserRuns.get(originKey) ?? 1) - 1
+      if (next <= 0)
+        originBrowserRuns.delete(originKey)
+      else
+        originBrowserRuns.set(originKey, next)
+    }
+
     function isVerdictDomSafe(verdict: BundleBrowserVerdict, elementCount: number): boolean {
-      const threshold = config.browser?.domRatioThreshold ?? 4.0
+      const threshold = config.browser?.domRatioThreshold ?? DEFAULT_DOM_RATIO_THRESHOLD
       const pageEls = Math.max(1, elementCount)
       const refEls = Math.max(1, verdict.elementCount)
       const ratio = Math.max(pageEls / refEls, refEls / pageEls)
       const lowTbtSafe = verdict.tbtMs !== null && verdict.tbtMs < 50
-      return ratio <= threshold || lowTbtSafe
+      return ratio < threshold || lowTbtSafe
     }
 
     async function findCachedVerdict(
@@ -310,16 +327,30 @@ export function createEngineApi(bindings: EngineBindings & {
       originKey: string,
       profile: BundleScriptProfile | undefined,
       elementCount?: number,
+      scriptDiffThreshold = DEFAULT_SCRIPT_DIFF_THRESHOLD,
     ): Promise<BundleBrowserVerdict | undefined> {
       const exact = await cache.getBundleVerdict?.(verdictKey)
-      if (exact && (elementCount === undefined || isVerdictDomSafe(exact, elementCount)))
-        return exact
+      if (exact) {
+        if (elementCount === undefined)
+          return exact
+        if (isVerdictDomSafe(exact, elementCount)) {
+          if (!profile || !exact.profile || !config.browser?.scoreVerdict)
+            return exact
+          const exactScore = config.browser.scoreVerdict(profile, exact, {
+            elementCount,
+            domRatioThreshold: config.browser.domRatioThreshold,
+          })
+          if (exactScore <= scriptDiffThreshold)
+            return exact
+        }
+      }
       if (profile && config.browser?.matchVerdict) {
         const pool = await getOriginPool(originKey)
         if (pool.length > 0) {
           const matched = config.browser.matchVerdict(profile, pool, {
             elementCount,
-            domRatioThreshold: config.browser.domRatioThreshold ?? 4.0,
+            domRatioThreshold: config.browser.domRatioThreshold,
+            scriptDiffThreshold,
           })
           if (matched) {
             // LRU touch: keep frequently reused anchor verdicts from being evicted.
@@ -339,19 +370,33 @@ export function createEngineApi(bindings: EngineBindings & {
       verdictKey: string,
       originKey: string,
       profile: BundleScriptProfile | undefined,
+      elementCount?: number,
+      scriptDiffThreshold = DEFAULT_SCRIPT_DIFF_THRESHOLD,
     ): Promise<BundleBrowserVerdict | undefined> | undefined {
-      const exactPending = pendingVerdicts.get(verdictKey)
-      if (exactPending)
-        return exactPending
+      const exactList = pendingVerdicts.get(verdictKey)
+      if (exactList && exactList.length > 0) {
+        if (elementCount === undefined)
+          return exactList[0]?.promise
+        const domThreshold = config.browser?.domRatioThreshold ?? DEFAULT_DOM_RATIO_THRESHOLD
+        const pageEls = Math.max(1, elementCount)
+        const compatible = exactList.find((entry) => {
+          if (entry.elementCount === undefined)
+            return true
+          const refEls = Math.max(1, entry.elementCount)
+          return Math.max(pageEls / refEls, refEls / pageEls) < domThreshold
+        })
+        if (compatible)
+          return compatible.promise
+      }
       if (profile && config.browser?.matchVerdict) {
         const runs = pendingOriginRuns.get(originKey)
         if (runs && runs.length > 0) {
-          const profiledRuns = runs.filter((r): r is { profile: BundleScriptProfile, promise: Promise<BundleBrowserVerdict | undefined> } => Boolean(r.profile))
+          const profiledRuns = runs.filter((r): r is { profile: BundleScriptProfile, elementCount?: number, promise: Promise<BundleBrowserVerdict | undefined> } => Boolean(r.profile))
           if (profiledRuns.length > 0) {
             const candidates: BundleBrowserVerdict[] = profiledRuns.map((r, idx) => ({
               jsFingerprint: `pending:${idx}`,
               sourceUrl: '',
-              elementCount: 1,
+              elementCount: r.elementCount ?? (elementCount ?? 1),
               formFactor: originKey.startsWith('desktop:') ? 'desktop' : 'mobile',
               deprecations: [],
               thirdPartyCookies: [],
@@ -362,7 +407,11 @@ export function createEngineApi(bindings: EngineBindings & {
               tbtMs: null,
               profile: r.profile,
             }))
-            const matched = config.browser.matchVerdict(profile, candidates)
+            const matched = config.browser.matchVerdict(profile, candidates, {
+              elementCount,
+              domRatioThreshold: config.browser.domRatioThreshold,
+              scriptDiffThreshold,
+            })
             if (matched) {
               const idx = Number(matched.jsFingerprint.slice('pending:'.length))
               return profiledRuns[idx]?.promise
@@ -374,6 +423,45 @@ export function createEngineApi(bindings: EngineBindings & {
         }
       }
       return undefined
+    }
+
+    function findBestPendingOriginRun(
+      originKey: string,
+      profile: BundleScriptProfile | undefined,
+      elementCount?: number,
+    ): Promise<BundleBrowserVerdict | undefined> | undefined {
+      const runs = pendingOriginRuns.get(originKey)
+      if (!runs || runs.length === 0)
+        return undefined
+      if (profile && config.browser?.matchVerdict) {
+        const profiledRuns = runs.filter((r): r is { profile: BundleScriptProfile, elementCount?: number, promise: Promise<BundleBrowserVerdict | undefined> } => Boolean(r.profile))
+        if (profiledRuns.length > 0) {
+          const candidates: BundleBrowserVerdict[] = profiledRuns.map((r, idx) => ({
+            jsFingerprint: `pending:${idx}`,
+            sourceUrl: '',
+            elementCount: r.elementCount ?? (elementCount ?? 1),
+            formFactor: originKey.startsWith('desktop:') ? 'desktop' : 'mobile',
+            deprecations: [],
+            thirdPartyCookies: [],
+            consoleErrors: [],
+            inspectorIssues: [],
+            geoOnStart: false,
+            notifOnStart: false,
+            tbtMs: null,
+            profile: r.profile,
+          }))
+          const matched = config.browser.matchVerdict(profile, candidates, {
+            elementCount,
+            domRatioThreshold: config.browser.domRatioThreshold,
+            allowBudgetFallback: true,
+          })
+          if (matched) {
+            const idx = Number(matched.jsFingerprint.slice('pending:'.length))
+            return profiledRuns[idx]?.promise
+          }
+        }
+      }
+      return runs[0]?.promise
     }
 
     async function cacheTextHttpResponse(
@@ -720,6 +808,14 @@ export function createEngineApi(bindings: EngineBindings & {
         throw new Error('layer \'browser\' requires a browser adapter in createAuditor({ browser }).')
 
       const formFactor = mergedOptions.formFactor === 'desktop' ? 'desktop' : 'mobile'
+      const effectiveScriptDiffThreshold = overrides.scriptDiffThreshold
+        ?? config.scriptDiffThreshold
+        ?? config.browser?.scriptDiffThreshold
+        ?? DEFAULT_SCRIPT_DIFF_THRESHOLD
+      const effectiveMaxBrowserRunsPerOrigin = overrides.maxBrowserRunsPerOrigin
+        ?? config.maxBrowserRunsPerOrigin
+        ?? config.browser?.maxBrowserRunsPerOrigin
+        ?? DEFAULT_MAX_BROWSER_RUNS_PER_ORIGIN
 
       const resolveSiteFile = async (reqOrigin: string, path: string): Promise<FetchedResource> => {
         if (path === '/robots.txt' && overrides.robotsTxt !== undefined) {
@@ -770,26 +866,58 @@ export function createEngineApi(bindings: EngineBindings & {
         return out
       }
 
+      async function runLayer2Counted(
+        originKey: string | undefined,
+        resolvedCrux?: CruxFieldData | null,
+        staticJsFingerprint?: string,
+        staticProfile?: BundleScriptProfile,
+      ): Promise<FullAuditOutput> {
+        if (originKey)
+          incrementOriginBrowserRuns(originKey)
+        try {
+          const out = await runLayer2(resolvedCrux, staticJsFingerprint, staticProfile)
+          if (out.lhr?.finalUrl) {
+            try {
+              const finalOriginKey = `${formFactor}:${new URL(out.lhr.finalUrl).origin}`
+              if (finalOriginKey && finalOriginKey !== originKey)
+                incrementOriginBrowserRuns(finalOriginKey)
+            }
+            catch {}
+          }
+          return out
+        }
+        catch (err) {
+          if (originKey)
+            decrementOriginBrowserRuns(originKey)
+          throw err
+        }
+      }
+
       async function runLayer2Tracked(
         verdictKey: string | undefined,
         originKey: string | undefined,
         resolvedCrux?: CruxFieldData | null,
         staticJsFingerprint?: string,
         staticProfile?: BundleScriptProfile,
+        elementCount?: number,
       ): Promise<FullAuditOutput> {
         let resolvePending!: (v: BundleBrowserVerdict | undefined) => void
         const verdictPromise = new Promise<BundleBrowserVerdict | undefined>((r) => {
           resolvePending = r
         })
-        let registeredExact = false
-        let originEntry: { profile?: BundleScriptProfile, promise: Promise<BundleBrowserVerdict | undefined> } | undefined
+        let exactEntry: { elementCount?: number, promise: Promise<BundleBrowserVerdict | undefined> } | undefined
+        let originEntry: { profile?: BundleScriptProfile, elementCount?: number, promise: Promise<BundleBrowserVerdict | undefined> } | undefined
 
-        if (verdictKey && !pendingVerdicts.has(verdictKey)) {
-          pendingVerdicts.set(verdictKey, verdictPromise)
-          registeredExact = true
+        if (originKey)
+          incrementOriginBrowserRuns(originKey)
+        if (verdictKey) {
+          exactEntry = { elementCount, promise: verdictPromise }
+          const list = pendingVerdicts.get(verdictKey) ?? []
+          list.push(exactEntry)
+          pendingVerdicts.set(verdictKey, list)
         }
         if (originKey) {
-          originEntry = { profile: staticProfile, promise: verdictPromise }
+          originEntry = { profile: staticProfile, elementCount, promise: verdictPromise }
           const list = pendingOriginRuns.get(originKey) ?? []
           list.push(originEntry)
           pendingOriginRuns.set(originKey, list)
@@ -804,16 +932,18 @@ export function createEngineApi(bindings: EngineBindings & {
             const formFactorPrefix = verdictKey ? verdictKey.split(':', 1)[0] : formFactor
             resolvedVerdict = await cache.getBundleVerdict?.(`${formFactorPrefix}:${out.browserProvenance.jsFingerprint}`)
           }
+          let finalOriginKey = originKey
+          if (out.lhr?.finalUrl) {
+            try {
+              finalOriginKey = `${formFactor}:${new URL(out.lhr.finalUrl).origin}`
+            }
+            catch {}
+          }
+          if (finalOriginKey && finalOriginKey !== originKey)
+            incrementOriginBrowserRuns(finalOriginKey)
           if (resolvedVerdict) {
             if (!resolvedVerdict.profile && staticProfile)
               resolvedVerdict = { ...resolvedVerdict, profile: staticProfile }
-            let finalOriginKey = originKey
-            if (out.lhr?.finalUrl) {
-              try {
-                finalOriginKey = `${formFactor}:${new URL(out.lhr.finalUrl).origin}`
-              }
-              catch {}
-            }
             if (finalOriginKey)
               recordLocalOriginVerdict(finalOriginKey, resolvedVerdict)
             if (originKey && originKey !== finalOriginKey)
@@ -821,9 +951,22 @@ export function createEngineApi(bindings: EngineBindings & {
           }
           return out
         }
+        catch (err) {
+          if (originKey)
+            decrementOriginBrowserRuns(originKey)
+          throw err
+        }
         finally {
-          if (registeredExact && verdictKey && pendingVerdicts.get(verdictKey) === verdictPromise)
-            pendingVerdicts.delete(verdictKey)
+          if (verdictKey && exactEntry) {
+            const list = pendingVerdicts.get(verdictKey)
+            if (list) {
+              const idx = list.indexOf(exactEntry)
+              if (idx >= 0)
+                list.splice(idx, 1)
+              if (list.length === 0)
+                pendingVerdicts.delete(verdictKey)
+            }
+          }
           if (originKey && originEntry) {
             const list = pendingOriginRuns.get(originKey)
             if (list) {
@@ -851,8 +994,13 @@ export function createEngineApi(bindings: EngineBindings & {
         catch {}
         if (requestedOriginKey) {
           const existingPool = await getOriginPool(requestedOriginKey)
-          if (existingPool.length === 0 && !pendingOriginRuns.has(requestedOriginKey))
+          if (
+            existingPool.length === 0
+            && !pendingOriginRuns.has(requestedOriginKey)
+            && (originBrowserRuns.get(requestedOriginKey) ?? 0) < effectiveMaxBrowserRunsPerOrigin
+          ) {
             return runLayer2Tracked(undefined, requestedOriginKey, undefined, undefined, undefined)
+          }
         }
       }
 
@@ -948,15 +1096,23 @@ export function createEngineApi(bindings: EngineBindings & {
         originKey = `${formFactor}:${origin}`
 
         if (isEmptySpaHint(html, manifest))
-          return runLayer2(undefined, jsFingerprint, profile)
+          return runLayer2Counted(originKey, undefined, jsFingerprint, profile)
 
-        const cachedPreCheck = await findCachedVerdict(verdictKey, originKey, profile)
+        const cachedPreCheck = await findCachedVerdict(verdictKey, originKey, profile, undefined, effectiveScriptDiffThreshold)
         if (!cachedPreCheck) {
           // Check pending runs synchronously after cache lookup with no intervening await
           // so concurrent pages coalesce onto the first page's Layer 2 run.
-          pendingVerdictPromise = findPendingVerdict(verdictKey, originKey, profile)
-          if (!pendingVerdictPromise)
-            return runLayer2Tracked(verdictKey, originKey, undefined, jsFingerprint, profile)
+          pendingVerdictPromise = findPendingVerdict(verdictKey, originKey, profile, undefined, effectiveScriptDiffThreshold)
+          if (!pendingVerdictPromise) {
+            if ((originBrowserRuns.get(originKey) ?? 0) >= effectiveMaxBrowserRunsPerOrigin) {
+              // Origin browser budget reached: stay on Layer 1 and await any in-flight origin run
+              // in parallel so post-L1 can apply the nearest cached verdict without launching Chrome.
+              pendingVerdictPromise = findBestPendingOriginRun(originKey, profile)
+            }
+            else {
+              return runLayer2Tracked(verdictKey, originKey, undefined, jsFingerprint, profile)
+            }
+          }
         }
       }
 
@@ -1062,29 +1218,111 @@ export function createEngineApi(bindings: EngineBindings & {
         const vKey = verdictKey ?? `${formFactor}:${fp}`
         const oKey = originKey ?? `${formFactor}:${origin}`
 
-        if (!mustRunBrowser) {
-          let verdict = await findCachedVerdict(vKey, oKey, prof, out.stats.elementCount)
-          if (!verdict && awaitedPendingVerdict && isVerdictDomSafe(awaitedPendingVerdict, out.stats.elementCount)) {
-            if (awaitedPendingVerdict.jsFingerprint === fp) {
-              verdict = awaitedPendingVerdict
-            }
-            else if (prof && config.browser.matchVerdict) {
-              verdict = config.browser.matchVerdict(prof, [awaitedPendingVerdict], {
+        const applyMatchedVerdict = (verdict: BundleBrowserVerdict, budgetFallback: boolean): FullAuditOutput => {
+          const score = prof && config.browser?.scoreVerdict
+            ? config.browser.scoreVerdict(prof, verdict, {
                 elementCount: out.stats.elementCount,
-                domRatioThreshold: config.browser.domRatioThreshold ?? 4.0,
+                domRatioThreshold: config.browser.domRatioThreshold,
               })
+            : (verdict.jsFingerprint === fp ? 0 : undefined)
+          const roundedScore = score !== undefined ? Math.round(score * 10_000) / 10_000 : undefined
+          config.browser!.applyVerdict(out, verdict, {
+            ...(budgetFallback ? { domRatioThreshold: Number.POSITIVE_INFINITY, budgetFallback: true } : {}),
+            ...(roundedScore !== undefined ? { scriptDiffScore: roundedScore } : {}),
+          })
+          if (out.browserProvenance) {
+            if (roundedScore !== undefined && out.browserProvenance.scriptDiffScore === undefined)
+              out.browserProvenance.scriptDiffScore = roundedScore
+            if (budgetFallback && !out.browserProvenance.budgetFallback)
+              out.browserProvenance.budgetFallback = true
+          }
+          out.lhr.timing.total = Math.round((performance.now() - t0) * 100) / 100
+          overrides.onDocument?.(html, finalUrl)
+          return out
+        }
+
+        const matchAwaitedVerdict = (awaited: BundleBrowserVerdict | undefined): BundleBrowserVerdict | undefined => {
+          if (!awaited)
+            return undefined
+          if (awaited.jsFingerprint === fp && isVerdictDomSafe(awaited, out.stats.elementCount)) {
+            if (!prof || !awaited.profile || !config.browser?.scoreVerdict)
+              return awaited
+            const score = config.browser.scoreVerdict(prof, awaited, {
+              elementCount: out.stats.elementCount,
+              domRatioThreshold: config.browser.domRatioThreshold,
+            })
+            if (score <= effectiveScriptDiffThreshold)
+              return awaited
+          }
+          if (prof && config.browser?.matchVerdict) {
+            return config.browser.matchVerdict(prof, [awaited], {
+              elementCount: out.stats.elementCount,
+              domRatioThreshold: config.browser.domRatioThreshold,
+              scriptDiffThreshold: effectiveScriptDiffThreshold,
+            })
+          }
+          return undefined
+        }
+
+        if (mustRunBrowser)
+          return runLayer2Counted(oKey, cruxResolved ?? null, fp, prof)
+
+        let verdict = await findCachedVerdict(vKey, oKey, prof, out.stats.elementCount, effectiveScriptDiffThreshold)
+          ?? matchAwaitedVerdict(awaitedPendingVerdict)
+        if (verdict)
+          return applyMatchedVerdict(verdict, false)
+
+        // Post-L1 concurrency coalescing: before launching a duplicate Layer 2 run for a page
+        // whose newly measured elementCount missed the anchor verdict, coalesce onto any matching
+        // in-flight Layer 2 run with compatible DOM size.
+        const postL1Pending = findPendingVerdict(vKey, oKey, prof, out.stats.elementCount, effectiveScriptDiffThreshold)
+        if (postL1Pending) {
+          const awaitedPostL1 = await raceSignal(postL1Pending.catch(() => undefined), signal)
+          verdict = await findCachedVerdict(vKey, oKey, prof, out.stats.elementCount, effectiveScriptDiffThreshold)
+            ?? matchAwaitedVerdict(awaitedPostL1)
+          if (verdict)
+            return applyMatchedVerdict(verdict, false)
+        }
+
+        // Per-origin Layer 2 browser budget: once exhausted, await any in-flight origin run
+        // and fall back to the nearest cached verdict in the origin pool without launching Chrome.
+        if ((originBrowserRuns.get(oKey) ?? 0) >= effectiveMaxBrowserRunsPerOrigin) {
+          const bestPending = findBestPendingOriginRun(oKey, prof, out.stats.elementCount)
+          if (bestPending)
+            await raceSignal(bestPending.catch(() => undefined), signal)
+          verdict = await findCachedVerdict(vKey, oKey, prof, out.stats.elementCount, effectiveScriptDiffThreshold)
+          if (verdict)
+            return applyMatchedVerdict(verdict, false)
+
+          let pool = await getOriginPool(oKey)
+          if (pool.length === 0) {
+            const remaining = pendingOriginRuns.get(oKey)
+            if (remaining && remaining.length > 0) {
+              await raceSignal(Promise.allSettled(remaining.map(r => r.promise)), signal)
+              pool = await getOriginPool(oKey)
             }
           }
-          if (verdict) {
-            config.browser.applyVerdict(out, verdict)
+          if (pool.length > 0) {
+            const fallback = prof && config.browser.matchVerdict
+              ? (config.browser.matchVerdict(prof, pool, {
+                  elementCount: out.stats.elementCount,
+                  domRatioThreshold: config.browser.domRatioThreshold,
+                  scriptDiffThreshold: effectiveScriptDiffThreshold,
+                  allowBudgetFallback: true,
+                }) ?? pool[0]!)
+              : pool[0]!
+            return applyMatchedVerdict(fallback, true)
+          }
+          if ((originBrowserRuns.get(oKey) ?? 0) >= effectiveMaxBrowserRunsPerOrigin) {
+            out.layer = 'static'
+            out.browserProvenance = { layer: 'static' }
             out.lhr.timing.total = Math.round((performance.now() - t0) * 100) / 100
             overrides.onDocument?.(html, finalUrl)
             return out
           }
         }
-        return mustRunBrowser
-          ? runLayer2(cruxResolved ?? null, fp, prof)
-          : runLayer2Tracked(vKey, oKey, cruxResolved ?? null, fp, prof)
+
+        return runLayer2Tracked(vKey, oKey, cruxResolved ?? null, fp, prof, out.stats.elementCount)
       }
 
       out.layer = 'static'

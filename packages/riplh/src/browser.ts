@@ -1,5 +1,6 @@
 export {
   applyBundleVerdict,
+  computeBundleDiffScore,
   computeJsFingerprint,
   connectBrowserTarget,
   createBrowserLayer,
@@ -11,7 +12,9 @@ export {
   runBrowserGapAudit,
 } from './browser-layer.js'
 export type {
+  ApplyBundleVerdictOptions,
   BrowserGapRunParams,
+  ComputeBundleDiffScoreOptions,
   ConnectedBrowser,
   MatchBundleVerdictOptions,
 } from './browser-layer.js'
