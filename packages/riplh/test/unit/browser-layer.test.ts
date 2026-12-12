@@ -120,7 +120,7 @@ function createMockCdpTransport(pages: Record<string, MockPageSpec>) {
                 mimeType: sub.contentType,
               },
             })
-            emit(sessionId, 'Network.loadingFinished', { requestId: reqId, encodedDataLength: sub.encodedDataLength ?? sub.body.length })
+            emit(sessionId, 'Network.loadingFinished', { requestId: reqId, timestamp: 10 + idx, encodedDataLength: sub.encodedDataLength ?? sub.body.length })
           }
 
           if (spec.childIframeThirdPartyCookies?.length) {
@@ -557,14 +557,51 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
       expected: 40 + 600,
       shared: 40,
     },
-  ])('$scenario', async ({ delivered, queued, expected, shared }) => {
-    const mock = createMockCdpTransport({ [page1]: { html: html1 } })
+    {
+      scenario: 'projects only nonblocking script work beyond the mobile transfer budget on the measured page',
+      latePaint: true,
+      delivered: [
+        { name: 'self', startTime: 60, duration: 90 },
+        { name: 'self', startTime: 240, duration: 150 },
+        { name: 'self', startTime: 400, duration: 180 },
+        { name: 'self', startTime: 600, duration: 280 },
+        { name: 'self', startTime: 900, duration: 140 },
+        { name: 'self', startTime: 1100, duration: 130 },
+      ],
+      queued: [],
+      expected: 230 + 80,
+      shared: 80,
+    },
+  ])('$scenario', async ({ delivered, queued, expected, shared, latePaint }) => {
+    const mock = createMockCdpTransport({
+      [page1]: {
+        html: html1,
+        subresources: latePaint
+          ? [sharedJs, pricingJs, checkoutJs, sharedJs].map(url => ({
+              type: 'Script',
+              url,
+              body: 'void 0',
+              contentType: 'text/javascript',
+              encodedDataLength: url === sharedJs ? 100 : 900_000,
+            }))
+          : [],
+      },
+    })
     const send = mock.transport.send
+    const entries: Record<string, unknown[]> = {
+      'paint': latePaint
+        ? [{ name: 'first-paint', startTime: 200 }, { name: 'first-contentful-paint', startTime: 1000 }]
+        : [{ name: 'first-contentful-paint', startTime: 300 }],
+      'resource': [sharedJs, pricingJs, checkoutJs].map(name => ({ name, renderBlockingStatus: name === pricingJs ? 'blocking' : 'non-blocking' })),
+      'long-animation-frame': [checkoutJs, sharedJs, pricingJs, checkoutJs].map((sourceURL, i) => ({
+        scripts: [{ sourceURL, startTime: delivered[i]?.startTime }],
+      })),
+    }
     const context = {
       window: {},
       location: { href: page1 },
       document: { documentElement: { outerHTML: html1 }, querySelectorAll: () => [] },
-      performance: { getEntriesByType: () => [{ name: 'first-contentful-paint', startTime: 300 }] },
+      performance: { getEntriesByType: (type: string) => entries[type] ?? [] },
       PerformanceObserver: class {
         constructor(private callback: (list: { getEntries: () => unknown[] }) => void) {}
         private queued: unknown[] = []
@@ -594,6 +631,8 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
       const sibling = await auditor.auditUrl(page2)
       const repeat = await auditor.auditUrl(page1)
       expect(first.lhr.audits['total-blocking-time']!.numericValue).toBe(expected)
+      if (latePaint)
+        expect(first.lhr.audits['total-blocking-time']!.explanation).toContain('mobile')
       expect(repeat.lhr.audits['total-blocking-time']!.numericValue).toBe(expected)
       expect(sibling.browserProvenance?.inheritedFrom).toBe(page1)
       if (shared === null) {
@@ -605,6 +644,62 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
         expect(sibling.lhr.audits['total-blocking-time']!.numericValue).toBe(shared)
       }
       expect(mock.navigations).toEqual([page1])
+      if (latePaint) {
+        const desktop = await auditor.auditUrl(page1, { layer: 'browser', options: { formFactor: 'desktop' } })
+        const field = await auditor.auditUrl(page1, { layer: 'browser', crux: { fcpMs: 1200 } })
+        expect(desktop.lhr.audits['total-blocking-time']!.numericValue).toBe(80)
+        expect(field.lhr.audits['total-blocking-time']!.numericValue).toBe(80)
+      }
+    }
+    finally {
+      await auditor.close()
+    }
+  })
+
+  it.each([undefined, 0])('waits for content after a blank first paint only with default settle timing (quietMs=%s)', async (quietMs) => {
+    const mock = createMockCdpTransport({ [spaPage]: { html: spaShellHtml } })
+    const send = mock.transport.send
+    const root = { outerHTML: spaShellHtml }
+    const paint = [{ name: 'first-paint', startTime: 100 }]
+    let reportPaint: () => void
+    const context = {
+      window: {},
+      location: { href: spaPage },
+      document: { documentElement: root, querySelectorAll: () => [] },
+      performance: { getEntriesByType: (type: string) => type === 'paint' ? paint : [] },
+      setTimeout,
+      clearTimeout,
+      PerformanceObserver: class {
+        constructor(private callback: (list: { getEntries: () => unknown[] }) => void) {}
+        observe({ type }: { type: string }) {
+          if (type === 'paint') {
+            reportPaint = () => this.callback({ getEntries: () => paint })
+            reportPaint()
+          }
+        }
+
+        takeRecords() { return [] }
+      },
+    }
+    mock.transport.send = async (method, params, session, opts) => {
+      if (method === 'Page.addScriptToEvaluateOnNewDocument')
+        runInNewContext(String(params?.source), context)
+      if (method === 'Runtime.evaluate') {
+        const value = runInNewContext(String(params?.expression), context)
+        queueMicrotask(() => {
+          root.outerHTML = spaHydratedHtml
+          paint.push({ name: 'first-contentful-paint', startTime: 900 })
+          reportPaint()
+        })
+        return { result: { value: params?.awaitPromise ? await value : value } }
+      }
+      return send(method, params, session, opts)
+    }
+    const auditor = createAuditor({ fetch: mockFetch, browser: createBrowserLayer(mock.transport, { quietMs }), layer: 'browser' })
+    try {
+      const result = await auditor.auditUrl(spaPage)
+      expect(result.stats.htmlBytes).toBe(Buffer.byteLength(quietMs === undefined ? spaHydratedHtml : spaShellHtml))
+      expect(mock.navigations).toEqual([spaPage])
     }
     finally {
       await auditor.close()
