@@ -3,7 +3,7 @@ import process from 'node:process'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { setTimeout as delay } from 'node:timers/promises'
-import { createDiscovery, discover, httpUrl, recordIssue } from './scan-discovery.mjs'
+import { createDiscovery, discover, httpUrl, NEXT_SITEMAP, recordIssue } from './scan-discovery.mjs'
 import { ROBOTS_USER_AGENT } from './scan-robots.mjs'
 import { NonHtmlPage, RobotsBlocked, scanAuditor, scanRequests } from './scan-transport.mjs'
 
@@ -168,12 +168,17 @@ async function* scanRecords(options, summary, signal) {
   }
 
   let seedsDone = false
-  async function nextPage() {
+  async function nextPage({ pauseAtSitemap = false } = {}) {
     while (!seedsDone && !overflow) {
       const seed = await seeds.next()
       if (seed.done) {
         seedsDone = true
         break
+      }
+      if (seed.value === NEXT_SITEMAP) {
+        if (pauseAtSitemap)
+          return
+        continue
       }
       siteRules ??= await requests.rules(httpUrl(seed.value))
       if (admit(seed.value))
@@ -213,6 +218,7 @@ async function* scanRecords(options, summary, signal) {
       if (crawlWindow)
         crawlWindow.redirected = false
       const audits = batch.map(startPage)
+      let refillSeeds = !seedsDone
       // Consume in queue order so network timing cannot reorder siblings or their children.
       while (audits.length) {
         const current = audits.shift()
@@ -251,11 +257,14 @@ async function* scanRecords(options, summary, signal) {
         yield `${JSON.stringify(record)}\n`
         // Refill after output so a slow reader still applies backpressure.
         // Drain redirects first, then fill all slots from the updated link queue.
-        const canRefill = options.urls ? !seedsDone : crawlWindow && !crawlWindow.redirected && audits.length > 0
+        const canRefill = options.crawl ? crawlWindow && !crawlWindow.redirected && audits.length > 0 : refillSeeds
         if (refill && canRefill && succeeded + failed + audits.length < options.limit) {
-          const url = await nextPage()
+          // A slow sitemap must not hold up output from the current document.
+          const url = await nextPage({ pauseAtSitemap: true })
           if (url)
             audits.push(startPage(url))
+          else
+            refillSeeds = false
         }
       }
     }

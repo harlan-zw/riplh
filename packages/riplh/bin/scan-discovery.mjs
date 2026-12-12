@@ -9,6 +9,7 @@ const MAX_SITEMAPS = 32
 const MAX_SITEMAP_ENTRIES = 50_000
 const MAX_XML_DEPTH = 64
 const SITEMAP_NAMESPACE = 'http://www.sitemaps.org/schemas/sitemap/0.9'
+export const NEXT_SITEMAP = Symbol('next sitemap')
 
 export function httpUrl(value) {
   const url = new URL(value)
@@ -145,6 +146,8 @@ export async function* discover(options, state, fetchSitemap) {
     const sitemaps = new Set(pending)
     let sitemapLimitReached = false
     for (const url of pending) {
+      if (url !== options.sitemap.href)
+        yield NEXT_SITEMAP
       try {
         const response = await fetchSitemap(url)
         if (response === null)
