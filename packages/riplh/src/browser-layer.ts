@@ -26,6 +26,7 @@ import { cachedResponse, utf8Length } from './http-response.js'
 const MOBILE_UA = 'Mozilla/5.0 (Linux; Android 11; moto g power (2022)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36'
 const DESKTOP_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36'
 const DEFAULT_QUIET_MS = 300
+const MOBILE_BYTES_PER_SECOND = 204_800 // 1.6 Mbps
 const DEFAULT_MAX_SETTLE_MS = 1200
 // Layout changes beyond a doubling or halving weaken the evidence for text paint timing.
 const MAX_TEXT_DOM_RATIO = 2
@@ -94,6 +95,7 @@ const LIGHTHOUSE_INSPECTOR_ISSUES = new Set([
 const OBSERVER_SCRIPT = `
 (() => {
   const m = window.__riplhCdp = {
+    fp: null,
     fcp: null,
     lcp: null,
     lcpUrl: '',
@@ -129,11 +131,16 @@ const OBSERVER_SCRIPT = `
   };
   const obs = window.__riplhObs = {};
   try {
-    const po = new PerformanceObserver((list) => {
-      for (const e of list.getEntries()) {
-        if (e.name === 'first-contentful-paint' && m.fcp === null) m.fcp = e.startTime;
+    obs.recordPaint = (entries) => {
+      for (const e of entries) {
+        if (e.name === 'first-paint') m.fp = e.startTime;
+        if (e.name === 'first-contentful-paint' && m.fcp === null) {
+          m.fcp = e.startTime;
+          obs.onContent?.();
+        }
       }
-    });
+    };
+    const po = new PerformanceObserver((list) => obs.recordPaint(list.getEntries()));
     po.observe({ type: 'paint', buffered: true });
     obs.paint = po;
   } catch {}
@@ -185,16 +192,13 @@ const OBSERVER_SCRIPT = `
 })();
 `
 
-const DOM_INSPECT_EXPRESSION = `(() => {
+const DOM_INSPECT_FUNCTION = `(() => {
   try {
     const obs = window.__riplhObs;
     if (obs?.lcp && obs.recordLcp) obs.recordLcp(obs.lcp.takeRecords());
     if (obs?.cls && obs.recordCls) obs.recordCls(obs.cls.takeRecords());
-    if (obs?.paint && window.__riplhCdp && window.__riplhCdp.fcp === null) {
-      for (const e of performance.getEntriesByType('paint')) {
-        if (e.name === 'first-contentful-paint') window.__riplhCdp.fcp = e.startTime;
-      }
-    }
+    const m = window.__riplhCdp;
+    if (obs?.paint && m?.fcp === null) obs.recordPaint(performance.getEntriesByType('paint'));
     if (obs?.lt && obs.recordTasks) {
       // Early work can block delivery of the entire observer batch. Recover it
       // when it overlaps the first quiet window after FCP. Later work on the
@@ -207,6 +211,21 @@ const DOM_INSPECT_EXPRESSION = `(() => {
         (early && e.name === 'self') ||
         e.name === 'same-origin-descendant' || e.name === 'cross-origin-descendant'
       ), true);
+    }
+    // Attribute work during a blank first paint only when Chrome identifies
+    // the initiating script and confirms that it did not block rendering.
+    if (m?.fp > 0 && m.fp < m.fcp && m.longTasks.length) {
+      const urls = new Set(performance.getEntriesByType('resource')
+        .filter(r => r.renderBlockingStatus === 'non-blocking').map(r => r.name));
+      const scripts = performance.getEntriesByType('long-animation-frame').flatMap(f => f.scripts);
+      let i = 0;
+      for (const task of m.longTasks) {
+        if (task.start < m.fp || task.start >= m.fcp) continue;
+        while (i < scripts.length && scripts[i].startTime < task.start) i++;
+        const script = scripts[i];
+        if (script && script.startTime < task.start + task.duration && urls.has(script.sourceURL))
+          task.scriptUrl = script.sourceURL;
+      }
     }
   } catch {}
 
@@ -564,6 +583,25 @@ const DOM_INSPECT_EXPRESSION = `(() => {
       images,
     },
   };
+})`
+
+const DOM_INSPECT_EXPRESSION = `${DOM_INSPECT_FUNCTION}()`
+// Reuse the paint observer and the same CDP call. A blank background can
+// persist after load while a client-rendered page is still starting up.
+const WAIT_FOR_CONTENT_EXPRESSION = `(() => {
+  const inspect = ${DOM_INSPECT_FUNCTION};
+  const obs = window.__riplhObs;
+  const m = window.__riplhCdp;
+  if (!obs?.paint || m?.fcp !== null) return inspect();
+  obs.recordPaint(performance.getEntriesByType('paint'));
+  if (!m.fp || m.fcp !== null) return inspect();
+  return new Promise(resolve => {
+    const timer = setTimeout(resolve, ${2 * DEFAULT_QUIET_MS});
+    obs.onContent = () => { clearTimeout(timer); resolve(); };
+  }).then(() => {
+    delete obs.onContent;
+    return inspect();
+  });
 })()`
 
 function fnv1a64Hex(input: string): string {
@@ -1281,13 +1319,36 @@ interface CdpMetricsSnapshot {
   lcpLoadTime?: number
   lcpTag?: string
   cls?: number
-  longTasks?: Array<{ start: number, duration: number, pageOnly?: boolean }>
+  longTasks?: Array<{ start: number, duration: number, pageOnly?: boolean, scriptUrl?: string }>
   geoOnStart?: boolean
   notifOnStart?: boolean
 }
 
 function textPaintDelay(postFcpMs: number): number {
   return postFcpMs <= 50 ? 0 : Math.min(4000, postFcpMs * 1.1)
+}
+
+// Estimate which scripts finish after simulated FCP if they use the entire
+// mobile connection and finish in the order observed by Chrome.
+function scriptsAfterMobileFcp(requests: CdpReqRecord[], fcpMs: number): Set<string> {
+  const budget = fcpMs * MOBILE_BYTES_PER_SECOND / 1000
+  const scripts = requests.filter(r => r.type === 'Script' && r.endTs !== undefined)
+    .sort((a, b) => a.endTs! - b.endTs!)
+  const seen = new Set<string>()
+  const late = new Set<string>()
+  let bytes = 0
+  for (const script of scripts) {
+    // A later refetch cannot delay the first execution of the same URL.
+    if (!script.url || seen.has(script.url))
+      continue
+    seen.add(script.url)
+    if (script.encodedDataLength && script.encodedDataLength > 0) {
+      bytes += script.encodedDataLength
+      if (bytes > budget)
+        late.add(script.url)
+    }
+  }
+  return late
 }
 
 function refineCdpLanternLcp(input: {
@@ -1302,7 +1363,7 @@ function refineCdpLanternLcp(input: {
     return null
 
   const rtt = isDesktop ? 40 : 150
-  const throughputBps = isDesktop ? 1_280_000 : 204_800 // 10 Mbps desktop / 1.6 Mbps mobile 4G
+  const throughputBps = isDesktop ? 1_280_000 : MOBILE_BYTES_PER_SECOND
   const obsFcp = metrics.fcp
   const obsLcp = typeof metrics.lcp === 'number' && metrics.lcp > 0 ? Math.max(metrics.lcp, obsFcp) : obsFcp
   const postFcpDelta = Math.max(0, obsLcp - obsFcp)
@@ -2069,7 +2130,8 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       try {
         const res = await raceWithTimeoutAndSignal(
           cdp.send('Runtime.evaluate', {
-            expression: DOM_INSPECT_EXPRESSION,
+            expression: browserOptions.quietMs === undefined ? WAIT_FOR_CONTENT_EXPRESSION : DOM_INSPECT_EXPRESSION,
+            awaitPromise: true,
             returnByValue: true,
           }, sessionId, { timeoutMs: 6000, signal }),
           6000,
@@ -2428,9 +2490,9 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
     }
     const out = auditAsync ? await auditAsync(auditInput) : audit(auditInput)
 
+    const rustFcpMs = out.lhr.audits['first-contentful-paint']?.numericValue
     // Refine Lantern LCP using Chrome's observed LCP element
     if (options.gatherMode !== 'snapshot' && !crux?.lcpMs) {
-      const rustFcpMs = out.lhr.audits['first-contentful-paint']?.numericValue
       if (typeof rustFcpMs === 'number') {
         const refinedLcp = refineCdpLanternLcp({
           isDesktop,
@@ -2445,17 +2507,26 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
     }
 
     const fcpFloor = metrics?.fcp ?? 0
+    const tasks = metrics.longTasks ?? []
+    const lateScripts = !isDesktop && options.gatherMode !== 'snapshot' && !crux?.fcpMs && rustFcpMs && tasks.some(t => t.scriptUrl)
+      ? scriptsAfterMobileFcp(finishedReqs, rustFcpMs)
+      : undefined
     // Apply the long-task allowance only to time within the post-FCP window.
     let tbtMs = 0
     let sharedTbtMs = 0
-    for (const task of metrics.longTasks ?? []) {
+    let projected = false
+    for (const task of tasks) {
       const afterFcp = task.start + task.duration - Math.max(task.start, fcpFloor)
       const blocking = Math.max(0, afterFcp - 50)
-      tbtMs += blocking
+      // Move the task as a unit. Siblings can only reuse the observed portion.
+      const moved = task.scriptUrl && lateScripts?.has(task.scriptUrl)
+      tbtMs += moved ? Math.max(0, task.duration - 50) : blocking
+      if (moved)
+        projected = true
       if (!task.pageOnly)
         sharedTbtMs += blocking
     }
-    setTbtAudit(out.lhr, tbtMs, isDesktop)
+    setTbtAudit(out.lhr, tbtMs, isDesktop, projected ? 'Includes script work estimated to run after first contentful paint on mobile 4G.' : undefined)
     setBinaryAudit(out.lhr, 'errors-in-console', 'Browser errors were logged to the console', consoleErrors.length === 0, consoleErrors.slice(0, 3).join('; '))
     setBinaryAudit(out.lhr, 'deprecations', 'Avoids deprecated APIs', deprecations.length === 0, deprecations.slice(0, 3).join('; '))
     setBinaryAudit(out.lhr, 'third-party-cookies', 'Avoids third-party cookies', thirdPartyCookies.length === 0, thirdPartyCookies.slice(0, 3).join('; '))
@@ -2542,8 +2613,8 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       geoOnStart: Boolean(metrics?.geoOnStart),
       notifOnStart: Boolean(metrics?.notifOnStart),
       tbtMs: Math.round(tbtMs),
-      // A pending task can depend on this page's startup. If it accounts for
-      // all blocking work, keep a sibling's own estimate instead of claiming zero.
+      // Pending and projected tasks can depend on this page's startup.
+      // If they explain all blocking work, keep a sibling's own estimate.
       ...(sharedTbtMs < tbtMs ? { sharedTbtMs: Math.round(sharedTbtMs) || null } : {}),
       cls: Math.round((metrics?.cls ?? 0) * 1000) / 1000,
       profile: hydratedProfile,
