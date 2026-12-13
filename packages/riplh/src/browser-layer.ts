@@ -1332,6 +1332,7 @@ function setMetricAudit(
 
 interface CdpReqRecord {
   requestId: string
+  errorText?: string
   frameId?: string
   fromCache?: boolean
   url?: string
@@ -1731,10 +1732,11 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
   const maxCachedBodyBytes = browserOptions.maxCachedBodyBytes ?? DEFAULT_MAX_CACHED_BODY_BYTES
 
   const origin0 = new URL(url).origin
+  // Navigation can fail before we await these parallel cache reads.
   const siteFilesPromise = Promise.all([
     fetchSiteFile(origin0, '/robots.txt'),
     options.includeAgentic === false ? Promise.resolve(null) : fetchSiteFile(origin0, '/llms.txt'),
-  ])
+  ]).then(files => ({ files }), (error: unknown) => ({ error }))
 
   const cachedUrlListPromise = cache.getHttpResponse && cache.listHttpResponseUrls
     ? Promise.resolve(cache.listHttpResponseUrls()).then(iter => [...iter]).catch(() => undefined)
@@ -1754,6 +1756,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
   const inflightIds = new Set<string>()
   const attachedChildSessions: string[] = []
   let mainDoc = null as CdpReqRecord | null
+  let unreachable = false
   const redirectChain: string[] = []
   let ttfbMs: number | null = null
   let lastNetActivityMs = Date.now()
@@ -1984,7 +1987,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
         reqOrigin = new URL(String(ev.request?.url ?? '')).origin
       }
       catch {}
-      reqMeta.set(ev.requestId, {
+      const meta: CdpReqRecord = {
         requestId: ev.requestId,
         frameId: ev.frameId,
         url: ev.request?.url,
@@ -1994,7 +1997,14 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
         priority: ev.request?.initialPriority,
         initiatorType: ev.initiator?.type,
         startTs: typeof ev.timestamp === 'number' ? ev.timestamp : undefined,
-      })
+      }
+      reqMeta.set(ev.requestId, meta)
+      // A client-side redirect can fail before the next response sends headers.
+      if (reqType === 'Document' && (!mainDoc || (meta.frameId && meta.frameId === mainDoc.frameId))) {
+        mainDoc = meta
+        loadFired = false
+        ttfbMs = null
+      }
       if (!IGNORED_SETTLE_TYPES.has(reqType))
         onSettleActivity?.()
     }, sessionId)
@@ -2025,7 +2035,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
         }
         catch {}
       }
-      if (ev.type === 'Document' && !mainDoc) {
+      if (ev.type === 'Document' && (!mainDoc || meta === mainDoc)) {
         mainDoc = meta
         if (typeof ev.response?.timing?.receiveHeadersEnd === 'number')
           ttfbMs = ev.response.timing.receiveHeadersEnd
@@ -2059,6 +2069,9 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
     cdp.on('Network.loadingFailed', (ev) => {
       inflightIds.delete(ev.requestId)
       const meta = reqMeta.get(ev.requestId)
+      // Chrome can commit the response headers before the body breaks.
+      if (meta?.type === 'Document')
+        meta.errorText = ev.errorText || 'Incomplete document'
       const reqType = String(meta?.type ?? '')
       if (!IGNORED_SETTLE_TYPES.has(reqType)) {
         const now = Date.now()
@@ -2069,6 +2082,11 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       onSettleActivity?.()
     }, sessionId)
 
+    cdp.on('Page.frameNavigated', ({ frame }) => {
+      if (!frame.parentId)
+        unreachable = Boolean(frame.unreachableUrl)
+    }, sessionId)
+
     cdp.on('Page.domContentEventFired', () => {
       if (dclAt === null)
         dclAt = Date.now()
@@ -2077,10 +2095,13 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
     cdp.on('Page.loadEventFired', () => {
       loadFired = true
       loadResolve()
+      onSettleActivity?.()
     }, sessionId)
 
     const navStart = Date.now()
-    await cdp.send('Page.navigate', { url }, sessionId, { timeoutMs: navTimeoutMs, signal })
+    const navigation = await cdp.send('Page.navigate', { url }, sessionId, { timeoutMs: navTimeoutMs, signal })
+    if (navigation?.errorText)
+      throw new Error(`Navigation failed for ${url} (${navigation.errorText})`)
 
     await new Promise<void>((resolve, reject) => {
       let settled = false
@@ -2134,19 +2155,33 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       void loadDone.then(done)
     })
 
-    if (!loadFired && !signal?.aborted)
+    const documentPending = () => !loadFired && mainDoc && inflightIds.has(mainDoc.requestId)
+    const documentTimeout = () => new Error(`Navigation failed for ${url} (document timed out)`)
+    if (!loadFired && !signal?.aborted) {
+      // stopLoading may leave a partial DOM without a loadingFailed event.
+      if (documentPending())
+        throw documentTimeout()
       await cdp.send('Page.stopLoading', {}, sessionId, { timeoutMs: 1000 }).catch(() => {})
+    }
 
-    const mainContentType = mainDoc?.headers?.['content-type'] || mainDoc?.mimeType
-    if (mainDoc && !isHtmlContentType(mainContentType))
-      throw new Error(`Skipping non-HTML response (${mainContentType}) for ${mainDoc.url || url}`)
+    function requireDocument(doc: CdpReqRecord | null) {
+      if (doc?.errorText)
+        throw new Error(`Navigation failed for ${url} (${doc.errorText})`)
+      if (!doc?.status)
+        throw new Error(`Navigation failed for ${url} (no document response)`)
+      const contentType = doc.headers?.['content-type'] || doc.mimeType
+      if (!isHtmlContentType(contentType))
+        throw new Error(`Skipping non-HTML response (${contentType}) for ${doc.url || url}`)
+      return doc
+    }
+    const initialDoc = requireDocument(mainDoc)
 
     // Cold Auto and forced browser audits have no static profile. Read the
     // response during the quiet period and reuse it for the bundle verdict.
-    const rawDocUrl = mainDoc?.url || url
+    const rawDocUrl = initialDoc.url || url
     let rawManifest: SubresourceManifest | undefined
-    const rawMainDocPromise: Promise<string | undefined> = (!staticJsFingerprint && mainDoc?.requestId)
-      ? cdp.send('Network.getResponseBody', { requestId: mainDoc.requestId }, sessionId, { timeoutMs: 2000, signal })
+    const rawMainDocPromise: Promise<string | undefined> = (!staticJsFingerprint && initialDoc.requestId)
+      ? cdp.send('Network.getResponseBody', { requestId: initialDoc.requestId }, sessionId, { timeoutMs: 2000, signal })
           .then((b: { body?: string, base64Encoded?: boolean }) => {
             if (!b?.body)
               return undefined
@@ -2235,6 +2270,15 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
             return
           clearTimeout(wakeTimer)
           const now = Date.now()
+          // A new main document can replace a loaded page during the quiet period.
+          if (documentPending()) {
+            const remaining = navStart + navTimeoutMs - now
+            if (remaining <= 0)
+              finish(documentTimeout())
+            else
+              wakeTimer = setTimeout(schedule, remaining)
+            return
+          }
           const deadline = settleStart + maxSettleMs + startupGraceMs
           if (now >= deadline) {
             finish()
@@ -2343,6 +2387,11 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       }
     }
     const finalUrl = typeof inspected.finalUrl === 'string' ? inspected.finalUrl : ''
+    if (documentPending())
+      throw documentTimeout()
+    const inspectedDoc = requireDocument(mainDoc)
+    if (unreachable || finalUrl.startsWith('chrome-error:'))
+      throw new Error(`Navigation failed for ${url} (Chrome error page)`)
     const metrics: CdpMetricsSnapshot = inspected.metrics ?? {}
     const dom = inspected.dom
     const domImages = dom?.images
@@ -2616,7 +2665,10 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       })
     }
 
-    const [robotsTxt, llmsTxt] = await siteFilesPromise
+    const siteFiles = await siteFilesPromise
+    if ('error' in siteFiles)
+      throw siteFiles.error
+    const [robotsTxt, llmsTxt] = siteFiles.files
     const mergedCrux: CruxFieldData = {
       ...crux,
       cls: crux?.cls ?? (metrics?.cls ?? 0),
@@ -2626,8 +2678,8 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       url,
       html,
       finalUrl: resolvedFinalUrl,
-      statusCode: mainDoc?.status || 200,
-      headers: mainDoc?.headers || {},
+      statusCode: inspectedDoc.status,
+      headers: inspectedDoc.headers || {},
       redirectChain,
       robotsTxt,
       llmsTxt,
@@ -2635,9 +2687,9 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       resources,
       cachedAssets,
       ttfbMs: ttfbMs ?? (Date.now() - navStart),
-      htmlTransferBytes: mainDoc?.encodedDataLength || undefined,
+      htmlTransferBytes: inspectedDoc.encodedDataLength || undefined,
       fetchTime: new Date().toISOString(),
-      httpProtocol: mainDoc?.protocol || 'h2',
+      httpProtocol: inspectedDoc.protocol || 'h2',
       crux: mergedCrux,
       options,
     }
@@ -2652,7 +2704,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
           isDesktop,
           rustFcpMs,
           mainOrigin: finalOrigin,
-          mainFrameId: mainDoc?.frameId,
+          mainFrameId: inspectedDoc.frameId,
           finishedReqs,
           metrics: metrics || {},
         })
@@ -2796,7 +2848,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
 
     let effectiveStaticFp = staticJsFingerprint
     let effectiveStaticProfile = staticProfile
-    if (!effectiveStaticFp && rawMainDocHtml) {
+    if (!effectiveStaticFp && rawMainDocHtml && initialDoc === inspectedDoc) {
       if (!rawManifest || rawDocUrl !== resolvedFinalUrl)
         rawManifest = extractSubresourceManifest({ url, html: rawMainDocHtml, finalUrl: resolvedFinalUrl })
       effectiveStaticProfile = extractBundleProfile(resolvedFinalUrl, rawMainDocHtml, rawManifest)
