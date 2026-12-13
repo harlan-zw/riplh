@@ -1151,7 +1151,14 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     }
   })
 
-  it.each([true, false])('waits for the redirected document after load (stalled: %s)', async (stalled) => {
+  it.each([
+    { name: 'stalled body', headersAt: 50, error: /timed out/i },
+    { name: 'stalled headers', error: /timed out/i },
+    { name: 'slow body', headersAt: 50, finishAt: 600 },
+    { name: 'slow headers', headersAt: 550, finishAt: 600 },
+    { name: 'non-HTML response', headersAt: 50, finishAt: 100, mimeType: 'application/json', error: /non-HTML/ },
+    { name: 'dropped connection', failAt: 550, error: /ERR_EMPTY_RESPONSE/ },
+  ])('checks a redirect after load ($name)', async ({ headersAt, finishAt, failAt, mimeType, error }) => {
     vi.useFakeTimers()
     const page: MockPageSpec = { html: html1 }
     const mock = createMockCdpTransport({ [page1]: page })
@@ -1161,14 +1168,23 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
         const requestId = 'redirect'
         setTimeout(() => {
           mock.emit(session, 'Network.requestWillBeSent', { requestId, type: 'Document', frameId: 'main', request: { url: page2 } })
-          mock.emit(session, 'Network.responseReceived', { requestId, type: 'Document', response: { url: page2, status: 200 } })
         }, 50)
-        if (!stalled) {
+        if (headersAt) {
+          setTimeout(() => {
+            mock.emit(session, 'Network.responseReceived', { requestId, type: 'Document', response: { url: page2, status: 200, mimeType } })
+          }, headersAt)
+        }
+        if (failAt) {
+          setTimeout(() => {
+            mock.emit(session, 'Network.loadingFailed', { requestId, errorText: 'net::ERR_EMPTY_RESPONSE' })
+          }, failAt)
+        }
+        if (finishAt) {
           setTimeout(() => {
             page.finalUrl = page2
             mock.emit(session, 'Network.loadingFinished', { requestId })
             mock.emit(session, 'Page.loadEventFired', {})
-          }, 600)
+          }, finishAt)
         }
       }
       return send(method, params, session, opts)
@@ -1177,8 +1193,8 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     const auditor = createAuditor({ fetch: mockFetch, browser, layer: 'browser' })
     try {
       const audit = auditor.auditUrl(page1)
-      const result = stalled
-        ? expect(audit).rejects.toThrow(/timed out/i)
+      const result = error
+        ? expect(audit).rejects.toThrow(error)
         : expect(audit).resolves.toMatchObject({ lhr: { finalUrl: page2 } })
       await Promise.all([result, vi.advanceTimersByTimeAsync(1500)])
     }

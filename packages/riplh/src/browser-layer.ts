@@ -1987,7 +1987,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
         reqOrigin = new URL(String(ev.request?.url ?? '')).origin
       }
       catch {}
-      reqMeta.set(ev.requestId, {
+      const meta: CdpReqRecord = {
         requestId: ev.requestId,
         frameId: ev.frameId,
         url: ev.request?.url,
@@ -1997,7 +1997,14 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
         priority: ev.request?.initialPriority,
         initiatorType: ev.initiator?.type,
         startTs: typeof ev.timestamp === 'number' ? ev.timestamp : undefined,
-      })
+      }
+      reqMeta.set(ev.requestId, meta)
+      // A client-side redirect can fail before the next response sends headers.
+      if (reqType === 'Document' && (!mainDoc || (meta.frameId && meta.frameId === mainDoc.frameId))) {
+        mainDoc = meta
+        loadFired = false
+        ttfbMs = null
+      }
       if (!IGNORED_SETTLE_TYPES.has(reqType))
         onSettleActivity?.()
     }, sessionId)
@@ -2028,10 +2035,8 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
         }
         catch {}
       }
-      // Follow client-side redirects in the main frame, ignoring iframe documents.
-      if (ev.type === 'Document' && (!mainDoc || (meta.frameId && meta.frameId === mainDoc.frameId))) {
+      if (ev.type === 'Document' && (!mainDoc || meta === mainDoc)) {
         mainDoc = meta
-        loadFired = false
         if (typeof ev.response?.timing?.receiveHeadersEnd === 'number')
           ttfbMs = ev.response.timing.receiveHeadersEnd
       }
@@ -2159,18 +2164,24 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       await cdp.send('Page.stopLoading', {}, sessionId, { timeoutMs: 1000 }).catch(() => {})
     }
 
-    if (!mainDoc?.status)
-      throw new Error(`Navigation failed for ${url} (no document response)`)
-    const mainContentType = mainDoc.headers?.['content-type'] || mainDoc.mimeType
-    if (!isHtmlContentType(mainContentType))
-      throw new Error(`Skipping non-HTML response (${mainContentType}) for ${mainDoc.url || url}`)
+    function requireDocument(doc: CdpReqRecord | null) {
+      if (doc?.errorText)
+        throw new Error(`Navigation failed for ${url} (${doc.errorText})`)
+      if (!doc?.status)
+        throw new Error(`Navigation failed for ${url} (no document response)`)
+      const contentType = doc.headers?.['content-type'] || doc.mimeType
+      if (!isHtmlContentType(contentType))
+        throw new Error(`Skipping non-HTML response (${contentType}) for ${doc.url || url}`)
+      return doc
+    }
+    const initialDoc = requireDocument(mainDoc)
 
     // Cold Auto and forced browser audits have no static profile. Read the
     // response during the quiet period and reuse it for the bundle verdict.
-    const rawDocUrl = mainDoc?.url || url
+    const rawDocUrl = initialDoc.url || url
     let rawManifest: SubresourceManifest | undefined
-    const rawMainDocPromise: Promise<string | undefined> = (!staticJsFingerprint && mainDoc?.requestId)
-      ? cdp.send('Network.getResponseBody', { requestId: mainDoc.requestId }, sessionId, { timeoutMs: 2000, signal })
+    const rawMainDocPromise: Promise<string | undefined> = (!staticJsFingerprint && initialDoc.requestId)
+      ? cdp.send('Network.getResponseBody', { requestId: initialDoc.requestId }, sessionId, { timeoutMs: 2000, signal })
           .then((b: { body?: string, base64Encoded?: boolean }) => {
             if (!b?.body)
               return undefined
@@ -2378,10 +2389,9 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
     const finalUrl = typeof inspected.finalUrl === 'string' ? inspected.finalUrl : ''
     if (documentPending())
       throw documentTimeout()
-    // A client-side redirect can fail after Page.navigate succeeds.
-    if (mainDoc.errorText || unreachable || finalUrl.startsWith('chrome-error:'))
-      throw new Error(`Navigation failed for ${url} (${mainDoc.errorText || 'Chrome error page'})`)
-    const inspectedDoc = mainDoc
+    const inspectedDoc = requireDocument(mainDoc)
+    if (unreachable || finalUrl.startsWith('chrome-error:'))
+      throw new Error(`Navigation failed for ${url} (Chrome error page)`)
     const metrics: CdpMetricsSnapshot = inspected.metrics ?? {}
     const dom = inspected.dom
     const domImages = dom?.images
@@ -2838,7 +2848,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
 
     let effectiveStaticFp = staticJsFingerprint
     let effectiveStaticProfile = staticProfile
-    if (!effectiveStaticFp && rawMainDocHtml) {
+    if (!effectiveStaticFp && rawMainDocHtml && initialDoc === inspectedDoc) {
       if (!rawManifest || rawDocUrl !== resolvedFinalUrl)
         rawManifest = extractSubresourceManifest({ url, html: rawMainDocHtml, finalUrl: resolvedFinalUrl })
       effectiveStaticProfile = extractBundleProfile(resolvedFinalUrl, rawMainDocHtml, rawManifest)
