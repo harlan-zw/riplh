@@ -120,20 +120,22 @@ const OBSERVER_SCRIPT = `
       if (sessionVal > m.cls) m.cls = sessionVal;
     }
   };
-  let lastLcp;
+  let lastTextParent;
   const recordLcp = (entries) => {
-    if (!entries.length) return;
-    const e = entries[entries.length - 1];
-    const prev = entries[entries.length - 2] || lastLcp;
-    lastLcp = e;
-    // Two lines of the same text block can become candidates on successive frames.
-    m.previousTextPaint = prev && !prev.url && !e.url && e.startTime - prev.startTime <= 50 &&
-      e.element?.parentElement && e.element.parentElement === prev.element?.parentElement &&
-      e.element.tagName === prev.element.tagName ? prev.startTime : 0;
-    m.lcp = e.startTime;
-    m.lcpUrl = e.url || '';
-    m.lcpLoadTime = e.loadTime || 0;
-    m.lcpTag = e.element?.tagName || '';
+    for (const e of entries) {
+      const element = e.element;
+      const parent = !e.url && element?.parentElement;
+      const tag = element?.tagName || '';
+      // A text block can replace its first line before the next paint.
+      // Remember the parent now, while Chrome still exposes the element.
+      m.previousTextPaint = parent && parent === lastTextParent && tag === m.lcpTag &&
+        e.startTime - m.lcp <= ${DEFAULT_QUIET_MS} ? m.lcp : 0;
+      lastTextParent = parent;
+      m.lcp = e.startTime;
+      m.lcpUrl = e.url || '';
+      m.lcpLoadTime = e.loadTime || 0;
+      m.lcpTag = tag;
+    }
   };
   const obs = window.__riplhObs = {};
   try {

@@ -1163,7 +1163,19 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     await auditor.close()
   })
 
-  it.each(['paint', 'next line', 'other container', 'different frame', 'unrelated script', 'cached', 'child frame', 'desktop'] as const)('accounts for scripts drawing late text on mobile (%s)', async (scenario) => {
+  it.each([
+    ['paint', undefined],
+    ['next line', 820],
+    ['replaced line', 980],
+    ['after quiet', 1200],
+    ['other container', 820],
+    ['different tag', 980],
+    ['different frame', undefined],
+    ['unrelated script', undefined],
+    ['cached', undefined],
+    ['child frame', undefined],
+    ['desktop', undefined],
+  ] as const)('accounts for scripts drawing late text on mobile (%s)', async (scenario, secondPaint) => {
     const script = { type: 'Script' as const, priority: 'Low', body: 'void 0', contentType: 'text/javascript' }
     const mock = createMockCdpTransport({
       [page1]: {
@@ -1191,10 +1203,20 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
             this.callback({ getEntries: () => [{ name: 'first-contentful-paint', startTime: 400 }] })
           if (type === 'largest-contentful-paint') {
             const parentElement = {}
-            this.callback({ getEntries: () => [{ startTime: 800, element: { tagName: 'DIV', parentElement } }] })
-            if (scenario === 'next line' || scenario === 'other container') {
-              const element = { tagName: 'DIV', parentElement: scenario === 'next line' ? parentElement : {} }
-              this.callback({ getEntries: () => [{ startTime: 820, element }] })
+            let attached = true
+            // Chrome no longer exposes the entry's element when the row leaves the DOM.
+            const first = {
+              startTime: 800,
+              get element() { return attached ? { tagName: 'DIV', parentElement } : null },
+            }
+            this.callback({ getEntries: () => [first] })
+            if (secondPaint) {
+              attached = scenario !== 'replaced line'
+              const element = {
+                tagName: scenario === 'different tag' ? 'P' : 'DIV',
+                parentElement: scenario === 'other container' ? {} : parentElement,
+              }
+              this.callback({ getEntries: () => [{ startTime: secondPaint, element }] })
             }
           }
         }
@@ -1219,10 +1241,11 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     try {
       const { lhr } = await auditor.auditUrl(page1)
       const fcp = lhr.audits['first-contentful-paint']!.numericValue!
-      const lcp = scenario === 'next line' || scenario === 'other container' ? 820 : 800
-      const expected = scenario === 'paint' || scenario === 'next line' ? 5000 + (lcp - 510) : fcp + (lcp - 400) * 1.1
+      const lcp = secondPaint ?? 800
+      const drawn = scenario === 'paint' || scenario === 'next line' || scenario === 'replaced line'
+      const expected = drawn ? 5000 + (lcp - 510) : fcp + (lcp - 400) * 1.1
       expect(lhr.audits['largest-contentful-paint']!.numericValue).toBe(expected)
-      if (scenario === 'paint') {
+      if (scenario === 'paint' || scenario === 'replaced line') {
         const repeat = await auditor.auditUrl(page1)
         const sibling = await auditor.auditUrl(page2, { maxBrowserRunsPerOrigin: 1 })
         expect(repeat.lhr.audits['largest-contentful-paint']!.numericValue).toBe(expected)
