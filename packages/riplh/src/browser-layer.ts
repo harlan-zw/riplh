@@ -2031,6 +2031,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       // Follow client-side redirects in the main frame, ignoring iframe documents.
       if (ev.type === 'Document' && (!mainDoc || (meta.frameId && meta.frameId === mainDoc.frameId))) {
         mainDoc = meta
+        loadFired = false
         if (typeof ev.response?.timing?.receiveHeadersEnd === 'number')
           ttfbMs = ev.response.timing.receiveHeadersEnd
       }
@@ -2089,6 +2090,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
     cdp.on('Page.loadEventFired', () => {
       loadFired = true
       loadResolve()
+      onSettleActivity?.()
     }, sessionId)
 
     const navStart = Date.now()
@@ -2148,10 +2150,12 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       void loadDone.then(done)
     })
 
+    const documentPending = () => !loadFired && mainDoc && inflightIds.has(mainDoc.requestId)
+    const documentTimeout = () => new Error(`Navigation failed for ${url} (document timed out)`)
     if (!loadFired && !signal?.aborted) {
       // stopLoading may leave a partial DOM without a loadingFailed event.
-      if (mainDoc && inflightIds.has(mainDoc.requestId))
-        throw new Error(`Navigation failed for ${url} (document timed out)`)
+      if (documentPending())
+        throw documentTimeout()
       await cdp.send('Page.stopLoading', {}, sessionId, { timeoutMs: 1000 }).catch(() => {})
     }
 
@@ -2255,6 +2259,15 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
             return
           clearTimeout(wakeTimer)
           const now = Date.now()
+          // A new main document can replace a loaded page during the quiet period.
+          if (documentPending()) {
+            const remaining = navStart + navTimeoutMs - now
+            if (remaining <= 0)
+              finish(documentTimeout())
+            else
+              wakeTimer = setTimeout(schedule, remaining)
+            return
+          }
           const deadline = settleStart + maxSettleMs + startupGraceMs
           if (now >= deadline) {
             finish()
@@ -2363,9 +2376,12 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       }
     }
     const finalUrl = typeof inspected.finalUrl === 'string' ? inspected.finalUrl : ''
+    if (documentPending())
+      throw documentTimeout()
     // A client-side redirect can fail after Page.navigate succeeds.
     if (mainDoc.errorText || unreachable || finalUrl.startsWith('chrome-error:'))
       throw new Error(`Navigation failed for ${url} (${mainDoc.errorText || 'Chrome error page'})`)
+    const inspectedDoc = mainDoc
     const metrics: CdpMetricsSnapshot = inspected.metrics ?? {}
     const dom = inspected.dom
     const domImages = dom?.images
@@ -2652,8 +2668,8 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       url,
       html,
       finalUrl: resolvedFinalUrl,
-      statusCode: mainDoc.status,
-      headers: mainDoc?.headers || {},
+      statusCode: inspectedDoc.status,
+      headers: inspectedDoc.headers || {},
       redirectChain,
       robotsTxt,
       llmsTxt,
@@ -2661,9 +2677,9 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       resources,
       cachedAssets,
       ttfbMs: ttfbMs ?? (Date.now() - navStart),
-      htmlTransferBytes: mainDoc?.encodedDataLength || undefined,
+      htmlTransferBytes: inspectedDoc.encodedDataLength || undefined,
       fetchTime: new Date().toISOString(),
-      httpProtocol: mainDoc?.protocol || 'h2',
+      httpProtocol: inspectedDoc.protocol || 'h2',
       crux: mergedCrux,
       options,
     }
@@ -2678,7 +2694,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
           isDesktop,
           rustFcpMs,
           mainOrigin: finalOrigin,
-          mainFrameId: mainDoc?.frameId,
+          mainFrameId: inspectedDoc.frameId,
           finishedReqs,
           metrics: metrics || {},
         })

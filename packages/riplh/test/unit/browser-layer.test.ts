@@ -1151,6 +1151,43 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     }
   })
 
+  it.each([true, false])('waits for the redirected document after load (stalled: %s)', async (stalled) => {
+    vi.useFakeTimers()
+    const page: MockPageSpec = { html: html1 }
+    const mock = createMockCdpTransport({ [page1]: page })
+    const send = mock.transport.send
+    mock.transport.send = async (method, params, session, opts) => {
+      if (method === 'Page.navigate' && session) {
+        const requestId = 'redirect'
+        setTimeout(() => {
+          mock.emit(session, 'Network.requestWillBeSent', { requestId, type: 'Document', frameId: 'main', request: { url: page2 } })
+          mock.emit(session, 'Network.responseReceived', { requestId, type: 'Document', response: { url: page2, status: 200 } })
+        }, 50)
+        if (!stalled) {
+          setTimeout(() => {
+            page.finalUrl = page2
+            mock.emit(session, 'Network.loadingFinished', { requestId })
+            mock.emit(session, 'Page.loadEventFired', {})
+          }, 600)
+        }
+      }
+      return send(method, params, session, opts)
+    }
+    const browser = createBrowserLayer(mock.transport, { timeoutMs: 1000 })
+    const auditor = createAuditor({ fetch: mockFetch, browser, layer: 'browser' })
+    try {
+      const audit = auditor.auditUrl(page1)
+      const result = stalled
+        ? expect(audit).rejects.toThrow(/timed out/i)
+        : expect(audit).resolves.toMatchObject({ lhr: { finalUrl: page2 } })
+      await Promise.all([result, vi.advanceTimersByTimeAsync(1500)])
+    }
+    finally {
+      vi.useRealTimers()
+      await auditor.close()
+    }
+  })
+
   it('audits an HTTP error response even when an iframe fails', async () => {
     const mock = createMockCdpTransport({ [page1]: { html: html1, status: 404, failedDocument: { nextFrame: 'child', errorText: 'net::ERR_FAILED' } } })
     const auditor = createAuditor({ fetch: mockFetch, browser: createBrowserLayer(mock.transport, { quietMs: 0 }), layer: 'browser' })
