@@ -1,12 +1,14 @@
 import type { CdpSessionTransport } from '../../src/types.js'
 import { runInNewContext } from 'node:vm'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { computeBundleDiffScore, computeJsFingerprint, createBrowserLayer, extractBundleProfile, matchBundleVerdict } from '../../src/browser.js'
 import { createAuditor, createMemoryCache } from '../../src/index.js'
 
 interface MockPageSpec {
   html: string
   rawHtml?: string
+  finalUrl?: string
+  lcpScript?: { url: string, start: number }
   status?: number
   headers?: Record<string, string>
   cls?: number
@@ -177,8 +179,9 @@ function createMockCdpTransport(pages: Record<string, MockPageSpec>) {
           result: {
             value: JSON.stringify({
               html: spec.html,
-              finalUrl: url,
+              finalUrl: spec.finalUrl ?? url,
               metrics: {
+                lcpScript: spec.lcpScript,
                 fcp: spec.fcp ?? 400,
                 lcp: spec.lcp ?? 800,
                 lcpUrl: spec.lcpUrl ?? '',
@@ -296,6 +299,63 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
       return new Response('User-agent: *\nAllow: /\n', { headers: { 'content-type': 'text/plain' } })
     return new Response(null, { status: 404 })
   }
+
+  it.each([
+    { type: 'Script', wait: true },
+    { type: 'Stylesheet', wait: true, prefetch: true },
+    { type: 'Font', wait: true },
+    { type: 'Image', priority: 'High', wait: true },
+    { type: 'Image', priority: 'Low', wait: false },
+    { type: 'Script', child: true, wait: false },
+    { type: 'Script', quietMs: 300, wait: false },
+    { type: 'Script', failed: true, wait: false },
+    { type: 'Script', stalled: true, wait: false },
+    { type: 'Fetch', wait: false },
+  ])('checks outstanding render requests before measuring paint and shift ($type, case %#)', async (scenario) => {
+    vi.useFakeTimers()
+    const navigation = Promise.withResolvers<void>()
+    const page: MockPageSpec = { html: html1, fcp: 400, lcp: 400 }
+    const mock = createMockCdpTransport({ [page1]: page })
+    const send = mock.transport.send
+    mock.transport.send = async (method, params, session, opts) => {
+      if (method === 'Page.navigate' && session) {
+        navigation.resolve()
+        setTimeout(() => {
+          mock.emit(session, 'Network.requestWillBeSent', {
+            requestId: 'late',
+            type: scenario.type,
+            frameId: scenario.child ? 'child' : 'main',
+            request: { url: sharedJs, initialPriority: scenario.priority },
+          })
+        }, 50)
+        if (!scenario.stalled) {
+          setTimeout(() => {
+            mock.emit(session, scenario.failed ? 'Network.loadingFailed' : 'Network.loadingFinished', { requestId: 'late' })
+          }, scenario.failed ? 100 : 550)
+        }
+        setTimeout(() => {
+          page.lcp = 900
+          page.cls = 0.3
+        }, scenario.stalled ? 1300 : 590)
+      }
+      return send(method, params, session, opts)
+    }
+    const browser = createBrowserLayer(mock.transport, { quietMs: scenario.quietMs })
+    const auditor = createAuditor({ browser, fetch: mockFetch, layer: 'auto' })
+    try {
+      const result = auditor.auditUrl(page1, scenario.prefetch ? { prefetchedDocument: { html: html1 } } : {})
+      await navigation.promise
+      await vi.advanceTimersByTimeAsync(1500)
+      const { lhr } = await result
+      const fcp = lhr.audits['first-contentful-paint']!.numericValue!
+      expect(lhr.audits['largest-contentful-paint']!.numericValue).toBe(fcp + (scenario.wait ? 550 : 0))
+      expect(lhr.audits['cumulative-layout-shift']!.numericValue).toBe(scenario.wait ? 0.3 : 0)
+    }
+    finally {
+      vi.useRealTimers()
+      await auditor.close()
+    }
+  })
 
   const startupHtml = html1.replace('<main>', '<main on-document:qinit="editor.js#start">')
   it.each([
@@ -1158,12 +1218,88 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
       expect(lhr.audits['largest-contentful-paint']!.numericValue).toBe(expected)
       if (scenario === 'paint') {
         const repeat = await auditor.auditUrl(page1)
-        const sibling = await auditor.auditUrl(page2)
+        const sibling = await auditor.auditUrl(page2, { maxBrowserRunsPerOrigin: 1 })
         expect(repeat.lhr.audits['largest-contentful-paint']!.numericValue).toBe(expected)
+        expect(sibling.browserProvenance?.budgetFallback).toBe(true)
         expect(sibling.lhr.audits['largest-contentful-paint']!.numericValue).toBeLessThan(expected)
         expect(mock.navigations).toEqual([page1])
         const field = await auditor.auditUrl(page1, { layer: 'browser', crux: { lcpMs: 3100 } })
         expect(field.lhr.audits['largest-contentful-paint']!.numericValue).toBe(3100)
+      }
+    }
+    finally {
+      await auditor.close()
+    }
+  })
+
+  it.each([
+    { formFactor: 'mobile', delta: 1800, measure: true },
+    { formFactor: 'mobile', delta: 600, measure: false },
+    { formFactor: 'desktop', delta: 1200, measure: true },
+  ] as const)('checks a late text paint without script attribution ($formFactor, $delta ms)', async ({ formFactor, delta, measure }) => {
+    const mock = createMockCdpTransport({
+      [page1]: { html: html1, fcp: 400, lcp: 400 + delta },
+      [page2]: { html: html2, fcp: 400, lcp: 400 },
+    })
+    const auditor = createAuditor({
+      browser: createBrowserLayer(mock.transport, { quietMs: 0 }),
+      options: { includeLayout: true, formFactor },
+      fetch: mockFetch,
+      layer: 'auto',
+    })
+    try {
+      await auditor.auditUrl(page1)
+      const second = await auditor.auditUrl(page2)
+      const repeat = await auditor.auditUrl(page1)
+      expect(mock.navigations).toEqual(measure ? [page1, page2] : [page1])
+      if (measure) {
+        expect(second.lhr.audits['largest-contentful-paint']!.numericValue).toBe(second.lhr.audits['first-contentful-paint']!.numericValue)
+        const fcp = repeat.lhr.audits['first-contentful-paint']!.numericValue!
+        expect(repeat.lhr.audits['largest-contentful-paint']!.numericValue).toBe(Math.round(fcp + 1.1 * delta))
+      }
+    }
+    finally {
+      await auditor.close()
+    }
+  })
+
+  it.each([true, false])('measures each page when a script can turn a fast text paint into a slow one (second page also slow: %s)', async (slow) => {
+    function latePage(url: string, bytes: number): MockPageSpec {
+      const script = `${url}.js`
+      return {
+        html: html1,
+        finalUrl: `${url}#loaded`,
+        lcpScript: { url: script, start: 500 },
+        subresources: [{ type: 'Script', url: script, priority: 'Low', encodedDataLength: bytes, body: 'void 0', contentType: 'text/javascript' }],
+      }
+    }
+    const mock = createMockCdpTransport({
+      [page1]: latePage(page1, 1_024_000),
+      [page2]: slow ? latePage(page2, 819_200) : { html: html2, lcp: 400 },
+      [page3]: { html: html2, lcp: 400 },
+    })
+    const auditor = createAuditor({
+      browser: createBrowserLayer(mock.transport, { quietMs: 0 }),
+      options: { includeLayout: true },
+      fetch: mockFetch,
+      layer: 'auto',
+    })
+    try {
+      const first = await auditor.auditUrl(page1)
+      expect(first.lhr.audits['largest-contentful-paint']!.numericValue).toBe(5300)
+      const field = await auditor.auditUrl(page2, { crux: { lcpMs: 1200 } })
+      expect(field.lhr.audits['largest-contentful-paint']!.numericValue).toBe(1200)
+      expect(mock.navigations).toEqual([page1])
+      const [second, concurrent] = await Promise.all([auditor.auditUrl(page2), auditor.auditUrl(page2)])
+      const third = await auditor.auditUrl(page3, { prefetchedDocument: { html: html2 } })
+      expect(third.lhr.audits['largest-contentful-paint']!.numericValue).toBe(third.lhr.audits['first-contentful-paint']!.numericValue)
+      const repeat = await auditor.auditUrl(page1)
+      const next = await auditor.auditUrl(page2)
+      expect(mock.navigations).toEqual([page1, page2, page3])
+      expect(repeat.lhr.audits['largest-contentful-paint']!.numericValue).toBe(5300)
+      for (const result of [second, concurrent, next]) {
+        const expected = slow ? 4300 : result.lhr.audits['first-contentful-paint']!.numericValue
+        expect(result.lhr.audits['largest-contentful-paint']!.numericValue).toBe(expected)
       }
     }
     finally {

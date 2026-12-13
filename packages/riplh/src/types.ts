@@ -392,6 +392,8 @@ export interface BundleBrowserVerdict {
     kind: 'text'
     delayMs: number
     stylesheetUrls: string[]
+    /** Original request when the late paint changed the LCP rating and needs a page-specific measurement. */
+    pageUrl?: string
     /** Script transfer costs belong only to the page that drew the text. */
     script?: { requestedUrl: string, transferMs: number, renderMs: number }
   }
