@@ -12,7 +12,8 @@ function setup(version = '0.2.8') {
   const native = [{ name: platform, version }]
   const registry = vi.fn(async (_name: string) => new Response(null, { status: 404 }))
   const publish = vi.fn()
-  return { crateVersion: version, tag: `v${version}`, sdk, native, registry, publish }
+  const available = vi.fn(async (_name: string, _version: string) => true)
+  return { crateVersion: version, tag: `v${version}`, sdk, native, registry, publish, available }
 }
 
 describe('npm release', () => {
@@ -27,6 +28,56 @@ describe('npm release', () => {
     options.registry.mockResolvedValueOnce(published('0.2.8'))
     await releaseNpm(options)
     expect(options.publish.mock.calls).toEqual([['riplh', 'latest']])
+  })
+
+  it('waits for all platform downloads before publishing the SDK, even on resume', async () => {
+    vi.useFakeTimers()
+    const options = setup()
+    const second = '@riplh/rust-darwin-arm64'
+    options.native.push({ name: second, version: options.sdk.version })
+    Object.assign(options.sdk.optionalDependencies, { [second]: 'workspace:*' })
+    options.registry.mockResolvedValueOnce(published(options.sdk.version))
+    const start = Date.now()
+    options.available.mockImplementation(async name => name !== platform || Date.now() - start >= 180_000)
+    try {
+      const release = releaseNpm(options)
+      await vi.advanceTimersByTimeAsync(120_000)
+      expect(options.publish.mock.calls).toEqual([[second, 'latest']])
+      await vi.runAllTimersAsync()
+      await release
+      expect(options.publish.mock.calls).toEqual([[second, 'latest'], ['riplh', 'latest']])
+      expect(options.available).toHaveBeenCalledWith('riplh', options.sdk.version)
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('stops before publishing the SDK if a platform never becomes available', async () => {
+    vi.useFakeTimers()
+    const options = setup()
+    options.available.mockResolvedValue(false)
+    try {
+      const result = expect(releaseNpm(options)).rejects.toThrow(platform)
+      await Promise.all([result, vi.runAllTimersAsync()])
+      expect(options.publish.mock.calls).toEqual([[platform, 'latest']])
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('retries a timed out download check without repeating an upload', async () => {
+    vi.useFakeTimers()
+    const options = setup()
+    options.available.mockRejectedValueOnce(new DOMException('Timed out', 'TimeoutError'))
+    try {
+      await Promise.all([releaseNpm(options), vi.runAllTimersAsync()])
+      expect(options.publish.mock.calls).toEqual([[platform, 'latest'], ['riplh', 'latest']])
+    }
+    finally {
+      vi.useRealTimers()
+    }
   })
 
   it.each([
