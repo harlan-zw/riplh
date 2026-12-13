@@ -146,6 +146,8 @@ export interface SubresourceManifest {
   preloadUrls: string[]
   /** One origin per non-lazy iframe, including placeholders for deferred content. */
   eagerFrameOrigins?: string[]
+  /** External Qwik handlers that run at document initialization. */
+  startupHandlers?: string[]
 }
 
 export interface PageSnapshotInput {
@@ -361,6 +363,8 @@ export interface CachedHttpResponse {
 export interface BundleScriptProfile {
   /** Order-independent key for the origins and counts of embedded frames. */
   frameFingerprint?: string
+  /** Startup modules and symbols, independent of serialized capture indices. */
+  startupFingerprint?: string
   firstPartyScripts: string[]
   thirdPartyScripts: string[]
   inlineHashes: string[]
@@ -384,7 +388,13 @@ export interface BundleBrowserVerdict {
   sharedTbtMs?: number | null
   cls?: number | null
   /** For text, retain the modeled delay after first paint, never an absolute paint time. */
-  paint?: { kind: 'image' } | { kind: 'text', delayMs: number, stylesheetUrls: string[] }
+  paint?: { kind: 'image' } | {
+    kind: 'text'
+    delayMs: number
+    stylesheetUrls: string[]
+    /** Script transfer costs belong only to the page that drew the text. */
+    script?: { requestedUrl: string, transferMs: number, renderMs: number }
+  }
   profile?: BundleScriptProfile
 }
 
