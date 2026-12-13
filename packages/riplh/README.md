@@ -8,7 +8,7 @@ Two-layer Lighthouse 13.7.0 and axe-core engine in Rust and WebAssembly: ~3 ms s
 
 ## Installation
 
-Requires Node.js 22+ (or Cloudflare Workers `workerd`).
+Requires Node.js 22+ or Cloudflare Workers (`workerd`).
 
 ```bash
 pnpm add riplh
@@ -16,7 +16,7 @@ pnpm add riplh
 
 ### Bundler compatibility
 
-The Node.js entry loads native NAPI platform binaries (`@riplh/rust-*`). If a server bundler fails to resolve native `.node` addons, mark `riplh` as external (for example, `serverExternalPackages: ['riplh']` in Next.js or `externals: ['riplh']` in Webpack). Cloudflare Workers automatically resolve the `workerd` WebAssembly entry with no native dependencies.
+The Node.js entry loads native NAPI platform binaries (`@riplh/rust-*`). If a server bundler fails to resolve native `.node` addons, mark `riplh` as external (for example, `serverExternalPackages: ['riplh']` in Next.js or `externals: ['riplh']` in Webpack). Cloudflare Workers resolve the `workerd` WebAssembly entry automatically with no native dependencies.
 
 ## Quickstart
 
@@ -36,7 +36,7 @@ const page2 = await auditor.auditUrl('https://example.com/about')
 
 ## Two-layer browser auditing
 
-Layer 2 is opt-in and treeshakable (`0 B` side effects). Compose `riplh/browser` (`env.BROWSER` in Workers or `{ wsUrl }`) and `riplh/browser/node` (`launchBrowser()` locally) with explicit `layer` controls (`static`, `auto`, `escalate`, `browser`):
+Layer 2 is opt-in and treeshakable. Combine `riplh/browser` (`env.BROWSER` in Workers or `{ wsUrl }`) with `riplh/browser/node` (`launchBrowser()` locally), and choose a `layer` (`static`, `auto`, `escalate`, or `browser`):
 
 ```ts
 import { createAuditor } from 'riplh'
@@ -83,7 +83,7 @@ export default {
 }
 ```
 
-Outside `workerd`, import from `riplh/wasm` and call the default async initializer or `initSync()` before calling audit functions.
+Outside `workerd`, import from `riplh/wasm` and call `await default()` or `initSync()` before auditing.
 
 ## Two-phase zero-HTML crawling
 

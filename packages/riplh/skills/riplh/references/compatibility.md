@@ -36,7 +36,9 @@ Three audits appear in two categories (`document-title`, `image-alt`, `cumulativ
 | Import | Export condition | Engine | Init step |
 | --- | --- | --- | --- |
 | `riplh` | `import` / `default` (Node 22+) | Native NAPI (`@riplh/rust-*`) | None |
-| `riplh` | `workerd`, `edge-light` | Bundler WASM (~507 KB gz) | None |
+| `riplh` | `workerd`, `edge-light` | Bundler WASM (~506 kB gz) | None |
 | `riplh/wasm` | direct subpath | Web WASM | `await default()` or `initSync()` |
+| `riplh/browser` | direct subpath | Thin WebSocket CDP Layer 2 adapter | Pass `env.BROWSER`, `{ wsUrl }`, or custom transport |
+| `riplh/browser/node` | direct subpath | Local `chrome-headless-shell` / Chrome launcher | `await launchBrowser()` |
 
 Rust panics in WASM entries are caught and rethrown as standard JavaScript `Error` objects; catch them per request in Workers.
