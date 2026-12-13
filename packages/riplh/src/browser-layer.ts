@@ -2135,6 +2135,20 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
     if (mainDoc && !isHtmlContentType(mainContentType))
       throw new Error(`Skipping non-HTML response (${mainContentType}) for ${mainDoc.url || url}`)
 
+    // Cold Auto and forced browser audits have no static profile. Read the
+    // response during the quiet period and reuse it for the bundle verdict.
+    const rawDocUrl = mainDoc?.url || url
+    let rawManifest: SubresourceManifest | undefined
+    const rawMainDocPromise: Promise<string | undefined> = (!staticJsFingerprint && mainDoc?.requestId)
+      ? cdp.send('Network.getResponseBody', { requestId: mainDoc.requestId }, sessionId, { timeoutMs: 2000, signal })
+          .then((b: { body?: string, base64Encoded?: boolean }) => {
+            if (!b?.body)
+              return undefined
+            return b.base64Encoded ? textDecoder.decode(base64ToBytes(b.body)) : String(b.body)
+          })
+          .catch(() => undefined)
+      : Promise.resolve(undefined)
+
     if (quietMs > 0) {
       if (signal?.aborted)
         throw createAbortError(signal)
@@ -2143,7 +2157,8 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       const alreadyWaitedPostDcl = !loadFired && dclAt !== null && (settleStart - dclAt >= 1000)
       // A startup handler can import another script after load. Give it the
       // same rendering window as a third-party script present at load.
-      const startupGraceMs = staticProfile?.startupFingerprint && !hasCallerQuiet && !alreadyWaitedPostDcl ? 600 : 0
+      const allowStartupGrace = !hasCallerQuiet && !alreadyWaitedPostDcl
+      let startupGraceMs = allowStartupGrace && staticProfile?.startupFingerprint ? 600 : 0
       let maxSettleMs = Math.max(quietMs, hasCallerQuiet ? Math.min(DEFAULT_MAX_SETTLE_MS, quietMs * 4) : DEFAULT_MAX_SETTLE_MS)
       if (alreadyWaitedPostDcl)
         maxSettleMs = Math.min(maxSettleMs, 200)
@@ -2173,7 +2188,6 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       await new Promise<void>((resolve, reject) => {
         let settled = false
         let wakeTimer: ReturnType<typeof setTimeout> | undefined
-        const deadline = settleStart + maxSettleMs + startupGraceMs
 
         const finish = (err?: unknown) => {
           if (settled)
@@ -2198,6 +2212,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
             return
           clearTimeout(wakeTimer)
           const now = Date.now()
+          const deadline = settleStart + maxSettleMs + startupGraceMs
           if (now >= deadline) {
             finish()
             return
@@ -2219,6 +2234,17 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
         }
         signal?.addEventListener('abort', onAbort, { once: true })
         onSettleActivity = schedule
+        if (allowStartupGrace && !staticProfile) {
+          void rawMainDocPromise.then((rawHtml) => {
+            if (!rawHtml || settled)
+              return
+            rawManifest = extractSubresourceManifest({ url, html: rawHtml, finalUrl: rawDocUrl })
+            if (rawManifest.startupHandlers?.length) {
+              startupGraceMs = 600
+              schedule()
+            }
+          }).catch(finish)
+        }
         schedule()
       })
     }
@@ -2447,16 +2473,6 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
 
     const bodyBatch = toFetchBody.slice(0, 28)
     const overflowBatch = toFetchBody.slice(28)
-
-    const rawMainDocPromise: Promise<string | undefined> = (!staticJsFingerprint && mainDoc?.requestId)
-      ? cdp.send('Network.getResponseBody', { requestId: mainDoc.requestId }, sessionId, { timeoutMs: 2000, signal })
-          .then((b: { body?: string, base64Encoded?: boolean }) => {
-            if (!b?.body)
-              return undefined
-            return b.base64Encoded ? textDecoder.decode(base64ToBytes(b.body)) : String(b.body)
-          })
-          .catch(() => undefined)
-      : Promise.resolve(undefined)
 
     const [rawMainDocHtml] = await Promise.all([
       rawMainDocPromise,
@@ -2750,7 +2766,8 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
     let effectiveStaticFp = staticJsFingerprint
     let effectiveStaticProfile = staticProfile
     if (!effectiveStaticFp && rawMainDocHtml) {
-      const rawManifest = extractSubresourceManifest({ url, html: rawMainDocHtml, finalUrl: resolvedFinalUrl })
+      if (!rawManifest || rawDocUrl !== resolvedFinalUrl)
+        rawManifest = extractSubresourceManifest({ url, html: rawMainDocHtml, finalUrl: resolvedFinalUrl })
       effectiveStaticProfile = extractBundleProfile(resolvedFinalUrl, rawMainDocHtml, rawManifest)
       effectiveStaticFp = fingerprintFromProfile(finalOrigin, effectiveStaticProfile)
     }

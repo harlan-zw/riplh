@@ -6,6 +6,7 @@ import { createAuditor, createMemoryCache } from '../../src/index.js'
 
 interface MockPageSpec {
   html: string
+  rawHtml?: string
   status?: number
   headers?: Record<string, string>
   cls?: number
@@ -93,6 +94,8 @@ function createMockCdpTransport(pages: Record<string, MockPageSpec>) {
         if (!spec)
           throw new Error(`No mock page for ${url}`)
         const bodies = new Map<string, string>()
+        if (spec.rawHtml)
+          bodies.set('doc', spec.rawHtml)
         sessionBodies.set(sessionId, bodies)
 
         queueMicrotask(async () => {
@@ -294,9 +297,15 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     return new Response(null, { status: 404 })
   }
 
-  it('allows a third-party script loaded by a startup handler to finish drawing', async () => {
-    const html = html1.replace('<main>', '<main on-document:qinit="editor.js#start">')
-    const page: MockPageSpec = { html, fcp: 400, lcp: 400 }
+  const startupHtml = html1.replace('<main>', '<main on-document:qinit="editor.js#start">')
+  it.each([
+    { mode: 'prefetched Auto', layer: 'auto', html: startupHtml, prefetch: true, quietMs: undefined, delay: 528 },
+    { mode: 'cold Auto', layer: 'auto', html: startupHtml, prefetch: false, quietMs: undefined, delay: 528 },
+    { mode: 'forced browser', layer: 'browser', html: startupHtml, prefetch: false, quietMs: undefined, delay: 528 },
+    { mode: 'explicit quiet period', layer: 'browser', html: startupHtml, prefetch: false, quietMs: 300, delay: 0 },
+    { mode: 'no startup handler', layer: 'auto', html: html1, prefetch: false, quietMs: undefined, delay: 0 },
+  ] as const)('limits extra time for late third-party paint to startup handlers ($mode)', async ({ layer, html, prefetch, quietMs, delay }) => {
+    const page: MockPageSpec = { html: html1, rawHtml: html, fcp: 400, lcp: 400 }
     const mock = createMockCdpTransport({ [page1]: page })
     const send = mock.transport.send
     mock.transport.send = async (method, params, session, opts) => {
@@ -311,10 +320,10 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
       }
       return send(method, params, session, opts)
     }
-    const auditor = createAuditor({ fetch: mockFetch, browser: createBrowserLayer(mock.transport), layer: 'auto' })
+    const auditor = createAuditor({ fetch: mockFetch, browser: createBrowserLayer(mock.transport, { quietMs }), layer })
     try {
-      const { lhr } = await auditor.auditUrl(page1, { prefetchedDocument: { html } })
-      expect(lhr.audits['largest-contentful-paint']!.numericValue).toBe(lhr.audits['first-contentful-paint']!.numericValue! + 528)
+      const { lhr } = await auditor.auditUrl(page1, prefetch ? { prefetchedDocument: { html } } : {})
+      expect(lhr.audits['largest-contentful-paint']!.numericValue).toBe(lhr.audits['first-contentful-paint']!.numericValue! + delay)
     }
     finally {
       await auditor.close()
