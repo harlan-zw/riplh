@@ -1650,6 +1650,71 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     }
   })
 
+  it.each([
+    { cls: 0.32, slow: false },
+    { cls: 0, slow: true },
+  ])('measures a much smaller layout with prior CLS $cls and slow paint $slow', async ({ cls, slow }) => {
+    const large = makeDoc('Index', [sharedJs], '<section>Index entry</section>'.repeat(180))
+    const html = slow ? html2.replace('</head>', '<link rel="stylesheet" href="/large.css"></head>') : html2
+    const mock = createMockCdpTransport({
+      [page1]: { html: large, cls },
+      [page2]: { html, cls: 0.63 },
+    })
+    const auditor = createAuditor({
+      fetch: (input, init) => String(input).endsWith('/large.css')
+        ? Promise.resolve(new Response('body{}', { headers: { 'content-type': 'text/css', 'content-length': '500000' } }))
+        : mockFetch(input, init),
+      browser: createBrowserLayer(mock.transport, { quietMs: 0 }),
+      layer: 'auto',
+    })
+    try {
+      await auditor.auditUrl(page1)
+      const prefetchedDocument = { html }
+      const field = await auditor.auditUrl(page2, { prefetchedDocument, crux: { cls: 0.02 } })
+      expect(field.layer).toBe('hybrid-deduped')
+      expect(field.lhr.audits['cumulative-layout-shift']?.numericValue).toBe(0.02)
+
+      const capped = await auditor.auditUrl(page2, { prefetchedDocument, maxBrowserRunsPerOrigin: 1 })
+      if (slow)
+        expect(capped.lhr.audits['largest-contentful-paint']?.numericValue).toBeGreaterThan(2500)
+      expect(capped.browserProvenance?.budgetFallback).toBe(true)
+      expect(capped.lhr.audits['cumulative-layout-shift']?.numericValue).toBeUndefined()
+
+      const results = await Promise.all([
+        auditor.auditUrl(page2, { prefetchedDocument }),
+        auditor.auditUrl(page2, { prefetchedDocument }),
+      ])
+      expect(mock.navigations).toEqual([page1, page2])
+      for (const result of results)
+        expect(result.lhr.audits['cumulative-layout-shift']?.numericValue).toBe(0.63)
+    }
+    finally {
+      await auditor.close()
+    }
+  })
+
+  it('keeps a small layout shift across different page sizes when the next page paints quickly', async () => {
+    const large = makeDoc('Index', [sharedJs], '<section>Index entry</section>'.repeat(180))
+    const mock = createMockCdpTransport({
+      [page1]: { html: large, cls: 0.013, longTasks: [{ start: 450, duration: 65 }] },
+      [page2]: { html: html2 },
+    })
+    const auditor = createAuditor({
+      fetch: mockFetch,
+      browser: createBrowserLayer(mock.transport, { quietMs: 0 }),
+      layer: 'auto',
+    })
+    try {
+      await auditor.auditUrl(page1)
+      const result = await auditor.auditUrl(page2)
+      expect(result.browserProvenance?.inheritedFrom).toBe(page1)
+      expect(result.lhr.audits['cumulative-layout-shift']?.numericValue).toBe(0.013)
+    }
+    finally {
+      await auditor.close()
+    }
+  })
+
   it('reuses the cached result when a script adds enough elements before paint', async () => {
     const origin = 'https://insert.test'
     const home = `${origin}/`
