@@ -14,9 +14,10 @@ interface ReleaseOptions {
   verifyOnly?: boolean
   registry: (name: string) => Promise<Response>
   publish: (name: string, distTag: 'latest' | 'beta') => Promise<void>
+  available: (name: string, version: string) => Promise<boolean>
 }
 
-export async function releaseNpm({ tag, crateVersion, sdk, native, verifyOnly, registry, publish }: ReleaseOptions) {
+export async function releaseNpm({ tag, crateVersion, sdk, native, verifyOnly, registry, publish, available }: ReleaseOptions) {
   const { version, optionalDependencies } = sdk
   if (tag !== `v${version}` || !/^v\d+\.\d+\.\d+(?:-beta\.\d+)?$/.test(tag))
     throw new Error(`Expected a stable or beta tag matching riplh@${version}. Received ${tag}.`)
@@ -53,8 +54,34 @@ export async function releaseNpm({ tag, crateVersion, sdk, native, verifyOnly, r
   if (verifyOnly && missing.length)
     throw new Error(`Missing npm packages for ${tag}: ${missing.join(', ')}.`)
 
-  for (const name of missing)
-    await publish(name, distTag)
+  // npm can acknowledge an upload minutes before its archive becomes downloadable.
+  async function publishGroup(names: string[]) {
+    for (const name of names) {
+      if (missing.includes(name))
+        await publish(name, distTag)
+    }
+    const deadline = Date.now() + 600_000
+    let pending = names
+    while (pending.length) {
+      const ready = await Promise.all(pending.map(name => available(name, version).catch((error: unknown) => {
+        if (error instanceof Error && (error.name === 'TimeoutError' || (error instanceof TypeError && error.cause))) {
+          console.warn(`Could not check ${name}@${version} (${error.message}). Retrying.`)
+          return false
+        }
+        throw error
+      })))
+      pending = pending.filter((_, index) => !ready[index])
+      if (!pending.length)
+        return
+      if (Date.now() >= deadline)
+        throw new Error(`npm downloads unavailable for ${tag}: ${pending.join(', ')}`)
+      console.log(`Waiting for npm downloads for ${tag}: ${pending.join(', ')}`)
+      await new Promise(resolve => setTimeout(resolve, 15_000))
+    }
+  }
+
+  await publishGroup(native.map(pkg => pkg.name))
+  await publishGroup([sdk.name])
 }
 
 function registryUrl(name: string) {
@@ -82,8 +109,18 @@ if (import.meta.main) {
     registry: name => fetch(registryUrl(name), { signal: AbortSignal.timeout(15_000) }),
     async publish(name, distTag) {
       execFileSync('pnpm', ['publish', '--access', 'public', '--no-git-checks', '--provenance', '--tag', distTag, '--filter', name], { stdio: 'inherit' })
-      // Wait for the registry to serve this version before releasing the SDK.
-      execFileSync('curl', ['-fsS', '--retry', '5', '--retry-all-errors', '-o', '/dev/null', `${registryUrl(name)}/${sdk.version}`], { stdio: 'inherit' })
+    },
+    async available(name, version) {
+      const response = await fetch(`${registryUrl(name)}/${version}`, { signal: AbortSignal.timeout(15_000) })
+      if (!response.ok) {
+        await response.body?.cancel()
+        return false
+      }
+      const pkg = await response.json()
+      if (pkg.name !== name || pkg.version !== version || new URL(pkg.dist.tarball).origin !== 'https://registry.npmjs.org')
+        throw new Error(`Unexpected npm metadata for ${name}@${version}.`)
+      const archive = await fetch(pkg.dist.tarball, { method: 'HEAD', signal: AbortSignal.timeout(15_000) })
+      return archive.ok
     },
   })
   console.log(`Verified ${native.length + 1} npm packages at ${sdk.version}.`)
