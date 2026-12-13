@@ -12,11 +12,11 @@ interface ReleaseOptions {
   sdk: Package & { optionalDependencies: Record<string, string> }
   native: Package[]
   verifyOnly?: boolean
-  status: (name: string, version: string) => Promise<number>
+  registry: (name: string) => Promise<Response>
   publish: (name: string, distTag: 'latest' | 'beta') => Promise<void>
 }
 
-export async function releaseNpm({ tag, crateVersion, sdk, native, verifyOnly, status, publish }: ReleaseOptions) {
+export async function releaseNpm({ tag, crateVersion, sdk, native, verifyOnly, registry, publish }: ReleaseOptions) {
   const { version, optionalDependencies } = sdk
   if (tag !== `v${version}` || !/^v\d+\.\d+\.\d+(?:-beta\.\d+)?$/.test(tag))
     throw new Error(`Expected a stable or beta tag matching riplh@${version}. Received ${tag}.`)
@@ -32,24 +32,33 @@ export async function releaseNpm({ tag, crateVersion, sdk, native, verifyOnly, s
     throw new Error(`Missing native packages for riplh@${version}: ${[...platforms].join(', ')}.`)
 
   // Resolve the whole release before the first irreversible upload.
+  const distTag = tag.includes('-beta.') ? 'beta' : 'latest'
   const missing: string[] = []
   for (const { name } of [...native, sdk]) {
-    const code = await status(name, version)
-    if (code === 404)
-      missing.push(name)
-    else if (code !== 200)
-      throw new Error(`npm returned HTTP ${code} for ${name}@${version}.`)
+    const response = await registry(name)
+    if (response.status === 200) {
+      const metadata = await response.json()
+      if (Object.hasOwn(metadata.versions, version))
+        continue
+      const previous = metadata['dist-tags'][distTag]
+      // Compare the version numbers within one channel, including beta.10.
+      if (previous && previous.localeCompare(version, 'en', { numeric: true }) > 0)
+        throw new Error(`Refusing to move ${name}@${distTag} from ${previous} back to ${version}.`)
+    }
+    else if (response.status !== 404) {
+      throw new Error(`npm returned HTTP ${response.status} for ${name}@${version}.`)
+    }
+    missing.push(name)
   }
   if (verifyOnly && missing.length)
     throw new Error(`Missing npm packages for ${tag}: ${missing.join(', ')}.`)
 
-  const distTag = tag.includes('-beta.') ? 'beta' : 'latest'
   for (const name of missing)
     await publish(name, distTag)
 }
 
-function registryUrl(name: string, version: string) {
-  return `https://registry.npmjs.org/${name.replace('/', '%2F')}/${version}`
+function registryUrl(name: string) {
+  return `https://registry.npmjs.org/${name.replace('/', '%2F')}`
 }
 
 if (import.meta.main) {
@@ -70,14 +79,11 @@ if (import.meta.main) {
     verifyOnly: process.env.VERIFY_ONLY !== 'false',
     sdk,
     native,
-    async status(name, version) {
-      const code = execFileSync('curl', ['-sS', '--retry', '3', '-o', '/dev/null', '-w', '%{http_code}', registryUrl(name, version)])
-      return Number(code.toString())
-    },
+    registry: name => fetch(registryUrl(name), { signal: AbortSignal.timeout(15_000) }),
     async publish(name, distTag) {
       execFileSync('pnpm', ['publish', '--access', 'public', '--no-git-checks', '--provenance', '--tag', distTag, '--filter', name], { stdio: 'inherit' })
       // Wait for the registry to serve this version before releasing the SDK.
-      execFileSync('curl', ['-fsS', '--retry', '5', '--retry-all-errors', '-o', '/dev/null', registryUrl(name, sdk.version)], { stdio: 'inherit' })
+      execFileSync('curl', ['-fsS', '--retry', '5', '--retry-all-errors', '-o', '/dev/null', `${registryUrl(name)}/${sdk.version}`], { stdio: 'inherit' })
     },
   })
   console.log(`Verified ${native.length + 1} npm packages at ${sdk.version}.`)

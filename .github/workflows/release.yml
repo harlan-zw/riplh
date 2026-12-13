@@ -32,6 +32,9 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     needs: [native]
+    concurrency:
+      group: npm-publish
+      queue: max
     permissions:
       contents: read
       id-token: write
