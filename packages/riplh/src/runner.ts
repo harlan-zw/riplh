@@ -408,6 +408,7 @@ export function createEngineApi(bindings: EngineBindings & {
     async function findCachedVerdict(
       verdictKey: string,
       originKey: string,
+      finalUrl: string,
       profile: BundleScriptProfile | undefined,
       elementCount?: number,
       scriptDiffThreshold = DEFAULT_SCRIPT_DIFF_THRESHOLD,
@@ -426,7 +427,7 @@ export function createEngineApi(bindings: EngineBindings & {
             domRatioThreshold: config.browser.domRatioThreshold,
           })
           if (exactScore <= scriptDiffThreshold) {
-            if (hasSimilarDom(exact, elementCount))
+            if (exact.sourceUrl === finalUrl || hasSimilarDom(exact, elementCount))
               return exact
             // The latest measurement for these scripts may belong to a different layout.
             fallback = exact
@@ -1206,7 +1207,7 @@ export function createEngineApi(bindings: EngineBindings & {
         if (isEmptySpaHint(html, manifest))
           return runLayer2Counted(originKey, undefined, jsFingerprint, profile)
 
-        let cachedPreCheck = await findCachedVerdict(verdictKey, originKey, profile, undefined, effectiveScriptDiffThreshold)
+        let cachedPreCheck = await findCachedVerdict(verdictKey, originKey, finalUrl, profile, undefined, effectiveScriptDiffThreshold)
         const count = manifest.elementCount
         const checkCls = overrides.crux === undefined ? !config.resolveCrux : overrides.crux?.cls == null
         // Only skip asset discovery for identical scripts. A partial match can
@@ -1220,7 +1221,7 @@ export function createEngineApi(bindings: EngineBindings & {
         ) {
           // Another cached page may fit even when the exact script match does not.
           const accept = checkCls ? (v: BundleBrowserVerdict) => canShareCls(v, count) : undefined
-          cachedPreCheck = await findCachedVerdict(verdictKey, originKey, profile, count, effectiveScriptDiffThreshold, accept)
+          cachedPreCheck = await findCachedVerdict(verdictKey, originKey, finalUrl, profile, count, effectiveScriptDiffThreshold, accept)
         }
         if (!cachedPreCheck) {
           // Check pending runs synchronously after cache lookup with no intervening await
@@ -1369,7 +1370,7 @@ export function createEngineApi(bindings: EngineBindings & {
           : undefined
         const acceptCls = (v: BundleBrowserVerdict) => cruxResolved?.cls != null || canShareCls(v, out.stats.elementCount, slowPaint)
         const accept = (v: BundleBrowserVerdict) => acceptCls(v) && (!acceptPaint || acceptPaint(v))
-        const findMatch = () => findCachedVerdict(vKey, oKey, prof, out.stats.elementCount, effectiveScriptDiffThreshold, accept)
+        const findMatch = () => findCachedVerdict(vKey, oKey, finalUrl, prof, out.stats.elementCount, effectiveScriptDiffThreshold, accept)
 
         const applyMatchedVerdict = (verdict: BundleBrowserVerdict, budgetFallback: boolean): FullAuditOutput => {
           const score = prof && config.browser?.scoreVerdict

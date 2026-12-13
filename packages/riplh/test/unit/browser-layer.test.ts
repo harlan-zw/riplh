@@ -1718,6 +1718,29 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     }
   })
 
+  it('prefers the current URL over a sibling that looks similar before hydration', async () => {
+    const hydrated = html1.replace('</main>', `${'<section>Extra</section>'.repeat(120)}</main>`)
+    const mock = createMockCdpTransport({
+      [page1]: { html: hydrated, cls: 0.03 },
+      [page2]: { html: html2, cls: 0.37 },
+    })
+    const auditor = createAuditor({
+      fetch: mockFetch,
+      browser: createBrowserLayer(mock.transport, { quietMs: 0 }),
+      layer: 'auto',
+    })
+    try {
+      await auditor.auditUrl(page2)
+      await auditor.auditUrl(page1, { layer: 'browser' })
+      const result = await auditor.auditUrl(page1)
+      expect(mock.navigations).toEqual([page2, page1])
+      expect(result.lhr.audits['cumulative-layout-shift']?.numericValue).toBe(0.03)
+    }
+    finally {
+      await auditor.close()
+    }
+  })
+
   it('reports the same shift to concurrent callers when hydration expands the page', async () => {
     const hydrated = html1.replace('</main>', `${'<section>Extra</section>'.repeat(120)}</main>`)
     const mock = createMockCdpTransport({ [page1]: { html: hydrated, cls: 0.63 } })
