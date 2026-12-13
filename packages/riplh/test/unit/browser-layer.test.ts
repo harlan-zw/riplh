@@ -1263,6 +1263,26 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     }
   })
 
+  it('keeps the late text paint delay on a repeat audit when hydration expands the page', async () => {
+    const hydrated = html1.replace('</main>', `${'<section>Extra</section>'.repeat(25)}</main>`)
+    const mock = createMockCdpTransport({ [page1]: { html: hydrated, fcp: 400, lcp: 2200 } })
+    const auditor = createAuditor({
+      browser: createBrowserLayer(mock.transport, { quietMs: 0 }),
+      options: { includeLayout: true },
+      fetch: mockFetch,
+      layer: 'auto',
+    })
+    try {
+      await auditor.auditUrl(page1)
+      const { lhr } = await auditor.auditUrl(page1)
+      expect(mock.navigations).toEqual([page1])
+      expect(lhr.audits['largest-contentful-paint']!.numericValue).toBe(lhr.audits['first-contentful-paint']!.numericValue! + 1980)
+    }
+    finally {
+      await auditor.close()
+    }
+  })
+
   it.each([true, false])('measures each page when a script can turn a fast text paint into a slow one (second page also slow: %s)', async (slow) => {
     function latePage(url: string, bytes: number): MockPageSpec {
       const script = `${url}.js`

@@ -1577,14 +1577,15 @@ export function applyBundleVerdict(
   // page's document, blocking resource and layout costs through its own FCP.
   const fcp = lhr.audits['first-contentful-paint']?.numericValue
   const lcp = lhr.audits['largest-contentful-paint']
-  if (options.reuseTextPaint && verdict.paint?.kind === 'text' && ratio <= Math.min(MAX_TEXT_DOM_RATIO, threshold) && typeof fcp === 'number' && lcp?.numericValue) {
+  if (options.reuseTextPaint && verdict.paint?.kind === 'text' && typeof fcp === 'number' && lcp?.numericValue) {
     // A script can update the fragment after drawing. Match the original request
     // and the final document so the transfer cost never spreads to a sibling.
     const script = verdict.paint.script
     const samePage = (script?.requestedUrl ?? verdict.paint.pageUrl) === lhr.requestedUrl
       && verdict.sourceUrl.split('#', 1)[0] === lhr.finalUrl.split('#', 1)[0]
     const estimate = Math.round(Math.max(fcp + verdict.paint.delayMs, samePage && script ? script.transferMs + script.renderMs : 0))
-    if (samePage || estimate < lcp.numericValue) {
+    // Hydration can expand the measured page beyond the size limit for siblings.
+    if (samePage || (ratio <= Math.min(MAX_TEXT_DOM_RATIO, threshold) && estimate < lcp.numericValue)) {
       const desktop = verdict.formFactor === 'desktop'
       setMetricAudit(lhr, lcp.id, lcp.title, lcp.description, estimate, desktop ? 1200 : 2500, desktop ? 2400 : 4000)
       lhr.audits[lcp.id]!.explanation = samePage && script
