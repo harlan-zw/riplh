@@ -1165,6 +1165,7 @@ export function createWebSocketCdpTransport(
   })
 
   return {
+    supportsDocumentResponsePause: !options.accept && !!ws.url && ['localhost', '127.0.0.1', '[::1]'].includes(new URL(ws.url).hostname),
     async send(method, params = {}, sessionId, sendOptions?: CdpSendOptions) {
       if (sendOptions?.signal?.aborted)
         throw sendOptions.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
@@ -1938,7 +1939,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
 
   try {
     const cachedUrls = await cachedUrlListPromise
-    let fetchPatterns: Array<{ urlPattern?: string, resourceType?: string, requestStage: 'Request' }> | undefined
+    let fetchPatterns: Array<{ urlPattern?: string, resourceType?: string, requestStage: 'Request' | 'Response' }> | undefined
     if (cache.getHttpResponse) {
       if (cachedUrls !== undefined) {
         const originPrefix = `${origin0}/`
@@ -1963,6 +1964,16 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       }
     }
 
+    // Chrome burns CPU enforcing the slowdown even while waiting for the first byte.
+    const pauseFailure = cpuRate > 1 && cdp.supportsDocumentResponsePause
+      ? Promise.withResolvers<never>()
+      : undefined
+    const throttle = () => cdp.send('Emulation.setCPUThrottlingRate', { rate: cpuRate }, sessionId, { signal })
+    let throttleApplied: Promise<unknown> | undefined
+    if (pauseFailure) {
+      fetchPatterns ??= []
+      fetchPatterns.push({ resourceType: 'Document', requestStage: 'Response' })
+    }
     const setupCalls: Array<Promise<any>> = [
       cdp.send('Page.enable', {}, sessionId, { signal }),
       cdp.send('Network.enable', {}, sessionId, { signal }),
@@ -1979,8 +1990,8 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
     if (fetchPatterns) {
       setupCalls.push(cdp.send('Fetch.enable', { patterns: fetchPatterns }, sessionId, { signal }))
     }
-    if (cpuRate > 1)
-      setupCalls.push(cdp.send('Emulation.setCPUThrottlingRate', { rate: cpuRate }, sessionId, { signal }))
+    if (cpuRate > 1 && !pauseFailure)
+      setupCalls.push(throttle())
     await Promise.all(setupCalls)
 
     cdp.on('Target.attachedToTarget', (ev) => {
@@ -1992,6 +2003,20 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       cdp.on('Fetch.requestPaused', async (ev) => {
         if (sessionClosed || signal?.aborted)
           return
+        if (pauseFailure && ev.resourceType === 'Document') {
+          const redirect = [301, 302, 303, 307, 308].includes(ev.responseStatusCode)
+            && ev.responseHeaders?.some((header: { name: string }) => header.name.toLowerCase() === 'location')
+          const resume = () => cdp.send('Fetch.continueRequest', { requestId: ev.requestId }, sessionId, { signal })
+          if (!throttleApplied && ev.responseStatusCode && !redirect) {
+            // Send in order. Chrome may only acknowledge the rate once the response resumes.
+            throttleApplied = Promise.all([throttle(), resume()])
+            throttleApplied.catch(pauseFailure.reject)
+          }
+          else {
+            resume().catch(pauseFailure.reject)
+          }
+          return
+        }
         const reqUrl = String(ev.request?.url ?? '')
         if (ev.request?.method === 'GET' && cache.getHttpResponse) {
           const cached = await cache.getHttpResponse(reqUrl)
@@ -2167,9 +2192,15 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
     }, sessionId)
 
     const navStart = Date.now()
-    const navigation = await cdp.send('Page.navigate', { url }, sessionId, { timeoutMs: navTimeoutMs, signal })
+    const navigate = cdp.send('Page.navigate', { url }, sessionId, { timeoutMs: navTimeoutMs, signal })
+    const navigation = await (pauseFailure ? Promise.race([navigate, pauseFailure.promise]) : navigate)
     if (navigation?.errorText)
       throw new Error(`Navigation failed for ${url} (${navigation.errorText})`)
+    if (pauseFailure) {
+      if (!throttleApplied)
+        throw new Error(`Cannot apply CPU throttling without a document response for ${url}`)
+      await throttleApplied
+    }
 
     await new Promise<void>((resolve, reject) => {
       let settled = false

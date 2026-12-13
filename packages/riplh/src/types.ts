@@ -412,6 +412,8 @@ export interface CdpSendOptions {
 }
 
 export interface CdpSessionTransport {
+  /** Local connection that forwards Fetch document response pauses and sends commands in order. */
+  supportsDocumentResponsePause?: boolean
   send: (method: string, params?: Record<string, unknown>, sessionId?: string, options?: CdpSendOptions) => Promise<any>
   on: (method: string, handler: (params: any) => void, sessionId?: string) => void
   clearSession: (sessionId: string) => void
