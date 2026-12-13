@@ -44,11 +44,15 @@ interface OriginBudget {
   scores?: Map<string, number>
 }
 
+function hasCruxMetrics(crux: CruxFieldData | null | undefined): boolean {
+  return crux?.lcpMs != null || crux?.fcpMs != null || crux?.cls != null || crux?.inpMs != null
+}
+
 function recordBrowserScore(budget: OriginBudget, url: string, score: number): void {
-  if (budget.limit >= MAX_ADAPTIVE_BROWSER_RUNS || budget.runs > budget.limit)
+  if (budget.limit >= MAX_ADAPTIVE_BROWSER_RUNS)
     return
-  // A single navigation can populate multiple cache keys. Count its final
-  // page once, and wait for every reserved visit before extending the limit.
+  // Count each final page once, even while a required visit exceeds the limit.
+  // Its reservation still consumes the extra slot unless the visit fails.
   const scores = budget.scores ??= new Map<string, number>()
   scores.set(url.split('#', 1)[0]!, Math.round(score * 100))
   const n = scores.size
@@ -1092,7 +1096,7 @@ export function createEngineApi(bindings: EngineBindings & {
             if (originKey && originKey !== finalOriginKey)
               recordLocalOriginVerdict(originKey, resolvedVerdict)
           }
-          if (finalOriginKey && browserLimit === undefined && !crux && mergedOptions.gatherMode !== 'snapshot') {
+          if (finalOriginKey && browserLimit === undefined && !hasCruxMetrics(crux) && mergedOptions.gatherMode !== 'snapshot') {
             const score = out.lhr.categories?.performance?.score
             if (score != null && Number.isFinite(score))
               recordBrowserScore(originBudgets.get(finalOriginKey)!, out.lhr.finalUrl || url, score)

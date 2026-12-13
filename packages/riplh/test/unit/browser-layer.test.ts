@@ -2228,6 +2228,65 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
       }
     })
 
+    it.each([
+      { crux: {}, visits: 5 },
+      { crux: { cls: null, fcpMs: null, lcpMs: null, inpMs: null }, visits: 5 },
+      { crux: { cls: 0 }, visits: 4 },
+    ])('uses lab scores only when CrUX supplies no metrics ($crux)', async ({ crux, visits }) => {
+      const { auditor, mock } = setup([0.75])
+      try {
+        for (const url of urls.slice(0, 5))
+          await auditor.auditUrl(url, { crux })
+        expect(mock.navigations).toEqual(urls.slice(0, visits))
+      }
+      finally {
+        await auditor.close()
+      }
+    })
+
+    it.each(['fails', 'succeeds'])('keeps the fourth score when an overlapping app shell %s', async (outcome) => {
+      const { auditor, browser } = setup([0.75])
+      const run = browser.run
+      const fourthStarted = Promise.withResolvers<void>()
+      const shellStarted = Promise.withResolvers<void>()
+      const finishShell = Promise.withResolvers<void>()
+      browser.run = async (ctx) => {
+        if (ctx.url === urls[3]) {
+          fourthStarted.resolve()
+          await shellStarted.promise
+        }
+        if (ctx.url === urls[9]) {
+          shellStarted.resolve()
+          await finishShell.promise
+          if (outcome === 'fails')
+            throw new Error('app shell failed')
+        }
+        return run(ctx)
+      }
+      try {
+        for (const url of urls.slice(0, 3))
+          await auditor.auditUrl(url)
+        const fourth = auditor.auditUrl(urls[3]!)
+        await fourthStarted.promise
+        const shell = auditor.auditUrl(urls[9]!, {
+          prefetchedDocument: { html: '<body><div id="root"></div><script src="/app.js"></script></body>' },
+        })
+        await fourth
+        finishShell.resolve()
+        if (outcome === 'fails')
+          await expect(shell).rejects.toThrow('app shell failed')
+        else
+          await shell
+        const next = await auditor.auditUrl(urls[4]!)
+        expect(next.layer).toBe(outcome === 'fails' ? 'browser' : 'hybrid-deduped')
+      }
+      finally {
+        shellStarted.resolve()
+        finishShell.resolve()
+        await auditor.close()
+      }
+    })
+
     it('retries a failed extra visit and still reuses matching pages', async () => {
       const { auditor, browser, mock } = setup([0.75])
       const run = browser.run
