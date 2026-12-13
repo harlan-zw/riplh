@@ -1969,7 +1969,10 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
         lastNetActivityMs = now
         if (isCriticalReq(reqType, reqMethod))
           lastCriticalNetActivityMs = now
-        inflightIds.add(ev.requestId)
+        // Chrome uses an empty loader ID for worker requests. The page session
+        // can see them start without ever receiving the completion event.
+        if (ev.loaderId !== '')
+          inflightIds.add(ev.requestId)
       }
       if (ev.type === 'Document') {
         if (ev.redirectResponse?.url)
