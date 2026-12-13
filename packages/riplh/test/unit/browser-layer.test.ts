@@ -16,7 +16,7 @@ interface MockPageSpec {
   status?: number
   headers?: Record<string, string>
   cls?: number
-  longTasks?: Array<{ start: number, duration: number }>
+  longTasks?: Array<{ start: number, duration: number, pageOnly?: boolean }>
   fcp?: number
   lcp?: number
   consoleErrors?: string[]
@@ -692,6 +692,32 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     await auditor.close()
   })
 
+  it.each(['sequential', 'concurrent'])('measures a sibling when blocking time only applies to one page (%s)', async (order) => {
+    const mock = createMockCdpTransport({
+      [page1]: { html: html1, longTasks: [{ start: 450, duration: 550, pageOnly: true }] },
+      [page2]: { html: html2, longTasks: [{ start: 450, duration: 400 }] },
+    })
+    const auditor = createAuditor({ fetch: mockFetch, browser: createBrowserLayer(mock.transport, { quietMs: 0 }), layer: 'auto' })
+    try {
+      const first = auditor.auditUrl(page1)
+      if (order === 'sequential')
+        await first
+      const sibling = await auditor.auditUrl(page2)
+      expect((await first).lhr.audits['total-blocking-time']!.numericValue).toBe(500)
+      expect(sibling.layer).toBe('browser')
+      expect(sibling.lhr.audits['total-blocking-time']!.numericValue).toBe(350)
+      expect(sibling.lhr.categories.performance!.score).toBeLessThan(1)
+      for (const [url, ms] of [[page1, 500], [page2, 350]] as const) {
+        const repeat = await auditor.auditUrl(url)
+        expect(repeat.lhr.audits['total-blocking-time']!.numericValue).toBe(ms)
+      }
+      expect(mock.navigations).toEqual([page1, page2])
+    }
+    finally {
+      await auditor.close()
+    }
+  })
+
   it.each([
     {
       scenario: 'counts queued child frames but excludes later parent work',
@@ -800,7 +826,7 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     const auditor = createAuditor({ fetch: mockFetch, browser: createBrowserLayer(mock.transport, { quietMs: 0 }), layer: 'auto' })
     try {
       const first = await auditor.auditUrl(page1)
-      const sibling = await auditor.auditUrl(page2)
+      const sibling = await auditor.auditUrl(page2, { maxBrowserRunsPerOrigin: 1 })
       const repeat = await auditor.auditUrl(page1)
       expect(first.lhr.audits['total-blocking-time']!.numericValue).toBe(expected)
       if (latePaint)
@@ -808,11 +834,13 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
       expect(repeat.lhr.audits['total-blocking-time']!.numericValue).toBe(expected)
       expect(sibling.browserProvenance?.inheritedFrom).toBe(page1)
       if (shared === null) {
+        expect(sibling.browserProvenance?.budgetFallback).toBe(true)
         expect(sibling.lhr.audits['total-blocking-time']!.scoreDisplayMode).toBe('notApplicable')
         const estimate = await auditor.auditUrl(page2, { options: { experimentalTbt: true } })
         expect(estimate.lhr.audits['total-blocking-time']!.numericValue).toBe(estimate.needsBrowser.predictedTbtMs)
       }
       else {
+        expect(sibling.browserProvenance?.budgetFallback).toBeUndefined()
         expect(sibling.lhr.audits['total-blocking-time']!.numericValue).toBe(shared)
       }
       expect(mock.navigations).toEqual([page1])
