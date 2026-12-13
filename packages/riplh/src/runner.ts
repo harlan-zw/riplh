@@ -140,6 +140,7 @@ function rememberOriginVerdict(list: BundleBrowserVerdict[], verdict: BundleBrow
     v.jsFingerprint === verdict.jsFingerprint
     && sameScriptBranch(verdict.sourceUrl, verdict.profile, v)
     && v.paint?.kind === verdict.paint?.kind
+    && (v.sourceUrl === verdict.sourceUrl || (v.sharedTbtMs !== null && verdict.sharedTbtMs !== null))
     && (!pageOnly || (v.sourceUrl === verdict.sourceUrl && paintPageUrl(v) === pageUrl))
     && Math.max(v.elementCount, verdict.elementCount) / Math.max(1, Math.min(v.elementCount, verdict.elementCount)) <= 1.5,
   )
@@ -485,7 +486,12 @@ export function createEngineApi(bindings: EngineBindings & {
       accept?: (verdict: BundleBrowserVerdict) => boolean,
       originPool?: BundleBrowserVerdict[],
     ): Promise<BundleBrowserVerdict | undefined> {
-      const exact = await cache.getBundleVerdict?.(verdictKey)
+      const latest = await cache.getBundleVerdict?.(verdictKey)
+      // A later visit can replace the bundle entry. Keep the original page's
+      // own blocking time when it was never transferable to its siblings.
+      const exact = latest && latest.sourceUrl !== finalUrl
+        ? originPool?.find(v => v.sharedTbtMs === null && v.sourceUrl === finalUrl && v.jsFingerprint === latest.jsFingerprint) ?? latest
+        : latest
       let fallback: BundleBrowserVerdict | undefined
       if (exact && (!accept || accept(exact))) {
         if (elementCount === undefined)
@@ -1451,8 +1457,12 @@ export function createEngineApi(bindings: EngineBindings & {
         // Once a late text paint changed the rating, another page with the
         // same scripts may be either fast or slow. Measure within the budget.
         const checkText = !fieldPaint && candidate === 'text' && lcp != null
+        const hasTbt = out.lhr.audits['total-blocking-time']?.numericValue != null
         let pageOnly = false
         const accept = (v: BundleBrowserVerdict) => {
+          // Missing shared evidence is different from a measured zero.
+          if (v.sharedTbtMs === null && v.sourceUrl !== finalUrl && !hasTbt)
+            return false
           if (!sameScriptBranch(finalUrl, prof, v) || !acceptCls(v) || (acceptPaint && !acceptPaint(v)))
             return false
           if (checkText) {
@@ -1467,8 +1477,8 @@ export function createEngineApi(bindings: EngineBindings & {
           return true
         }
         const findMatch = async () => {
-          const pool = checkText ? await getOriginPool(oKey) : undefined
-          pageOnly = !!pool && hasPageSpecificPaint(pool, fp)
+          const pool = await getOriginPool(oKey)
+          pageOnly = checkText && hasPageSpecificPaint(pool, fp)
           return findCachedVerdict(vKey, oKey, finalUrl, prof, out.stats.elementCount, effectiveScriptDiffThreshold, accept, pool)
         }
 

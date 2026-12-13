@@ -160,6 +160,8 @@ export interface SliceAssetReference {
 
 export interface SlicePageReuse {
   context: string
+  /** A different page with this bundle cannot supply the blocking time. */
+  pageOnlyTbt?: boolean
   source: 'http' | 'supplied'
   headerHashes: Record<string, string>
   transferBytes: number

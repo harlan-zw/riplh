@@ -10,7 +10,7 @@ function makeHtml(title: string, scriptUrl: string) {
   return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="description" content="${title}"><title>${title}</title><script type="module" src="${scriptUrl}"></script></head><body><main><h1>${title}</h1><p>This server-rendered page includes enough visible editorial content, headings, and documentation paragraphs so static analysis recognizes a complete SSR document instead of an empty SPA shell.</p></main></body></html>`
 }
 
-function createWorkerMockBrowser(htmlByUrl: Record<string, string>) {
+function createWorkerMockBrowser(htmlByUrl: Record<string, string>, pageOnlyUrl?: string) {
   const listeners = new Map<string, Array<(p: any) => void>>()
   const navigations: string[] = []
   let seq = 0
@@ -64,7 +64,14 @@ function createWorkerMockBrowser(htmlByUrl: Record<string, string>) {
             value: JSON.stringify({
               html: htmlByUrl[url],
               finalUrl: url,
-              metrics: { fcp: 400, lcp: 900, cls: 0.01, longTasks: [{ start: 450, duration: 100 }], geoOnStart: false, notifOnStart: false },
+              metrics: {
+                fcp: 400,
+                lcp: 900,
+                cls: 0.01,
+                longTasks: url === pageOnlyUrl ? [{ start: 450, duration: 550, pageOnly: true }] : [{ start: 450, duration: 100 }],
+                geoOnStart: false,
+                notifOnStart: false,
+              },
             }),
           },
         }
@@ -115,7 +122,7 @@ describe('workers/api two-layer browser escalation and R2 bundle dedupe', () => 
       return new Response(null, { status: 404 })
     }
 
-    const mockBrowser = createWorkerMockBrowser(htmlByUrl)
+    const mockBrowser = createWorkerMockBrowser(htmlByUrl, editor)
     const worker = {
       ...env,
       BROWSER: mockBrowser.transport,
@@ -165,5 +172,25 @@ describe('workers/api two-layer browser escalation and R2 bundle dedupe', () => 
     expect(slice3.stats?.browserEscalations).toBe(1)
     expect(slice3.stats?.browserDeduped).toBe(1)
     expect(mockBrowser.navigations).toEqual([p1, editor])
+
+    // This page shares the editor bundle but cannot inherit its queued task.
+    const draft = `${editor}?draft=1`
+    htmlByUrl[draft] = makeHtml('Draft', sharedJs)
+    const slice4 = await client.runSlice({
+      siteKey: 'two-layer.example',
+      pages: [draft],
+      layer: 'auto',
+    })
+    expect(slice4.stats?.browserEscalations).toBe(1)
+    expect(mockBrowser.navigations).toEqual([p1, editor, draft])
+
+    htmlByUrl[editor] = makeHtml('Updated editor', sharedJs)
+    const slice5 = await client.runSlice({
+      siteKey: 'two-layer.example',
+      pages: [editor],
+      layer: 'auto',
+    })
+    expect(slice5.stats?.browserEscalations).toBe(1)
+    expect(mockBrowser.navigations).toEqual([p1, editor, draft, editor])
   })
 })

@@ -1024,6 +1024,7 @@ export async function runSliceAudit(
         crux: req.crux,
       })
       full.layer = 'static'
+      let pageOnlyTbt = false
 
       if (effectiveLayer !== 'static' && env.BROWSER) {
         const needsEscalation = Boolean(
@@ -1045,9 +1046,12 @@ export async function runSliceAudit(
             )
           : false
 
+        // A sibling may have replaced this page's bundle entry since its last audit.
+        const missingTbt = full.lhr.audits['total-blocking-time']?.numericValue == null
+          && (page.prior?.reuse?.pageOnlyTbt || (cachedVerdict?.sharedTbtMs === null && cachedVerdict.sourceUrl !== input.finalUrl))
         const shouldRunBrowser = effectiveLayer === 'browser'
           || (effectiveLayer === 'escalate' && needsEscalation)
-          || (effectiveLayer === 'auto' && (needsEscalation || !domWithinRatio))
+          || (effectiveLayer === 'auto' && (needsEscalation || !domWithinRatio || missingTbt))
 
         if (shouldRunBrowser) {
           full = await getLayer2Auditor().auditUrl(page.target.url, {
@@ -1069,6 +1073,8 @@ export async function runSliceAudit(
           applyBundleVerdict(full, cachedVerdict)
           browserDeduped++
         }
+        const measured = bundleVerdicts[verdictKey]
+        pageOnlyTbt = measured?.sharedTbtMs === null && measured.sourceUrl === input.finalUrl
       }
       const wasmMs = performance.now() - t0
 
@@ -1099,6 +1105,7 @@ export async function runSliceAudit(
       const reuse: SlicePageReuse | null = page.complete && siteFilesComplete && dependencies.length === page.assets.length
         ? {
             context,
+            ...(pageOnlyTbt ? { pageOnlyTbt } : {}),
             source: page.source,
             headerHashes: auditHeaderHashes(input.headers),
             transferBytes: input.htmlTransferBytes,
