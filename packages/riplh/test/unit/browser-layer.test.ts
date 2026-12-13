@@ -42,6 +42,7 @@ interface MockPageSpec {
     body: string
     contentType: string
     encodedDataLength?: number
+    startMs?: number
     endMs?: number
     priority?: string
     frameId?: string
@@ -105,7 +106,7 @@ function createMockCdpTransport(pages: Record<string, MockPageSpec>) {
         sessionBodies.set(sessionId, bodies)
 
         queueMicrotask(async () => {
-          emit(sessionId, 'Network.requestWillBeSent', { requestId: 'doc', type: 'Document', frameId: 'main', request: { url } })
+          emit(sessionId, 'Network.requestWillBeSent', { requestId: 'doc', type: 'Document', frameId: 'main', timestamp: 10, request: { url } })
           if (spec.navigationError) {
             emit(sessionId, 'Page.loadEventFired', {})
             return
@@ -132,7 +133,7 @@ function createMockCdpTransport(pages: Record<string, MockPageSpec>) {
               request: { url: sub.url, method: 'GET' },
             })
             bodies.set(reqId, sub.body)
-            emit(sessionId, 'Network.requestWillBeSent', { requestId: reqId, type: sub.type, frameId: sub.frameId ?? 'main', request: { url: sub.url, initialPriority: sub.priority } })
+            emit(sessionId, 'Network.requestWillBeSent', { requestId: reqId, type: sub.type, frameId: sub.frameId ?? 'main', timestamp: sub.startMs == null ? undefined : 10 + sub.startMs / 1000, request: { url: sub.url, initialPriority: sub.priority } })
             // Let the cache handler fulfill or continue the paused request.
             await Promise.resolve()
             emit(sessionId, 'Network.responseReceived', {
@@ -1307,6 +1308,100 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     expect(lcp).toBeLessThan(fcp + 1000)
 
     await auditor.close()
+  })
+
+  it.each(['auto', 'block', 'swap', 'other family', 'same frame', 'early', 'later', 'preload', 'cached', 'iframe', 'desktop', 'long delay', 'late start'])('checks mobile text waiting for a font (%s)', async (scenario) => {
+    const cssUrl = `${page1}/base.css`
+    const css = `/*${' '.repeat(163_700)}*/@font-face{font-family:Heading;src:url(./heading.woff2);font-display:block}h1{font-family:Heading}`
+    const html = html1.replace('</head>', `<link rel="stylesheet" href="${cssUrl}"></head>`)
+    const mock = createMockCdpTransport({
+      [page2]: { html },
+      [page1]: {
+        html,
+        subresources: [
+          { type: 'Stylesheet', url: cssUrl, contentType: 'text/css', body: css, priority: 'VeryHigh', endMs: 350, encodedDataLength: 163_840 },
+          { type: 'Image', url: `${page1}/other.png`, contentType: 'image/png', body: 'png', priority: 'Low', endMs: 405, encodedDataLength: 1_000_000 },
+          {
+            type: 'Font',
+            url: `${page1}/heading.woff2`,
+            contentType: 'font/woff2',
+            body: 'font',
+            priority: 'VeryHigh',
+            encodedDataLength: 143_360,
+            frameId: scenario === 'iframe' ? 'child' : 'main',
+            fromDiskCache: scenario === 'cached',
+            startMs: scenario === 'preload' ? 320 : scenario === 'late start' ? 405 : 360,
+            endMs: scenario === 'early' ? 380 : scenario === 'later' ? 450 : 410,
+          },
+        ],
+      },
+    })
+    const context = {
+      window: {},
+      location: { href: page1 },
+      document: {
+        documentElement: { outerHTML: html },
+        querySelectorAll: () => [],
+        fonts: [{ family: 'Heading', status: 'loaded', display: scenario === 'swap' ? 'swap' : scenario === 'block' ? 'block' : 'auto' }],
+      },
+      getComputedStyle: () => ({ fontFamily: scenario === 'other family' ? 'Body, serif' : '"Heading", serif' }),
+      performance: { getEntriesByType: () => [] },
+      PerformanceObserver: class {
+        constructor(private callback: (list: { getEntries: () => unknown[] }) => void) {}
+        observe({ type }: { type: string }) {
+          if (type === 'paint')
+            this.callback({ getEntries: () => [{ name: 'first-contentful-paint', startTime: 400 }] })
+          if (type === 'largest-contentful-paint')
+            this.callback({ getEntries: () => [{ startTime: scenario === 'same frame' ? 400 : scenario === 'long delay' ? 500 : 432, element: { tagName: 'H1' } }] })
+        }
+
+        takeRecords() { return [] }
+      },
+    }
+    const send = mock.transport.send
+    mock.transport.send = async (method, params, session, opts) => {
+      if (method === 'Page.addScriptToEvaluateOnNewDocument')
+        runInNewContext(String(params?.source), context)
+      if (method === 'Runtime.evaluate')
+        return { result: { value: runInNewContext(String(params?.expression), context) } }
+      return send(method, params, session, opts)
+    }
+    const auditor = createAuditor({
+      async fetch(input) {
+        if (String(input) === page1 || String(input) === page2)
+          return new Response(html, { headers: { 'content-type': 'text/html' } })
+        if (String(input) === cssUrl)
+          return new Response(css, { headers: { 'content-type': 'text/css' } })
+        return mockFetch(input)
+      },
+      browser: createBrowserLayer(mock.transport, { quietMs: 0 }),
+      options: { formFactor: scenario === 'desktop' ? 'desktop' : 'mobile', includeLayout: true },
+      layer: 'auto',
+    })
+    try {
+      const { lhr } = await auditor.auditUrl(page1)
+      const fcp = lhr.audits['first-contentful-paint']!.numericValue!
+      const lcp = lhr.audits['largest-contentful-paint']!.numericValue!
+      if (scenario === 'auto' || scenario === 'block' || scenario === 'long delay') {
+        // The delay exceeds the observed gap but never exceeds two
+        // round trips and 300 KiB on the mobile link.
+        expect(lcp - fcp).toBeGreaterThan(110)
+        expect(lcp - fcp).toBeLessThanOrEqual(1800)
+        const repeat = await auditor.auditUrl(page1)
+        expect(repeat.layer).toBe('hybrid-deduped')
+        expect(repeat.lhr.audits['largest-contentful-paint']!.numericValue).toBe(lcp)
+        const sibling = await auditor.auditUrl(page2)
+        expect(sibling.layer).toBe('hybrid-deduped')
+        if (scenario !== 'long delay')
+          expect(sibling.lhr.audits['largest-contentful-paint']!.numericValue).toBe(sibling.lhr.audits['first-contentful-paint']!.numericValue)
+      }
+      else {
+        expect(lcp).toBe(fcp)
+      }
+    }
+    finally {
+      await auditor.close()
+    }
   })
 
   it.each([

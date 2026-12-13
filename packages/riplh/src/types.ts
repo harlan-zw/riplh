@@ -391,13 +391,15 @@ export interface BundleBrowserVerdict {
   /** Override for other URLs. A null value leaves the page's own TBT audit intact. */
   sharedTbtMs?: number | null
   cls?: number | null
-  /** For text, retain the modeled delay after first paint, never an absolute paint time. */
+  /** Only the observed delay after first paint can transfer to other text pages. */
   paint?: { kind: 'image' } | {
     kind: 'text'
     delayMs: number
     stylesheetUrls: string[]
     /** Original request when the late paint changed the LCP rating and needs a page-specific measurement. */
     pageUrl?: string
+    /** Mobile paint estimate including the stylesheet. Reuse only on this page. */
+    font?: { requestedUrl: string, paintMs: number }
     /** Script transfer costs belong only to the page that drew the text. */
     script?: { requestedUrl: string, transferMs: number, renderMs: number }
   }
