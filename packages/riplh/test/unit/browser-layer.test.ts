@@ -216,6 +216,7 @@ function createMockCdpTransport(pages: Record<string, MockPageSpec>) {
 
   return {
     transport,
+    emit,
     navigations,
     fulfilledFromCache,
     continuedToNetwork,
@@ -292,6 +293,54 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
       return new Response('User-agent: *\nAllow: /\n', { headers: { 'content-type': 'text/plain' } })
     return new Response(null, { status: 404 })
   }
+
+  it('allows a third-party script loaded by a startup handler to finish drawing', async () => {
+    const html = html1.replace('<main>', '<main on-document:qinit="editor.js#start">')
+    const page: MockPageSpec = { html, fcp: 400, lcp: 400 }
+    const mock = createMockCdpTransport({ [page1]: page })
+    const send = mock.transport.send
+    mock.transport.send = async (method, params, session, opts) => {
+      if (method === 'Page.navigate' && session) {
+        setTimeout(() => {
+          mock.emit(session, 'Network.requestWillBeSent', { requestId: 'editor', type: 'Script', request: { url: stripeJs } })
+          mock.emit(session, 'Network.loadingFinished', { requestId: 'editor', encodedDataLength: 100 })
+          setTimeout(() => {
+            page.lcp = 880
+          }, 450)
+        }, 100)
+      }
+      return send(method, params, session, opts)
+    }
+    const auditor = createAuditor({ fetch: mockFetch, browser: createBrowserLayer(mock.transport), layer: 'auto' })
+    try {
+      const { lhr } = await auditor.auditUrl(page1, { prefetchedDocument: { html } })
+      expect(lhr.audits['largest-contentful-paint']!.numericValue).toBe(lhr.audits['first-contentful-paint']!.numericValue! + 528)
+    }
+    finally {
+      await auditor.close()
+    }
+  })
+
+  it('measures external Qwik startup handlers separately and reuses them across capture indices', async () => {
+    const editor = html2.replace('<main>', '<main on-document:qinit="editor.js#start[0]">')
+    const other = editor.replace('start[0]', 'start[9]')
+    const mock = createMockCdpTransport({
+      [page1]: { html: html1 },
+      [page2]: { html: editor, longTasks: [{ start: 500, duration: 350 }] },
+    })
+    const auditor = createAuditor({ fetch: mockFetch, browser: createBrowserLayer(mock.transport, { quietMs: 0 }), layer: 'auto' })
+    try {
+      await auditor.auditUrl(page1)
+      const first = await auditor.auditUrl(page2, { prefetchedDocument: { html: editor } })
+      const next = await auditor.auditUrl(page3, { prefetchedDocument: { html: other } })
+      expect(first.lhr.audits['total-blocking-time']!.numericValue).toBe(300)
+      expect(next.browserProvenance?.inheritedFrom).toBe(page2)
+      expect(mock.navigations).toEqual([page1, page2])
+    }
+    finally {
+      await auditor.close()
+    }
+  })
 
   it.each(['static', 'browser'] as const)('preserves UTF-8 responses and byte limits in the %s cache', async (layer) => {
     const body = '/* café ☕ */'
@@ -1037,6 +1086,80 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     expect(lcp).toBeLessThan(fcp + 1000)
 
     await auditor.close()
+  })
+
+  it.each(['paint', 'next line', 'other container', 'different frame', 'unrelated script', 'cached', 'child frame', 'desktop'] as const)('accounts for scripts drawing late text on mobile (%s)', async (scenario) => {
+    const script = { type: 'Script' as const, priority: 'Low', body: 'void 0', contentType: 'text/javascript' }
+    const mock = createMockCdpTransport({
+      [page1]: {
+        html: html1,
+        subresources: [
+          { ...script, url: stripeJs, encodedDataLength: 409_600, endMs: 450 },
+          { ...script, url: checkoutJs, encodedDataLength: 614_400, endMs: 500, fromDiskCache: scenario === 'cached', frameId: scenario === 'child frame' ? 'other' : 'main' },
+          { ...script, url: pricingJs, encodedDataLength: 20_480, endMs: 900 },
+        ],
+      },
+    })
+    const frames = [
+      { presentationTime: 700, scripts: [{ sourceURL: checkoutJs, invokerType: 'classic-script', startTime: 510 }] },
+      { presentationTime: scenario === 'different frame' ? 790 : 800, scripts: [{ sourceURL: scenario === 'unrelated script' ? sharedJs : checkoutJs, invoker: 'FrameRequestCallback', startTime: 760 }] },
+    ]
+    const context = {
+      window: {},
+      location: { href: `${page1}#editor` },
+      document: { documentElement: { outerHTML: html1 }, querySelectorAll: () => [] },
+      performance: { getEntriesByType: (type: string) => type === 'long-animation-frame' ? frames : [] },
+      PerformanceObserver: class {
+        constructor(private callback: (list: { getEntries: () => unknown[] }) => void) {}
+        observe({ type }: { type: string }) {
+          if (type === 'paint')
+            this.callback({ getEntries: () => [{ name: 'first-contentful-paint', startTime: 400 }] })
+          if (type === 'largest-contentful-paint') {
+            const parentElement = {}
+            this.callback({ getEntries: () => [{ startTime: 800, element: { tagName: 'DIV', parentElement } }] })
+            if (scenario === 'next line' || scenario === 'other container') {
+              const element = { tagName: 'DIV', parentElement: scenario === 'next line' ? parentElement : {} }
+              this.callback({ getEntries: () => [{ startTime: 820, element }] })
+            }
+          }
+        }
+
+        takeRecords() { return [] }
+      },
+    }
+    const send = mock.transport.send
+    mock.transport.send = async (method, params, session, opts) => {
+      if (method === 'Page.addScriptToEvaluateOnNewDocument')
+        runInNewContext(String(params?.source), context)
+      if (method === 'Runtime.evaluate')
+        return { result: { value: runInNewContext(String(params?.expression), context) } }
+      return send(method, params, session, opts)
+    }
+    const auditor = createAuditor({
+      fetch: mockFetch,
+      browser: createBrowserLayer(mock.transport, { quietMs: 0 }),
+      options: { formFactor: scenario === 'desktop' ? 'desktop' : 'mobile', includeLayout: true },
+      layer: 'auto',
+    })
+    try {
+      const { lhr } = await auditor.auditUrl(page1)
+      const fcp = lhr.audits['first-contentful-paint']!.numericValue!
+      const lcp = scenario === 'next line' || scenario === 'other container' ? 820 : 800
+      const expected = scenario === 'paint' || scenario === 'next line' ? 5000 + (lcp - 510) : fcp + (lcp - 400) * 1.1
+      expect(lhr.audits['largest-contentful-paint']!.numericValue).toBe(expected)
+      if (scenario === 'paint') {
+        const repeat = await auditor.auditUrl(page1)
+        const sibling = await auditor.auditUrl(page2)
+        expect(repeat.lhr.audits['largest-contentful-paint']!.numericValue).toBe(expected)
+        expect(sibling.lhr.audits['largest-contentful-paint']!.numericValue).toBeLessThan(expected)
+        expect(mock.navigations).toEqual([page1])
+        const field = await auditor.auditUrl(page1, { layer: 'browser', crux: { lcpMs: 3100 } })
+        expect(field.lhr.audits['largest-contentful-paint']!.numericValue).toBe(3100)
+      }
+    }
+    finally {
+      await auditor.close()
+    }
   })
 
   it.each(['cold', 'replayed', 'same frame', 'higher priority'] as const)('accounts for competing mobile downloads before image LCP (%s)', async (scenario) => {

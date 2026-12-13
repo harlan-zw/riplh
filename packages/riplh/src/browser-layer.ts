@@ -121,9 +121,16 @@ const OBSERVER_SCRIPT = `
       if (sessionVal > m.cls) m.cls = sessionVal;
     }
   };
+  let lastLcp;
   const recordLcp = (entries) => {
     if (!entries.length) return;
     const e = entries[entries.length - 1];
+    const prev = entries[entries.length - 2] || lastLcp;
+    lastLcp = e;
+    // Two lines of the same text block can become candidates on successive frames.
+    m.previousTextPaint = prev && !prev.url && !e.url && e.startTime - prev.startTime <= 50 &&
+      e.element?.parentElement && e.element.parentElement === prev.element?.parentElement &&
+      e.element.tagName === prev.element.tagName ? prev.startTime : 0;
     m.lcp = e.startTime;
     m.lcpUrl = e.url || '';
     m.lcpLoadTime = e.loadTime || 0;
@@ -199,6 +206,20 @@ const DOM_INSPECT_FUNCTION = `(() => {
     if (obs?.cls && obs.recordCls) obs.recordCls(obs.cls.takeRecords());
     const m = window.__riplhCdp;
     if (obs?.paint && m?.fcp === null) obs.recordPaint(performance.getEntriesByType('paint'));
+    // A late text paint can depend on a script absent from the initial HTML.
+    // Require both its evaluation after FCP and its callback in the exact paint frame.
+    if (m?.fcp > 0 && m.lcp > m.fcp + 50 && !m.lcpUrl && m.lcpTag !== 'IMG' && m.lcpTag !== 'VIDEO') {
+      const frames = performance.getEntriesByType('long-animation-frame');
+      const frame = frames.find(f => f.presentationTime === m.lcp) ||
+        (m.previousTextPaint ? frames.find(f => f.presentationTime === m.previousTextPaint) : undefined);
+      const draw = frame?.scripts.find(s => s.invoker === 'FrameRequestCallback' && s.sourceURL);
+      if (draw) {
+        const init = frames.flatMap(f => f.scripts).find(s => s.sourceURL === draw.sourceURL &&
+          (s.invokerType === 'classic-script' || s.invokerType === 'module-script'));
+        if (init && init.startTime >= m.fcp && init.startTime < draw.startTime && draw.startTime < m.lcp)
+          m.lcpScript = { url: init.sourceURL, start: init.startTime };
+      }
+    }
     if (obs?.lt && obs.recordTasks) {
       // Early work can block delivery of the entire observer batch. Recover it
       // when it overlaps the first quiet window after FCP. Later work on the
@@ -733,7 +754,13 @@ function normalizeInlineScript(code: string, pageDomain = ''): string {
 
 function fingerprintFromProfile(origin: string, profile: BundleScriptProfile): string {
   const externalScripts = [...profile.firstPartyScripts, ...profile.thirdPartyScripts].sort()
-  return fnv1a64Hex(JSON.stringify({ origin, externalScripts, inlineHashes: profile.inlineHashes, frameFingerprint: profile.frameFingerprint }))
+  return fnv1a64Hex(JSON.stringify({
+    origin,
+    externalScripts,
+    inlineHashes: profile.inlineHashes,
+    frameFingerprint: profile.frameFingerprint,
+    startupFingerprint: profile.startupFingerprint,
+  }))
 }
 
 /**
@@ -801,6 +828,9 @@ export function extractBundleProfile(
     thirdPartyScripts,
     ...(manifest.eagerFrameOrigins?.length
       ? { frameFingerprint: fnv1a64Hex(JSON.stringify([...manifest.eagerFrameOrigins].sort())) }
+      : {}),
+    ...(manifest.startupHandlers?.length
+      ? { startupFingerprint: fnv1a64Hex(JSON.stringify([...manifest.startupHandlers].sort())) }
       : {}),
     inlineHashes,
     inlineBytes,
@@ -973,9 +1003,13 @@ export function matchBundleVerdict(
   let best: { verdict: BundleBrowserVerdict, score: number, ratio: number } | undefined
 
   for (const cand of candidates) {
-    // A new frame can load its own scripts without changing the parent's bundle.
-    if (!options.allowBudgetFallback && (!cand.profile || cand.profile.frameFingerprint !== profile.frameFingerprint))
+    // Frames and startup handlers can load scripts absent from the parent's bundle.
+    if (!options.allowBudgetFallback && (
+      !cand.profile || cand.profile.frameFingerprint !== profile.frameFingerprint
+      || cand.profile.startupFingerprint !== profile.startupFingerprint
+    )) {
       continue
+    }
     const score = computeBundleDiffScore(profile, cand, {
       elementCount: options.elementCount,
       domRatioThreshold: options.domRatioThreshold,
@@ -1320,6 +1354,7 @@ interface CdpMetricsSnapshot {
   lcpUrl?: string
   lcpLoadTime?: number
   lcpTag?: string
+  lcpScript?: { url: string, start: number }
   cls?: number
   longTasks?: Array<{ start: number, duration: number, pageOnly?: boolean, scriptUrl?: string }>
   geoOnStart?: boolean
@@ -1357,14 +1392,14 @@ const REQUEST_PRIORITIES = ['VeryLow', 'Low', 'Medium', 'High', 'VeryHigh']
 const PAINT_RESOURCES = new Set(['Document', 'Stylesheet', 'Script', 'Font', 'Image'])
 
 // Estimate a busy mobile link using only successful transfers in the same
-// frame that finished by the image and had at least its initial priority.
-function mobileTransferTimeMs(image: CdpReqRecord, requests: CdpReqRecord[]): number {
-  const priority = REQUEST_PRIORITIES.indexOf(image.priority ?? '')
-  if (priority < 0 || !image.frameId || image.endTs === undefined || image.fromCache || image.type !== 'Image')
+// frame that finished by the target and had at least its initial priority.
+function mobileTransferTimeMs(target: CdpReqRecord, requests: CdpReqRecord[]): number {
+  const priority = REQUEST_PRIORITIES.indexOf(target.priority ?? '')
+  if (priority < 0 || !target.frameId || target.endTs === undefined || target.fromCache)
     return 0
   let bytes = 0
   for (const r of requests) {
-    if (r.frameId !== image.frameId || r.fromCache || r.endTs === undefined || r.endTs > image.endTs)
+    if (r.frameId !== target.frameId || r.fromCache || r.endTs === undefined || r.endTs > target.endTs)
       continue
     if (!r.status || r.status < 200 || r.status >= 300 || !r.encodedDataLength || r.encodedDataLength < 0)
       continue
@@ -1376,6 +1411,7 @@ function mobileTransferTimeMs(image: CdpReqRecord, requests: CdpReqRecord[]): nu
 
 interface PaintEstimate {
   ms: number
+  script?: { transferMs: number, renderMs: number }
   requestStart?: number
   requestEnd?: number
 }
@@ -1418,7 +1454,7 @@ function refineCdpLanternLcp(input: {
     const directMs = requestEnd + Math.min(2500, postFcpDelta * 0.8)
     // Like Lantern, keep the direct path for same-frame paints. For a later
     // image, average it with a pessimistic path bounded below by wire time.
-    const transferMs = !isDesktop && postFcpDelta > 0 && lcpReq.frameId === input.mainFrameId
+    const transferMs = !isDesktop && postFcpDelta > 0 && lcpReq.type === 'Image' && lcpReq.frameId === input.mainFrameId
       ? mobileTransferTimeMs(lcpReq, finishedReqs)
       : 0
     const extraMs = Math.max(0, transferMs - directMs) / 2
@@ -1430,8 +1466,22 @@ function refineCdpLanternLcp(input: {
   // gives `LCP === FCP` regardless of non-blocking background JS bundle size.
   // When text LCP painted later (e.g. webfont or post-hydration hero text), add
   // the observed post-FCP delta without pulling in a static `<img>` `rustLcpMs` guess.
-  if (!metrics.lcpUrl)
-    return { ms: rustFcpMs + textPaintDelay(postFcpDelta) }
+  if (!metrics.lcpUrl) {
+    const directMs = rustFcpMs + textPaintDelay(postFcpDelta)
+    const script = metrics.lcpScript
+    if (!isDesktop && script && script.start >= obsFcp && script.start < obsLcp) {
+      const req = finishedReqs.find(r => r.type === 'Script' && r.url === script.url && r.frameId === input.mainFrameId)
+      if (req?.status && req.status >= 200 && req.status < 300 && req.encodedDataLength && req.encodedDataLength > 0) {
+        // The callback needs the script first. Overlap its transfer with FCP,
+        // then keep only the observed time from evaluation to presentation.
+        const transferMs = mobileTransferTimeMs(req, finishedReqs)
+        const renderMs = obsLcp - script.start
+        if (transferMs > 0 && transferMs + renderMs > directMs)
+          return { ms: transferMs + renderMs, script: { transferMs, renderMs } }
+      }
+    }
+    return { ms: directMs }
+  }
 
   // Case 3: Image LCP without a matched CDP network record (e.g. data URI / video poster / cache).
   return { ms: rustFcpMs + rtt + Math.min(3000, postFcpDelta) }
@@ -1528,11 +1578,18 @@ export function applyBundleVerdict(
   const fcp = lhr.audits['first-contentful-paint']?.numericValue
   const lcp = lhr.audits['largest-contentful-paint']
   if (options.reuseTextPaint && verdict.paint?.kind === 'text' && ratio <= Math.min(MAX_TEXT_DOM_RATIO, threshold) && typeof fcp === 'number' && lcp?.numericValue) {
-    const estimate = Math.round(fcp + verdict.paint.delayMs)
-    if (estimate < lcp.numericValue) {
+    // A script can update the fragment after drawing. Match the original request
+    // and the final document so the transfer cost never spreads to a sibling.
+    const script = verdict.paint.script
+    const samePage = script && script.requestedUrl === lhr.requestedUrl
+      && verdict.sourceUrl.split('#', 1)[0] === lhr.finalUrl.split('#', 1)[0]
+    const estimate = Math.round(Math.max(fcp + verdict.paint.delayMs, samePage ? script.transferMs + script.renderMs : 0))
+    if (samePage || estimate < lcp.numericValue) {
       const desktop = verdict.formFactor === 'desktop'
       setMetricAudit(lhr, lcp.id, lcp.title, lcp.description, estimate, desktop ? 1200 : 2500, desktop ? 2400 : 4000)
-      lhr.audits[lcp.id]!.explanation = `Estimated from this page's first paint and the text paint delay observed on ${verdict.sourceUrl}.`
+      lhr.audits[lcp.id]!.explanation = samePage
+        ? 'Includes the mobile transfer and rendering time of the script that drew this text.'
+        : `Estimated from this page's first paint and the text paint delay observed on ${verdict.sourceUrl}.`
       updateLcpBreakdown(lhr, { ms: estimate })
     }
   }
@@ -2084,6 +2141,9 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       const settleStart = Date.now()
       const hasCallerQuiet = browserOptions.quietMs !== undefined
       const alreadyWaitedPostDcl = !loadFired && dclAt !== null && (settleStart - dclAt >= 1000)
+      // A startup handler can import another script after load. Give it the
+      // same rendering window as a third-party script present at load.
+      const startupGraceMs = staticProfile?.startupFingerprint && !hasCallerQuiet && !alreadyWaitedPostDcl ? 600 : 0
       let maxSettleMs = Math.max(quietMs, hasCallerQuiet ? Math.min(DEFAULT_MAX_SETTLE_MS, quietMs * 4) : DEFAULT_MAX_SETTLE_MS)
       if (alreadyWaitedPostDcl)
         maxSettleMs = Math.min(maxSettleMs, 200)
@@ -2113,8 +2173,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       await new Promise<void>((resolve, reject) => {
         let settled = false
         let wakeTimer: ReturnType<typeof setTimeout> | undefined
-        const deadline = settleStart + maxSettleMs
-        const minEnd = settleStart + minSettleMs
+        const deadline = settleStart + maxSettleMs + startupGraceMs
 
         const finish = (err?: unknown) => {
           if (settled)
@@ -2143,6 +2202,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
             finish()
             return
           }
+          const minEnd = Math.max(settleStart + minSettleMs, (lastThirdPartyScriptFinishedAt ?? 0) + startupGraceMs)
           if (now >= minEnd && inflightIds.size <= 2 && now - lastNetActivityMs >= quietMs) {
             finish()
             return
@@ -2544,6 +2604,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
     const out = auditAsync ? await auditAsync(auditInput) : audit(auditInput)
 
     const rustFcpMs = out.lhr.audits['first-contentful-paint']?.numericValue
+    let scriptPaint: PaintEstimate['script']
     // Refine Lantern LCP using Chrome's observed LCP element
     if (options.gatherMode !== 'snapshot' && !crux?.lcpMs) {
       if (typeof rustFcpMs === 'number') {
@@ -2556,6 +2617,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
           metrics: metrics || {},
         })
         if (refinedLcp !== null) {
+          scriptPaint = refinedLcp.script
           setMetricAudit(out.lhr, 'largest-contentful-paint', 'Largest Contentful Paint', 'Largest Contentful Paint marks the time at which the largest text or image is painted.', refinedLcp.ms, isDesktop ? 1200 : 2500, isDesktop ? 2400 : 4000)
           updateLcpBreakdown(out.lhr, refinedLcp)
         }
@@ -2651,10 +2713,17 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
     let paint: BundleBrowserVerdict['paint']
     if (metrics?.lcp && metrics.lcp > 0 && options.gatherMode !== 'snapshot') {
       const image = metrics.lcpUrl || metrics.lcpTag === 'IMG' || metrics.lcpTag === 'VIDEO'
-      if (image && out.stats.lcpCandidate === 'image')
+      if (image && out.stats.lcpCandidate === 'image') {
         paint = { kind: 'image' }
-      else if (!image && out.stats.lcpCandidate === 'text' && metrics.fcp && metrics.fcp > 0 && metrics.lcp >= metrics.fcp)
-        paint = { kind: 'text', delayMs: textPaintDelay(metrics.lcp - metrics.fcp), stylesheetUrls: manifest.stylesheetUrls }
+      }
+      else if (!image && out.stats.lcpCandidate === 'text' && metrics.fcp && metrics.fcp > 0 && metrics.lcp >= metrics.fcp) {
+        paint = {
+          kind: 'text',
+          delayMs: textPaintDelay(metrics.lcp - metrics.fcp),
+          stylesheetUrls: manifest.stylesheetUrls,
+          ...(scriptPaint ? { script: { requestedUrl: url, ...scriptPaint } } : {}),
+        }
+      }
     }
     const verdict: BundleBrowserVerdict = {
       ...(paint ? { paint } : {}),

@@ -1418,7 +1418,8 @@ fn parse_tag_attrs(html: &str, start: usize, keep_attrs: bool) -> (Vec<(String, 
     };
 
     // HTML5 duplicate attribute rule: first occurrence wins
-    if keep_attrs {
+    // Qwik can attach a startup module to any element, even in a manifest-only parse.
+    if keep_attrs || name.eq_ignore_ascii_case("on-document:qinit") {
       let name = name.to_ascii_lowercase();
       if !attrs.iter().any(|(k, _)| k == &name) {
         attrs.push((name, decode_html_attribute_entities(value).into_owned()));

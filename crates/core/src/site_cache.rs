@@ -287,6 +287,8 @@ pub struct SubresourceManifest {
   pub preload_urls: Vec<String>,
   #[serde(skip_serializing_if = "Vec::is_empty")]
   pub eager_frame_origins: Vec<String>,
+  #[serde(skip_serializing_if = "Vec::is_empty")]
+  pub startup_handlers: Vec<String>,
 }
 
 /// Compact ~4-8 KB snapshot emitted inside `pro:crawl-slice` right before discarding raw HTML.
@@ -388,6 +390,7 @@ fn collect_subresource_manifest(doc: &Document, page_url: &str) -> SubresourceMa
   let mut script_urls = Vec::new();
   let mut image_urls = Vec::new();
   let mut eager_frame_origins = Vec::new();
+  let mut startup_handlers = Vec::new();
   let mut seen = HashSet::new();
   let mut seen_stylesheets = HashSet::new();
   let mut seen_scripts = HashSet::new();
@@ -398,13 +401,24 @@ fn collect_subresource_manifest(doc: &Document, page_url: &str) -> SubresourceMa
     path.len() >= 4 && path.as_bytes()[path.len() - 4..].eq_ignore_ascii_case(b".svg")
   };
 
-  // Discover the four resource types in document order with one pass over the nodes.
+  // Discover resources in document order with one pass over the nodes.
   for node in &doc.nodes {
     let Some(el) = node.as_element() else { continue };
     let tag = el.tag.as_str();
-    if !matches!(tag, "link" | "script" | "img" | "iframe")
+    let init = el.attr("on-document:qinit");
+    if (init.is_none() && !matches!(tag, "link" | "script" | "img" | "iframe"))
       || el.in_template || doc.has_ancestor_tag(node.id, "noscript") {
       continue;
+    }
+    if let Some(handlers) = init {
+      // Qwik stores one handler per line. Capture indices and local references
+      // such as #0 depend on page data and do not identify external code.
+      for handler in handlers.lines() {
+        let key = handler.trim().split('[').next().unwrap_or_default();
+        if let Some((module, _)) = key.split_once('#') && !module.is_empty() {
+          startup_handlers.push(key.to_string());
+        }
+      }
     }
     match tag {
       "link" => {
@@ -468,6 +482,7 @@ fn collect_subresource_manifest(doc: &Document, page_url: &str) -> SubresourceMa
     image_urls,
     preload_urls,
     eager_frame_origins,
+    startup_handlers,
   }
 }
 
@@ -836,6 +851,23 @@ fn extract_quoted_url(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
   use super::extract_subresource_manifest;
+
+  #[test]
+  fn separates_external_startup_handlers_from_lazy_and_inert_markup() {
+    let url = "https://example.com/";
+    let html = r##"
+      <script>const example = '<div on-document:qinit="ignored.js#init">'</script>
+      <template><p on-document:qinit="template.js#init"></p></template>
+      <noscript><p on-document:qinit="fallback.js#init"></p></noscript>
+      <div on:click="click.js#open" on-document:qinit="#2"></div>
+      <section ON-DOCUMENT:QINIT="edit.js#start[0]
+        panel.js#show[1]"></section>"##;
+    let input = serde_json::from_value(serde_json::json!({ "url": url, "html": html })).unwrap();
+    let snapshot = super::extract_page_snapshot(&input);
+    let manifest = serde_json::to_value(extract_subresource_manifest(url, html)).unwrap();
+    assert_eq!(manifest["startupHandlers"], serde_json::json!(["edit.js#start", "panel.js#show"]));
+    assert_eq!(manifest, serde_json::to_value(snapshot.manifest).unwrap());
+  }
 
   #[test]
   fn resource_discovery_agrees_with_the_full_audit() {
