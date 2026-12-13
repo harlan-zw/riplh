@@ -137,6 +137,8 @@ export interface CachedAssetSummary {
 }
 
 export interface SubresourceManifest {
+  /** Elements in the original HTML before scripts run. */
+  elementCount?: number
   /** Unique stylesheet URLs in first document occurrence order. */
   stylesheetUrls: string[]
   scriptUrls: string[]

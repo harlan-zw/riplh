@@ -33,6 +33,7 @@ export const manifestInput = {
 }
 
 export const expectedManifest = {
+  elementCount: 30,
   eagerFrameOrigins: [
     'https://example.com',
     'https://preview.example.org',

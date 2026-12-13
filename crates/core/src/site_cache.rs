@@ -280,6 +280,7 @@ fn default_status_200() -> u16 {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubresourceManifest {
+  pub element_count: usize,
   pub stylesheet_urls: Vec<String>,
   pub script_urls: Vec<String>,
   pub image_urls: Vec<String>,
@@ -461,6 +462,7 @@ fn collect_subresource_manifest(doc: &Document, page_url: &str) -> SubresourceMa
   }
 
   SubresourceManifest {
+    element_count: doc.element_count,
     stylesheet_urls,
     script_urls,
     image_urls,
