@@ -1165,6 +1165,7 @@ export function createWebSocketCdpTransport(
   })
 
   return {
+    supportsDocumentResponsePause: !options.accept && !!ws.url && ['localhost', '127.0.0.1', '[::1]'].includes(new URL(ws.url).hostname),
     async send(method, params = {}, sessionId, sendOptions?: CdpSendOptions) {
       if (sendOptions?.signal?.aborted)
         throw sendOptions.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
@@ -1963,6 +1964,12 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       }
     }
 
+    // Chrome spends CPU enforcing the slowdown even while waiting for HTML.
+    // Pause in our observer so the first inline script cannot race the rate change.
+    const deferThrottle = cpuRate > 1 && cdp.supportsDocumentResponsePause
+    const observer = deferThrottle ? `debugger;\n${OBSERVER_SCRIPT}` : OBSERVER_SCRIPT
+    const throttle = () => cdp.send('Emulation.setCPUThrottlingRate', { rate: cpuRate }, sessionId, { signal })
+    let resumed: Promise<unknown> | undefined
     const setupCalls: Array<Promise<any>> = [
       cdp.send('Page.enable', {}, sessionId, { signal }),
       cdp.send('Network.enable', {}, sessionId, { signal }),
@@ -1974,13 +1981,25 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
         ? { width: 1350, height: 940, deviceScaleFactor: 1, mobile: false }
         : { width: 412, height: 823, deviceScaleFactor: 1.75, mobile: true }, sessionId, { signal }),
       cdp.send('Emulation.setUserAgentOverride', { userAgent: isDesktop ? DESKTOP_UA : MOBILE_UA }, sessionId, { signal }),
-      cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: OBSERVER_SCRIPT }, sessionId, { signal }),
+      cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: observer }, sessionId, { signal }),
     ]
     if (fetchPatterns) {
       setupCalls.push(cdp.send('Fetch.enable', { patterns: fetchPatterns }, sessionId, { signal }))
     }
-    if (cpuRate > 1)
-      setupCalls.push(cdp.send('Emulation.setCPUThrottlingRate', { rate: cpuRate }, sessionId, { signal }))
+    if (deferThrottle) {
+      setupCalls.push(cdp.send('Debugger.enable', { maxScriptsCacheSize: 0 }, sessionId, { signal }))
+      cdp.on('Debugger.paused', () => {
+        if (resumed || sessionClosed || signal?.aborted)
+          return
+        // Disabling the debugger resumes execution. Wait for Chrome to confirm the rate first.
+        resumed = throttle().then(() => cdp.send('Debugger.disable', {}, sessionId, { signal }))
+        // A paused page cannot fire load. Wake the waiter and rethrow below.
+        resumed.catch(loadResolve)
+      }, sessionId)
+    }
+    else if (cpuRate > 1) {
+      setupCalls.push(throttle())
+    }
     await Promise.all(setupCalls)
 
     cdp.on('Target.attachedToTarget', (ev) => {
@@ -2222,6 +2241,10 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       }, 50)
       void loadDone.then(done)
     })
+    // A pause during stopLoading is too late to validate the measurement.
+    const resumeAtLoad = resumed
+    if (resumeAtLoad)
+      await resumeAtLoad
 
     const documentPending = () => !loadFired && mainDoc && inflightIds.has(mainDoc.requestId)
     const documentTimeout = () => new Error(`Navigation failed for ${url} (document timed out)`)
@@ -2243,6 +2266,8 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       return doc
     }
     const initialDoc = requireDocument(mainDoc)
+    if (deferThrottle && !resumeAtLoad)
+      throw new Error(`Cannot confirm CPU throttling before page scripts for ${url}`)
 
     // Cold Auto and forced browser audits have no static profile. Read the
     // response during the quiet period and reuse it for the bundle verdict.

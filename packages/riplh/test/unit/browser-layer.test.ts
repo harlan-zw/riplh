@@ -1,7 +1,7 @@
 import type { CdpSessionTransport } from '../../src/types.js'
 import { runInNewContext } from 'node:vm'
 import { describe, expect, it, vi } from 'vitest'
-import { computeBundleDiffScore, computeJsFingerprint, createBrowserLayer, extractBundleProfile, matchBundleVerdict } from '../../src/browser.js'
+import { computeBundleDiffScore, computeJsFingerprint, createBrowserLayer, createWebSocketCdpTransport, extractBundleProfile, matchBundleVerdict } from '../../src/browser.js'
 import { createAuditor, createMemoryCache } from '../../src/index.js'
 
 interface MockPageSpec {
@@ -262,6 +262,20 @@ function makeDoc(title: string, scripts: string[], extraBody = '<p>This server-r
   const tags = scripts.map(s => `<script type="module" src="${s}"></script>`).join('')
   return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="description" content="${title}"><title>${title}</title>${tags}</head><body><main><h1>${title}</h1>${extraBody}</main></body></html>`
 }
+
+describe('createWebSocketCdpTransport', () => {
+  it.each([
+    ['ws://127.0.0.1:9222', false, true],
+    ['ws://localhost:9222', false, true],
+    ['ws://[::1]:9222', false, true],
+    ['wss://remote.example', false, false],
+    ['ws://localhost:9222', true, false],
+  ] as const)('limits document pauses to local Chrome (%s, accept %s)', (url, accept, enabled) => {
+    const socket = Object.assign(new EventTarget(), { url, readyState: 1 }) as WebSocket
+    const transport = createWebSocketCdpTransport(socket, { accept })
+    expect(transport.supportsDocumentResponsePause).toBe(enabled)
+  })
+})
 
 describe('computeJsFingerprint', () => {
   it('preserves stored fingerprint keys for non-ASCII scripts and external URLs', () => {
@@ -1169,6 +1183,64 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     const auditor = createAuditor({ fetch: mockFetch, browser: createBrowserLayer(mock.transport, { quietMs: 0 }), layer: 'browser' })
     try {
       await expect(auditor.auditUrl(page1)).rejects.toThrow(error)
+    }
+    finally {
+      await auditor.close()
+    }
+  })
+
+  it('waits for mobile CPU throttling before letting the first script run', async () => {
+    const mock = createMockCdpTransport({ [page1]: { html: html1 } })
+    const events: string[] = []
+    const transport: CdpSessionTransport = {
+      ...mock.transport,
+      supportsDocumentResponsePause: true,
+      async send(method, params, sessionId, options) {
+        if (method === 'Page.navigate' && sessionId) {
+          events.push('navigate')
+          mock.emit(sessionId, 'Debugger.paused', {})
+        }
+        if (method === 'Emulation.setCPUThrottlingRate' && params?.rate === 4) {
+          await new Promise(resolve => setTimeout(resolve, 1))
+          events.push('throttled')
+        }
+        if (method === 'Debugger.disable')
+          events.push('resume')
+        return mock.transport.send(method, params, sessionId, options)
+      },
+    }
+    const browser = createBrowserLayer(transport, { cpuThrottleRate: 4, quietMs: 0 })
+    const auditor = createAuditor({ fetch: mockFetch, browser, layer: 'browser' })
+    try {
+      await auditor.auditUrl(page1)
+      expect(events).toEqual(['navigate', 'throttled', 'resume'])
+      expect(mock.cpuRates).toEqual([4, 1])
+      expect(mock.fetchEnableCalls).toHaveLength(0)
+    }
+    finally {
+      await auditor.close()
+    }
+  })
+
+  it.each(['missing pause', 'late pause', 'throttle failure', 'resume failure'])('rejects an unthrottled mobile audit after a %s', async (failure) => {
+    const mock = createMockCdpTransport({ [page1]: { html: html1, stalled: failure === 'missing pause' ? undefined : 'image' } })
+    const transport: CdpSessionTransport = {
+      ...mock.transport,
+      supportsDocumentResponsePause: true,
+      async send(method, params, sessionId, options) {
+        const pauseAt = failure === 'late pause' ? 'Page.stopLoading' : 'Page.navigate'
+        if (method === pauseAt && sessionId && failure !== 'missing pause')
+          mock.emit(sessionId, 'Debugger.paused', {})
+        if (method === 'Emulation.setCPUThrottlingRate' && failure === 'throttle failure')
+          throw new Error(failure)
+        if (method === 'Debugger.disable' && failure === 'resume failure')
+          throw new Error(failure)
+        return mock.transport.send(method, params, sessionId, options)
+      },
+    }
+    const auditor = createAuditor({ fetch: mockFetch, browser: createBrowserLayer(transport, { quietMs: 0, timeoutMs: 20 }), layer: 'browser' })
+    try {
+      await expect(auditor.auditUrl(page1)).rejects.toThrow(failure.endsWith('pause') ? /before page scripts/i : failure)
     }
     finally {
       await auditor.close()
