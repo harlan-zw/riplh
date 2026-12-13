@@ -13,13 +13,25 @@ export interface ArtifactSize {
 
 export const WASM_GZIP_BUDGET_BYTES = 500 * 1024 // 500 KiB (< 512 KiB)
 
+// Minifiers and gzip can produce tiny byte-level shifts without a real change.
+const GZIP_NOISE_BYTES = 16
+
 const TRACKED_ARTIFACTS = [
-  { id: 'wasm-web', label: 'Edge WASM (`wasm/riplh_edge_bg.wasm`)', path: 'wasm/riplh_edge_bg.wasm', budgetGzipBytes: WASM_GZIP_BUDGET_BYTES },
-  { id: 'wasm-bundler', label: 'Edge WASM (`wasm-bundler/riplh_edge_bg.wasm`)', path: 'wasm-bundler/riplh_edge_bg.wasm', budgetGzipBytes: WASM_GZIP_BUDGET_BYTES },
-  { id: 'dist-index', label: 'Node entry (`dist/index.mjs`)', path: 'dist/index.mjs' },
-  { id: 'dist-edge', label: 'Workers entry (`dist/edge.mjs`)', path: 'dist/edge.mjs' },
-  { id: 'dist-wasm', label: 'Manual WASM entry (`dist/wasm.mjs`)', path: 'dist/wasm.mjs' },
+  { id: 'wasm-web', label: 'Edge WASM', path: 'wasm/riplh_edge_bg.wasm', budgetGzipBytes: WASM_GZIP_BUDGET_BYTES },
+  { id: 'dist-index', label: 'Node entry', path: 'dist/index.mjs' },
+  { id: 'dist-edge', label: 'Workers entry', path: 'dist/edge.mjs' },
+  { id: 'dist-wasm', label: 'Manual WASM entry', path: 'dist/wasm.mjs' },
+  { id: 'dist-browser', label: 'Browser entry', path: 'dist/browser.mjs' },
+  { id: 'dist-browser-node', label: 'Node browser entry', path: 'dist/browser-node.mjs' },
 ] as const
+
+type Status = 'new' | 'grew' | 'shrank' | 'same'
+
+interface Row {
+  item: ArtifactSize
+  base?: ArtifactSize
+  status: Status
+}
 
 export function measurePackageArtifacts(pkgDir: string): ArtifactSize[] {
   const results: ArtifactSize[] = []
@@ -40,42 +52,120 @@ export function measurePackageArtifacts(pkgDir: string): ArtifactSize[] {
   return results
 }
 
-function fmtKb(bytes: number): string {
-  return `${(bytes / 1024).toFixed(1)} KB`
+function formatSize(bytes: number): string {
+  return `${Math.round(bytes / 102.4) / 10} kB`
 }
 
-function fmtDelta(prBytes: number, baseBytes?: number): string {
-  if (baseBytes == null)
+function formatDelta(bytes: number): string {
+  if (bytes === 0)
+    return '0 B'
+  const abs = Math.abs(bytes)
+  const sign = bytes > 0 ? '+' : '-'
+  return abs < 100 ? `${sign}${abs} B` : `${sign}${formatSize(abs)}`
+}
+
+function formatPercent(diff: number, base: number): string {
+  if (base <= 0)
+    return ''
+  const value = (diff / base) * 100
+  return ` (${value > 0 ? '+' : '-'}${Math.abs(value).toFixed(1)}%)`
+}
+
+function statusOf(pr: ArtifactSize, base?: ArtifactSize): Status {
+  if (!base)
+    return 'new'
+  const diff = pr.gzipBytes - base.gzipBytes
+  if (Math.abs(diff) < GZIP_NOISE_BYTES)
+    return 'same'
+  return diff > 0 ? 'grew' : 'shrank'
+}
+
+function deltaCell(row: Row): string {
+  if (row.status === 'new')
     return '🆕 new'
-  const diff = prBytes - baseBytes
-  if (Math.abs(diff) < 128)
-    return '0.0 KB'
-  const pct = baseBytes > 0 ? (diff / baseBytes) * 100 : 0
-  const sign = diff > 0 ? '+' : '-'
-  const icon = diff > 0 ? '🔺' : '🟢'
-  return `${icon} ${sign}${fmtKb(Math.abs(diff))} (${sign}${Math.abs(pct).toFixed(1)}%)`
+  if (row.status === 'same' || !row.base)
+    return '—'
+  const diff = row.item.gzipBytes - row.base.gzipBytes
+  const marker = diff > 0 ? '🔴' : '🟢'
+  return `${marker} ${formatDelta(diff)}${formatPercent(diff, row.base.gzipBytes)}`
 }
 
 export function renderBundleReport(
   baseArtifacts: ArtifactSize[] | null,
   prArtifacts: ArtifactSize[],
-  baseLabel?: string,
 ): string {
-  const out: string[] = ['### 📦 Bundle Size', '']
-  if (baseLabel)
-    out.push(`Baseline: \`${baseLabel}\``, '')
+  const rows: Row[] = prArtifacts.map((item) => {
+    const base = baseArtifacts?.find(candidate => candidate.id === item.id)
+    return { item, base, status: statusOf(item, base) }
+  })
+  const changed = rows.filter(row => row.status === 'grew' || row.status === 'shrank')
+  const grew = changed.filter(row => row.status === 'grew')
+  const newBundles = rows.filter(row => row.status === 'new')
+  const netGzip = changed.reduce(
+    (total, row) => total + row.item.gzipBytes - row.base!.gzipBytes,
+    0,
+  )
 
-  const overBudget = prArtifacts.filter(a => a.budgetGzipBytes && a.gzipBytes > a.budgetGzipBytes)
-  if (overBudget.length > 0) {
-    for (const a of overBudget)
-      out.push(`⚠️ **${a.label}** exceeds gzip budget: ${fmtKb(a.gzipBytes)} > ${fmtKb(a.budgetGzipBytes!)}`)
+  const verdict: string[] = []
+  if (!baseArtifacts) {
+    verdict.push('ℹ️ **Baseline run** _(no base build available)_')
+  }
+  else {
+    if (grew.length)
+      verdict.push(`⚠️ **${grew.length} bundle${grew.length > 1 ? 's' : ''} grew** · net ${formatDelta(netGzip)} gzip`)
+    else if (changed.length)
+      verdict.push(`🟢 **${changed.length} smaller** · net ${formatDelta(netGzip)} gzip`)
+    else
+      verdict.push('✅ **No notable changes**')
+    if (newBundles.length)
+      verdict.push(`🆕 ${newBundles.length} new bundle${newBundles.length > 1 ? 's' : ''} tracked`)
+  }
+
+  const out: string[] = ['### 📦 Bundle Size', '', verdict.join(' · ')]
+
+  const overBudget = rows.filter(
+    row => row.item.budgetGzipBytes != null && row.item.gzipBytes > row.item.budgetGzipBytes,
+  )
+  // Only surface budget warnings at the top when this PR grew, crossed, or has no base.
+  const actionableOverBudget = overBudget.filter(
+    row => !row.base || row.base.gzipBytes <= row.item.budgetGzipBytes! || row.status === 'grew',
+  )
+  const unchangedOverBudget = overBudget.filter(row => !actionableOverBudget.includes(row))
+
+  if (actionableOverBudget.length > 0) {
     out.push('')
+    for (const row of actionableOverBudget) {
+      out.push(`⚠️ **${row.item.label}** exceeds gzip budget: ${formatSize(row.item.gzipBytes)} > ${formatSize(row.item.budgetGzipBytes!)}`)
+    }
   }
 
-  out.push('| Artifact | Raw | Gzip | Gzip Delta |', '| --- | ---: | ---: | ---: |')
-  for (const pr of prArtifacts) {
-    const base = baseArtifacts?.find(b => b.id === pr.id)
-    out.push(`| ${pr.label} | ${fmtKb(pr.rawBytes)} | ${fmtKb(pr.gzipBytes)} | ${fmtDelta(pr.gzipBytes, base?.gzipBytes)} |`)
+  if (changed.length > 0) {
+    out.push('', '| Bundle | Gzipped | Δ |', '|---|---|---|')
+    for (const row of changed) {
+      out.push(
+        `| **${row.item.label}** | ${formatSize(row.base!.gzipBytes)} → ${formatSize(row.item.gzipBytes)} | ${deltaCell(row)} |`,
+      )
+    }
   }
+
+  out.push(
+    '',
+    `<details><summary>All bundles (${rows.length})</summary>`,
+    '',
+    '| Bundle | Gzipped | Raw | |',
+    '|---|---|---|---|',
+  )
+  for (const { item, status } of rows) {
+    const marker = status === 'new' ? '🆕' : status === 'grew' ? '🔴' : status === 'shrank' ? '🟢' : '✅'
+    out.push(`| ${item.label} | ${formatSize(item.gzipBytes)} | ${formatSize(item.rawBytes)} | ${marker} |`)
+  }
+  if (unchangedOverBudget.length > 0) {
+    out.push('')
+    for (const row of unchangedOverBudget) {
+      out.push(`Over gzip budget (unchanged): ${row.item.label} (${formatSize(row.item.gzipBytes)} > ${formatSize(row.item.budgetGzipBytes!)}).`)
+    }
+  }
+  out.push('', '</details>')
+
   return out.join('\n')
 }
