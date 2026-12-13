@@ -6,6 +6,8 @@ import { createAuditor, createMemoryCache } from '../../src/index.js'
 
 interface MockPageSpec {
   html: string
+  navigationError?: string
+  failedDocument?: { nextFrame?: string, errorText: string }
   rawHtml?: string
   finalUrl?: string
   lcpScript?: { url: string, start: number }
@@ -102,6 +104,10 @@ function createMockCdpTransport(pages: Record<string, MockPageSpec>) {
 
         queueMicrotask(async () => {
           emit(sessionId, 'Network.requestWillBeSent', { requestId: 'doc', type: 'Document', frameId: 'main', request: { url } })
+          if (spec.navigationError) {
+            emit(sessionId, 'Page.loadEventFired', {})
+            return
+          }
           emit(sessionId, 'Network.responseReceived', {
             requestId: 'doc',
             type: 'Document',
@@ -165,9 +171,18 @@ function createMockCdpTransport(pages: Record<string, MockPageSpec>) {
           for (const iss of spec.inspectorIssues ?? [])
             emit(sessionId, 'Audits.issueAdded', { issue: { code: iss } })
 
+          if (spec.failedDocument) {
+            const { nextFrame, errorText } = spec.failedDocument
+            const requestId = nextFrame ? 'next' : 'doc'
+            if (nextFrame) {
+              emit(sessionId, 'Network.requestWillBeSent', { requestId, type: 'Document', frameId: nextFrame, request: { url } })
+              emit(sessionId, 'Network.responseReceived', { requestId, type: 'Document', response: { url, status: 200 } })
+            }
+            emit(sessionId, 'Network.loadingFailed', { requestId, errorText })
+          }
           emit(sessionId, 'Page.loadEventFired', {})
         })
-        return { frameId: 'main' }
+        return { frameId: 'main', errorText: spec.navigationError }
       }
       if (method === 'Runtime.evaluate' && sessionId) {
         const url = sessionUrls.get(sessionId)!
@@ -1075,6 +1090,52 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     expect(mock.navigations).toEqual([page1])
 
     await auditor.close()
+  })
+
+  it('rejects a failed navigation and keeps the Auto visit available for a retry', async () => {
+    const pages: Record<string, MockPageSpec> = { [page1]: { html: html1, navigationError: 'net::ERR_EMPTY_RESPONSE' } }
+    const mock = createMockCdpTransport(pages)
+    const auditor = createAuditor({
+      fetch: mockFetch,
+      browser: createBrowserLayer(mock.transport, { quietMs: 0 }),
+      layer: 'auto',
+      maxBrowserRunsPerOrigin: 1,
+    })
+    try {
+      await expect(auditor.auditUrl(page1)).rejects.toThrow('net::ERR_EMPTY_RESPONSE')
+      pages[page1] = { html: html1 }
+      expect((await auditor.auditUrl(page1)).layer).toBe('browser')
+    }
+    finally {
+      await auditor.close()
+    }
+  })
+
+  it.each([
+    { name: 'a redirect to a Chrome error page', page: { finalUrl: 'chrome-error://chromewebdata/' }, error: /navigation failed/i },
+    { name: 'a document without an HTTP status', page: { status: 0 }, error: /navigation failed/i },
+    { name: 'an incomplete document', page: { failedDocument: { errorText: 'net::ERR_CONTENT_LENGTH_MISMATCH' } }, error: /ERR_CONTENT_LENGTH_MISMATCH/ },
+    { name: 'an incomplete redirect target', page: { failedDocument: { nextFrame: 'main', errorText: 'net::ERR_CONNECTION_RESET' } }, error: /ERR_CONNECTION_RESET/ },
+  ])('rejects $name after navigation starts successfully', async ({ page, error }) => {
+    const mock = createMockCdpTransport({ [page1]: { html: html1, ...page } })
+    const auditor = createAuditor({ fetch: mockFetch, browser: createBrowserLayer(mock.transport, { quietMs: 0 }), layer: 'browser' })
+    try {
+      await expect(auditor.auditUrl(page1)).rejects.toThrow(error)
+    }
+    finally {
+      await auditor.close()
+    }
+  })
+
+  it('audits an HTTP error response even when an iframe fails', async () => {
+    const mock = createMockCdpTransport({ [page1]: { html: html1, status: 404, failedDocument: { nextFrame: 'child', errorText: 'net::ERR_FAILED' } } })
+    const auditor = createAuditor({ fetch: mockFetch, browser: createBrowserLayer(mock.transport, { quietMs: 0 }), layer: 'browser' })
+    try {
+      expect((await auditor.auditUrl(page1)).lhr.audits['http-status-code']?.score).toBe(0)
+    }
+    finally {
+      await auditor.close()
+    }
   })
 
   it('handles empty DOM inspection evaluation cleanly without crashing Rust audit', async () => {

@@ -1332,6 +1332,7 @@ function setMetricAudit(
 
 interface CdpReqRecord {
   requestId: string
+  errorText?: string
   frameId?: string
   fromCache?: boolean
   url?: string
@@ -2025,7 +2026,8 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
         }
         catch {}
       }
-      if (ev.type === 'Document' && !mainDoc) {
+      // Follow client-side redirects in the main frame, ignoring iframe documents.
+      if (ev.type === 'Document' && (!mainDoc || (meta.frameId && meta.frameId === mainDoc.frameId))) {
         mainDoc = meta
         if (typeof ev.response?.timing?.receiveHeadersEnd === 'number')
           ttfbMs = ev.response.timing.receiveHeadersEnd
@@ -2059,6 +2061,9 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
     cdp.on('Network.loadingFailed', (ev) => {
       inflightIds.delete(ev.requestId)
       const meta = reqMeta.get(ev.requestId)
+      // Chrome can commit the response headers before the body breaks.
+      if (meta?.type === 'Document' && !ev.canceled)
+        meta.errorText = ev.errorText || 'Incomplete document'
       const reqType = String(meta?.type ?? '')
       if (!IGNORED_SETTLE_TYPES.has(reqType)) {
         const now = Date.now()
@@ -2080,7 +2085,9 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
     }, sessionId)
 
     const navStart = Date.now()
-    await cdp.send('Page.navigate', { url }, sessionId, { timeoutMs: navTimeoutMs, signal })
+    const navigation = await cdp.send('Page.navigate', { url }, sessionId, { timeoutMs: navTimeoutMs, signal })
+    if (navigation?.errorText)
+      throw new Error(`Navigation failed for ${url} (${navigation.errorText})`)
 
     await new Promise<void>((resolve, reject) => {
       let settled = false
@@ -2137,8 +2144,10 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
     if (!loadFired && !signal?.aborted)
       await cdp.send('Page.stopLoading', {}, sessionId, { timeoutMs: 1000 }).catch(() => {})
 
-    const mainContentType = mainDoc?.headers?.['content-type'] || mainDoc?.mimeType
-    if (mainDoc && !isHtmlContentType(mainContentType))
+    if (!mainDoc?.status)
+      throw new Error(`Navigation failed for ${url} (no document response)`)
+    const mainContentType = mainDoc.headers?.['content-type'] || mainDoc.mimeType
+    if (!isHtmlContentType(mainContentType))
       throw new Error(`Skipping non-HTML response (${mainContentType}) for ${mainDoc.url || url}`)
 
     // Cold Auto and forced browser audits have no static profile. Read the
@@ -2343,6 +2352,9 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       }
     }
     const finalUrl = typeof inspected.finalUrl === 'string' ? inspected.finalUrl : ''
+    // A client-side redirect can fail after Page.navigate succeeds.
+    if (mainDoc.errorText || finalUrl.startsWith('chrome-error:'))
+      throw new Error(`Navigation failed for ${url} (${mainDoc.errorText || 'Chrome error page'})`)
     const metrics: CdpMetricsSnapshot = inspected.metrics ?? {}
     const dom = inspected.dom
     const domImages = dom?.images
@@ -2626,7 +2638,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       url,
       html,
       finalUrl: resolvedFinalUrl,
-      statusCode: mainDoc?.status || 200,
+      statusCode: mainDoc.status,
       headers: mainDoc?.headers || {},
       redirectChain,
       robotsTxt,
