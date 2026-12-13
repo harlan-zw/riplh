@@ -302,6 +302,9 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
 
   it.each([
     { type: 'Script', wait: true },
+    { type: 'Script', priority: 'VeryLow', loaderId: 'document', wait: true },
+    { type: 'Script', priority: 'VeryLow', loaderId: '', wait: false },
+    { type: 'Script', priority: 'High', loaderId: '', count: 3, wait: false },
     { type: 'Stylesheet', wait: true, prefetch: true },
     { type: 'Font', wait: true },
     { type: 'Image', priority: 'High', wait: true },
@@ -321,16 +324,19 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
       if (method === 'Page.navigate' && session) {
         navigation.resolve()
         setTimeout(() => {
-          mock.emit(session, 'Network.requestWillBeSent', {
-            requestId: 'late',
-            type: scenario.type,
-            frameId: scenario.child ? 'child' : 'main',
-            request: { url: sharedJs, initialPriority: scenario.priority },
-          })
+          for (let i = 0; i < (scenario.count ?? 1); i++) {
+            mock.emit(session, 'Network.requestWillBeSent', {
+              requestId: `late-${i}`,
+              type: scenario.type,
+              loaderId: scenario.loaderId,
+              frameId: scenario.child ? 'child' : 'main',
+              request: { url: sharedJs, initialPriority: scenario.priority },
+            })
+          }
         }, 50)
-        if (!scenario.stalled) {
+        if (!scenario.stalled && scenario.loaderId !== '') {
           setTimeout(() => {
-            mock.emit(session, scenario.failed ? 'Network.loadingFailed' : 'Network.loadingFinished', { requestId: 'late' })
+            mock.emit(session, scenario.failed ? 'Network.loadingFailed' : 'Network.loadingFinished', { requestId: 'late-0' })
           }, scenario.failed ? 100 : 550)
         }
         setTimeout(() => {
