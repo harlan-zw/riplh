@@ -1187,7 +1187,19 @@ export function createEngineApi(bindings: EngineBindings & {
         if (isEmptySpaHint(html, manifest))
           return runLayer2Counted(originKey, undefined, jsFingerprint, profile)
 
-        const cachedPreCheck = await findCachedVerdict(verdictKey, originKey, profile, undefined, effectiveScriptDiffThreshold)
+        let cachedPreCheck = await findCachedVerdict(verdictKey, originKey, profile, undefined, effectiveScriptDiffThreshold)
+        // Only skip asset discovery for identical scripts. A partial match can
+        // warm Chrome's cache with new scripts. Inline HTML inserts can change
+        // the element count before the full audit.
+        if (
+          cachedPreCheck?.jsFingerprint === jsFingerprint
+          && manifest.elementCount !== undefined
+          && !isVerdictDomSafe(cachedPreCheck, manifest.elementCount)
+          && !html.includes('insertAdjacentHTML')
+        ) {
+          // Another cached page may fit even when the exact script match does not.
+          cachedPreCheck = await findCachedVerdict(verdictKey, originKey, profile, manifest.elementCount, effectiveScriptDiffThreshold)
+        }
         if (!cachedPreCheck) {
           // Check pending runs synchronously after cache lookup with no intervening await
           // so concurrent pages coalesce onto the first page's Layer 2 run.

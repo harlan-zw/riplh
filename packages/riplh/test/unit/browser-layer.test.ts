@@ -1612,7 +1612,72 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     expect(profile.thirdPartyScripts).toEqual(['https://cdn.permutive.com/sdk.js'])
   })
 
-  it('coalesces concurrent post-L1 DOM-ratio misses into a single extra Chrome run instead of stampeding', async () => {
+  it.each(['same', 'changed'])('handles static downloads before Chrome when the page size changes and scripts are %s', async (scripts) => {
+    const origin = 'https://size.test'
+    const home = `${origin}/`
+    const article = `${origin}/article`
+    const image = `${origin}/photo.jpg`
+    const homeHtml = makeDoc('Index', ['/app.js'], '<section>Latest articles</section>'.repeat(180))
+    const sources = scripts === 'same' ? ['/app.js'] : ['/app.js', '/assets/article.js']
+    const html = makeDoc('Article', sources).replace('</main>', `<img src="${image}"></main>`)
+    const mock = createMockCdpTransport({
+      [home]: { html: homeHtml, longTasks: [{ start: 450, duration: 200 }] },
+      [article]: { html, longTasks: [{ start: 450, duration: 80 }] },
+    })
+    const downloads: string[] = []
+    const auditor = createAuditor({
+      fetch: async (input) => {
+        downloads.push(String(input))
+        return new Response('', { status: 404 })
+      },
+      browser: createBrowserLayer(mock.transport, { quietMs: 0 }),
+    })
+    try {
+      await auditor.auditUrl(home)
+      const result = await auditor.auditUrl(article, { prefetchedDocument: { html } })
+      expect(result.layer).toBe('browser')
+      expect(result.lhr.audits['total-blocking-time']?.numericValue).toBe(30)
+      if (scripts === 'same') {
+        expect(downloads).not.toContain(image)
+        expect(downloads).not.toContain(`${origin}/app.js`)
+      }
+      else {
+        expect(downloads).toContain(`${origin}/assets/article.js`)
+      }
+    }
+    finally {
+      await auditor.close()
+    }
+  })
+
+  it('reuses the cached result when a script adds enough elements before paint', async () => {
+    const origin = 'https://insert.test'
+    const home = `${origin}/`
+    const article = `${origin}/article`
+    const sections = '<section>More content</section>'.repeat(80)
+    const inject = `<script>document.body.insertAdjacentHTML("beforeend", "${sections}")</script>`
+    const html = makeDoc('Article', ['/app.js']).replace('</head>', `${inject}</head>`)
+    const homeHtml = html.replace('</main>', `${sections}</main>`)
+    const mock = createMockCdpTransport({
+      [home]: { html: homeHtml, longTasks: [{ start: 450, duration: 200 }] },
+      [article]: { html },
+    })
+    const auditor = createAuditor({
+      fetch: async () => new Response('', { status: 404 }),
+      browser: createBrowserLayer(mock.transport, { quietMs: 0 }),
+    })
+    try {
+      await auditor.auditUrl(home)
+      const result = await auditor.auditUrl(article, { prefetchedDocument: { html } })
+      expect(result.layer).toBe('hybrid-deduped')
+      expect(mock.navigations).toEqual([home])
+    }
+    finally {
+      await auditor.close()
+    }
+  })
+
+  it('shares one Chrome visit across concurrent pages that differ in size from the cached page', async () => {
     const origin = 'https://post-l1-coalesce.test'
     const sharedJs = `${origin}/assets/app.js`
     const homeUrl = `${origin}/`
@@ -1656,8 +1721,6 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     expect(rHome.layer).toBe('browser')
     expect(mock.navigations).toEqual([homeUrl])
 
-    // 2. Launch 5 small-DOM siblings concurrently: all fail DOM ratio vs `/` after L1,
-    //    but post-L1 coalescing runs Chrome only ONCE for the smaller DOM tier!
     const siblingResults = await Promise.all(siblingUrls.map(u => auditor.auditUrl(u)))
     expect(mock.navigations).toHaveLength(2)
     expect(siblingResults.filter(r => r.layer === 'browser')).toHaveLength(1)
