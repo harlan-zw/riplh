@@ -39,11 +39,12 @@ For crawlers that discard HTML after extraction and reuse analyzed subresources 
 
 ## Cargo features
 
-All three features are enabled by default:
+All four features are enabled by default:
 
 | Feature | Purpose |
 | --- | --- |
 | `css` | Parses stylesheets and computes element styles with `cssparser` and `selectors`. |
+| `css-cache` | Caches parsed stylesheets by content hash across audits (enables `css`). |
 | `layout` | Computes static layout geometry with `taffy` for target-size and CLS checks. |
 | `js-ast` | Parses JavaScript with `oxc_parser` for minification, legacy JS, and DOM-ready checks. |
 

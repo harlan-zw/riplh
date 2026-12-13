@@ -5,7 +5,7 @@ description: Audit web pages for Lighthouse 13.7.0 and axe-core rules without Ch
 
 # riplh
 
-This Skill covers v0.1 (`riplh`, pinned to Lighthouse 13.7.0 and axe-core 4.14.1).
+This Skill covers v0.2 (`riplh`, pinned to Lighthouse 13.7.0 and axe-core 4.14.1).
 The package wraps a Rust auditor: NAPI in Node.js 22+, bundled WASM in Cloudflare Workers (`workerd` / `edge-light`), and standalone WASM via `riplh/wasm`.
 
 ## Setup
@@ -24,7 +24,7 @@ const auditor = createAuditor()
 const live = await auditor.auditUrl('https://example.com/')
 ```
 
-- `auditHtml`, `audit`, `analyzeAsset`, `extractPageSnapshot`, `extractSubresourceManifest`, and `finalizePageAudit` are synchronous.
+- `auditHtml`, `audit`, `analyzeAsset`, `extractPageSnapshot`, `extractSubresourceManifest`, and `finalizePageAudit` are synchronous (the Node entry also exports `*Async` libuv-threadpool variants and `registerStylesheet`, `registerStylesheetAsync`, `hasStylesheet`, and `clearStylesheetCache`).
 - `auditUrl` and `auditor.auditUrl` are async. They fetch HTML, `/robots.txt`, `/llms.txt`, stylesheets, scripts, and image header ranges (`bytes=0-65535`, first 4 KB sniffed).
 - If a Node bundler fails on native bindings, mark `riplh` external (for example, `serverExternalPackages` in Next.js).
 
@@ -34,7 +34,7 @@ const live = await auditor.auditUrl('https://example.com/')
 
 Control which layer runs on `createAuditor({ browser, layer })` or per call on `auditor.auditUrl(url, { layer })`:
 - `static`: Layer 1 Rust/WASM only (`~3 ms`, default with no `browser`).
-- `auto`: Layer 1 + JS-fingerprint deduped Layer 2 Chrome gap-fill (default when `browser` is supplied).
+- `auto`: Layer 1 + JS-fingerprint deduped Layer 2 Chrome gap-fill (default when `browser` is supplied; adaptive 4 to 8 visit budget per origin and device, override with `maxBrowserRunsPerOrigin`).
 - `escalate`: Layer 1 on SSR pages; Layer 2 only when `needsBrowser` triggers.
 - `browser`: always runs Layer 2 thin Chrome gap-fill + Layer 1 with shared HTTP/asset caching.
 
@@ -109,6 +109,7 @@ Call `extractSubresourceManifest({ url, html, finalUrl })` when you only need su
 
 ```bash
 riplh https://example.com/ --desktop --json
+riplh https://example.com/ --browser --json
 cat page.html | riplh --origin https://example.com/ --json
 riplh scan --crawl https://example.com/ --limit 50 > scan.jsonl
 riplh scan --sitemap https://example.com/sitemap.xml --concurrency 4 > scan.jsonl
@@ -135,4 +136,8 @@ Read [references/compatibility.md](references/compatibility.md) for the exact Li
 
 ## API summary
 
-Exports from `riplh` and `riplh/wasm`: `auditHtml`, `audit`, `auditUrl`, `createAuditor`, `extractPageSnapshot`, `extractSubresourceManifest`, `analyzeAsset`, `finalizePageAudit`, `createMemoryCache`, `isHtmlContentType`, `readCachePolicy` (`riplh/wasm` adds `default`, `initSync`). Full types: [packages/riplh/src/types.ts](https://github.com/harlan-zw/riplh/blob/main/packages/riplh/src/types.ts).
+- `riplh` and `riplh/wasm`: `auditHtml`, `audit`, `auditUrl`, `createAuditor`, `extractPageSnapshot`, `extractSubresourceManifest`, `analyzeAsset`, `finalizePageAudit`, `createMemoryCache`, `isHtmlContentType`, `readCachePolicy` (`riplh/wasm` adds `default`, `initSync`; Node `riplh` adds `*Async` variants and `registerStylesheet`, `registerStylesheetAsync`, `hasStylesheet`, `clearStylesheetCache`).
+- `riplh/browser`: `createBrowserLayer`, `computeJsFingerprint`, `extractBundleProfile`, `computeBundleDiffScore`, `matchBundleVerdict`, `applyBundleVerdict`, `connectBrowserTarget`, `createWebSocketCdpTransport`, `logNormalScore`, `recomputeCategoryScores`, `runBrowserGapAudit`.
+- `riplh/browser/node`: `launchBrowser`, `findChromeExecutable`.
+
+Full types: [packages/riplh/src/types.ts](https://github.com/harlan-zw/riplh/blob/main/packages/riplh/src/types.ts).
