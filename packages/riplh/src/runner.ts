@@ -414,6 +414,7 @@ export function createEngineApi(bindings: EngineBindings & {
       accept?: (verdict: BundleBrowserVerdict) => boolean,
     ): Promise<BundleBrowserVerdict | undefined> {
       const exact = await cache.getBundleVerdict?.(verdictKey)
+      let fallback: BundleBrowserVerdict | undefined
       if (exact && (!accept || accept(exact))) {
         if (elementCount === undefined)
           return exact
@@ -424,14 +425,22 @@ export function createEngineApi(bindings: EngineBindings & {
             elementCount,
             domRatioThreshold: config.browser.domRatioThreshold,
           })
-          if (exactScore <= scriptDiffThreshold)
-            return exact
+          if (exactScore <= scriptDiffThreshold) {
+            if (hasSimilarDom(exact, elementCount))
+              return exact
+            // The latest measurement for these scripts may belong to a different layout.
+            fallback = exact
+          }
         }
       }
       if (profile && config.browser?.matchVerdict) {
         const pool = await getOriginPool(originKey)
         if (pool.length > 0) {
-          const matched = config.browser.matchVerdict(profile, accept ? pool.filter(accept) : pool, {
+          const candidates = accept ? pool.filter(accept) : pool
+          const layouts = fallback && elementCount !== undefined
+            ? candidates.filter(v => v.jsFingerprint === fallback.jsFingerprint && hasSimilarDom(v, elementCount))
+            : candidates
+          const matched = config.browser.matchVerdict(profile, layouts, {
             elementCount,
             domRatioThreshold: config.browser.domRatioThreshold,
             scriptDiffThreshold,
@@ -443,11 +452,11 @@ export function createEngineApi(bindings: EngineBindings & {
               pool.splice(idx, 1)
               pool.push(matched)
             }
+            return matched
           }
-          return matched
         }
       }
-      return undefined
+      return fallback
     }
 
     function findPendingVerdict(
@@ -1352,10 +1361,10 @@ export function createEngineApi(bindings: EngineBindings & {
         const fieldPaint = cruxResolved?.fcpMs != null || cruxResolved?.lcpMs != null
         const candidate = out.stats.lcpCandidate
         const lcp = out.lhr.audits['largest-contentful-paint']?.numericValue
-        const slowPaint = !fieldPaint && lcp != null && lcp > (formFactor === 'desktop' ? 1200 : 2500)
+        const slowPaint = cruxResolved?.lcpMs == null && lcp != null && lcp > (formFactor === 'desktop' ? 1200 : 2500)
         // Above the good LCP threshold, a change between image and text warrants
         // measuring this page. A missing observation cannot establish a change.
-        const acceptPaint = slowPaint && candidate
+        const acceptPaint = !fieldPaint && slowPaint && candidate
           ? (v: BundleBrowserVerdict) => !v.paint || v.paint.kind === candidate || v.sourceUrl === finalUrl
           : undefined
         const acceptCls = (v: BundleBrowserVerdict) => cruxResolved?.cls != null || canShareCls(v, out.stats.elementCount, slowPaint)

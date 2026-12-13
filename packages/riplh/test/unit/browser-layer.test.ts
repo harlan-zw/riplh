@@ -1651,9 +1651,10 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
   })
 
   it.each([
-    { cls: 0.32, slow: false },
-    { cls: 0, slow: true },
-  ])('measures a much smaller layout with prior CLS $cls and slow paint $slow', async ({ cls, slow }) => {
+    { cls: 0.32, slow: false, crux: undefined },
+    { cls: 0, slow: true, crux: undefined },
+    { cls: 0, slow: true, crux: { fcpMs: 1080 } },
+  ])('measures a smaller layout with prior CLS $cls, slow paint $slow and field data $crux', async ({ cls, slow, crux }) => {
     const large = makeDoc('Index', [sharedJs], '<section>Index entry</section>'.repeat(180))
     const html = slow ? html2.replace('</head>', '<link rel="stylesheet" href="/large.css"></head>') : html2
     const mock = createMockCdpTransport({
@@ -1674,19 +1675,61 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
       expect(field.layer).toBe('hybrid-deduped')
       expect(field.lhr.audits['cumulative-layout-shift']?.numericValue).toBe(0.02)
 
-      const capped = await auditor.auditUrl(page2, { prefetchedDocument, maxBrowserRunsPerOrigin: 1 })
+      const capped = await auditor.auditUrl(page2, { prefetchedDocument, crux, maxBrowserRunsPerOrigin: 1 })
       if (slow)
         expect(capped.lhr.audits['largest-contentful-paint']?.numericValue).toBeGreaterThan(2500)
       expect(capped.browserProvenance?.budgetFallback).toBe(true)
       expect(capped.lhr.audits['cumulative-layout-shift']?.numericValue).toBeUndefined()
 
       const results = await Promise.all([
-        auditor.auditUrl(page2, { prefetchedDocument }),
-        auditor.auditUrl(page2, { prefetchedDocument }),
+        auditor.auditUrl(page2, { prefetchedDocument, crux }),
+        auditor.auditUrl(page2, { prefetchedDocument, crux }),
       ])
       expect(mock.navigations).toEqual([page1, page2])
       for (const result of results)
         expect(result.lhr.audits['cumulative-layout-shift']?.numericValue).toBe(0.63)
+    }
+    finally {
+      await auditor.close()
+    }
+  })
+
+  it('reuses the measured shift when returning to a larger layout with the same scripts', async () => {
+    const large = makeDoc('Index', [sharedJs], '<section>Index entry</section>'.repeat(110))
+    const mock = createMockCdpTransport({
+      [page1]: { html: large, cls: 0.32 },
+      [page2]: { html: html2, cls: 0 },
+    })
+    const auditor = createAuditor({
+      fetch: mockFetch,
+      browser: createBrowserLayer(mock.transport, { quietMs: 0 }),
+      layer: 'auto',
+    })
+    try {
+      const prefetchedDocument = { html: large }
+      await auditor.auditUrl(page1, { prefetchedDocument })
+      await auditor.auditUrl(page2)
+      const result = await auditor.auditUrl(page1, { prefetchedDocument })
+      expect(mock.navigations).toEqual([page1, page2])
+      expect(result.lhr.audits['cumulative-layout-shift']?.numericValue).toBe(0.32)
+    }
+    finally {
+      await auditor.close()
+    }
+  })
+
+  it('reports the same shift to concurrent callers when hydration expands the page', async () => {
+    const hydrated = html1.replace('</main>', `${'<section>Extra</section>'.repeat(120)}</main>`)
+    const mock = createMockCdpTransport({ [page1]: { html: hydrated, cls: 0.63 } })
+    const auditor = createAuditor({
+      fetch: mockFetch,
+      browser: createBrowserLayer(mock.transport, { quietMs: 0 }),
+      layer: 'auto',
+    })
+    try {
+      const results = await Promise.all([auditor.auditUrl(page1), auditor.auditUrl(page1)])
+      expect(mock.navigations).toEqual([page1])
+      expect(results.map(r => r.lhr.audits['cumulative-layout-shift']?.numericValue)).toEqual([0.63, 0.63])
     }
     finally {
       await auditor.close()
