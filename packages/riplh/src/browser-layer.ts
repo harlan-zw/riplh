@@ -136,6 +136,7 @@ const OBSERVER_SCRIPT = `
       m.lcpUrl = e.url || '';
       m.lcpLoadTime = e.loadTime || 0;
       m.lcpTag = tag;
+      obs.lcpElement = element;
     }
   };
   const obs = window.__riplhObs = {};
@@ -220,6 +221,17 @@ const DOM_INSPECT_FUNCTION = `(() => {
           (s.invokerType === 'classic-script' || s.invokerType === 'module-script'));
         if (init && init.startTime >= m.fcp && init.startTime < draw.startTime && draw.startTime < m.lcp)
           m.lcpScript = { url: init.sourceURL, start: init.startTime };
+      }
+    }
+    if (m?.fcp > 0 && m.lcp > m.fcp && !m.lcpUrl && !m.lcpScript &&
+        m.lcpTag !== 'IMG' && m.lcpTag !== 'VIDEO' && obs?.lcpElement && document.fonts) {
+      const family = getComputedStyle(obs.lcpElement).fontFamily.split(',')[0].trim().replace(/^["']|["']$/g, '');
+      for (const face of document.fonts) {
+        if (face.status === 'loaded' && (face.display === 'auto' || face.display === 'block') &&
+            face.family.replace(/^["']|["']$/g, '') === family) {
+          m.blockingTextFont = true;
+          break;
+        }
       }
     }
     if (obs?.lt && obs.recordTasks) {
@@ -1374,6 +1386,7 @@ interface CdpMetricsSnapshot {
   lcpLoadTime?: number
   lcpTag?: string
   lcpScript?: { url: string, start: number }
+  blockingTextFont?: boolean
   cls?: number
   longTasks?: Array<{ start: number, duration: number, pageOnly?: boolean, scriptUrl?: string }>
   geoOnStart?: boolean
@@ -1430,6 +1443,7 @@ function mobileTransferTimeMs(target: CdpReqRecord, requests: CdpReqRecord[]): n
 
 interface PaintEstimate {
   ms: number
+  blockingFont?: boolean
   script?: { transferMs: number, renderMs: number }
   requestStart?: number
   requestEnd?: number
@@ -1438,8 +1452,10 @@ interface PaintEstimate {
 function refineCdpLanternLcp(input: {
   isDesktop: boolean
   rustFcpMs: number
+  rustTextLcpMs?: number
   mainOrigin: string
   mainFrameId?: string
+  mainStartTs?: number
   finishedReqs: CdpReqRecord[]
   metrics: CdpMetricsSnapshot
 }): PaintEstimate | null {
@@ -1481,8 +1497,7 @@ function refineCdpLanternLcp(input: {
   }
 
   // Case 2: Chrome observed a text LCP (no image URL).
-  // When text LCP painted on the same frame as FCP (`postFcpDelta <= 50`), Lantern
-  // gives `LCP === FCP` regardless of non-blocking background JS bundle size.
+  // Ignore small gaps unless Chrome observed a blocking font between paints.
   // When text LCP painted later (e.g. webfont or post-hydration hero text), add
   // the observed post-FCP delta without pulling in a static `<img>` `rustLcpMs` guess.
   if (!metrics.lcpUrl) {
@@ -1497,6 +1512,38 @@ function refineCdpLanternLcp(input: {
         const renderMs = obsLcp - script.start
         if (transferMs > 0 && transferMs + renderMs > directMs)
           return { ms: transferMs + renderMs, script: { transferMs, renderMs } }
+      }
+    }
+    // A blocking face can finish just one frame after first paint. Project
+    // its stylesheet and font transfers onto the mobile link even then.
+    if (!isDesktop && metrics.blockingTextFont && input.mainStartTs && input.mainFrameId && input.rustTextLcpMs) {
+      const first = input.mainStartTs + obsFcp / 1000
+      const last = input.mainStartTs + obsLcp / 1000
+      let bytes = 0
+      let stylesheetEnd = 0
+      let fontStart = Infinity
+      for (const r of finishedReqs) {
+        if ((r.type !== 'Font' && r.type !== 'Stylesheet') || r.frameId !== input.mainFrameId || r.fromCache
+          || !r.status || r.status < 200 || r.status >= 300 || !r.encodedDataLength || r.encodedDataLength < 0
+          || !r.endTs || r.endTs > last || !r.url?.startsWith('http') || r.priority !== 'VeryHigh') {
+          continue
+        }
+        if (r.type === 'Stylesheet' && r.endTs <= first)
+          stylesheetEnd = Math.max(stylesheetEnd, r.endTs)
+        else if (r.type === 'Font' && r.endTs > first && r.startTs && r.startTs <= first)
+          fontStart = Math.min(fontStart, r.startTs)
+        else
+          continue
+        bytes += r.encodedDataLength
+      }
+      // Count the two round trips only for sequential requests. A preloaded
+      // font can overlap the stylesheet and first paint.
+      if (stylesheetEnd && Number.isFinite(fontStart) && fontStart >= stylesheetEnd) {
+        // The font group may contain other faces. Bound its cost by the
+        // simulated text paint and never shorten the observed delay.
+        const ms = Math.min(input.rustTextLcpMs, rustFcpMs + 2 * rtt + bytes / throughputBps * 1000)
+        if (ms > directMs)
+          return { ms, blockingFont: true }
       }
     }
     return { ms: directMs }
@@ -1600,9 +1647,13 @@ export function applyBundleVerdict(
     // A script can update the fragment after drawing. Match the original request
     // and the final document so the transfer cost never spreads to a sibling.
     const script = verdict.paint.script
-    const samePage = (script?.requestedUrl ?? verdict.paint.pageUrl) === lhr.requestedUrl
+    const font = verdict.paint.font
+    const samePage = (script?.requestedUrl ?? font?.requestedUrl ?? verdict.paint.pageUrl) === lhr.requestedUrl
       && verdict.sourceUrl.split('#', 1)[0] === lhr.finalUrl.split('#', 1)[0]
-    const estimate = Math.round(Math.max(fcp + verdict.paint.delayMs, samePage && script ? script.transferMs + script.renderMs : 0))
+    // The static FCP can already include the stylesheet transfer on a repeat.
+    const estimate = Math.round(samePage && font
+      ? Math.max(fcp, font.paintMs)
+      : Math.max(fcp + verdict.paint.delayMs, samePage && script ? script.transferMs + script.renderMs : 0))
     // Hydration can expand the measured page beyond the size limit for siblings.
     if (samePage || (ratio <= Math.min(MAX_TEXT_DOM_RATIO, threshold) && estimate < lcp.numericValue)) {
       const desktop = verdict.formFactor === 'desktop'
@@ -2719,19 +2770,24 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
 
     const rustFcpMs = out.lhr.audits['first-contentful-paint']?.numericValue
     let scriptPaint: PaintEstimate['script']
+    let fontPaintMs: number | undefined
     // Refine Lantern LCP using Chrome's observed LCP element
     if (options.gatherMode !== 'snapshot' && !crux?.lcpMs) {
       if (typeof rustFcpMs === 'number') {
         const refinedLcp = refineCdpLanternLcp({
           isDesktop,
           rustFcpMs,
+          rustTextLcpMs: out.stats.lcpCandidate === 'text' ? out.lhr.audits['largest-contentful-paint']?.numericValue : undefined,
           mainOrigin: finalOrigin,
           mainFrameId: inspectedDoc.frameId,
+          mainStartTs: crux?.fcpMs ? undefined : inspectedDoc.startTs,
           finishedReqs,
           metrics: metrics || {},
         })
         if (refinedLcp !== null) {
           scriptPaint = refinedLcp.script
+          if (refinedLcp.blockingFont)
+            fontPaintMs = refinedLcp.ms
           setMetricAudit(out.lhr, 'largest-contentful-paint', 'Largest Contentful Paint', 'Largest Contentful Paint marks the time at which the largest text or image is painted.', refinedLcp.ms, isDesktop ? 1200 : 2500, isDesktop ? 2400 : 4000)
           updateLcpBreakdown(out.lhr, refinedLcp)
         }
@@ -2837,14 +2893,19 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
         // A fast first paint can hide a slow text replacement. Use the measured
         // outcome even when Chrome cannot attribute the replacement to a script.
         const goodLcpMs = isDesktop ? 1200 : 2500
-        const lcp = out.lhr.audits['largest-contentful-paint']?.numericValue
+        // A simulated font transfer alone does not imply a late replacement on siblings.
+        const delayMs = textPaintDelay(metrics.lcp - metrics.fcp)
+        const lcp = fontPaintMs && rustFcpMs != null
+          ? rustFcpMs + delayMs
+          : out.lhr.audits['largest-contentful-paint']?.numericValue
         const pageOnly = crux?.fcpMs == null && crux?.lcpMs == null && lcp != null && lcp > goodLcpMs
           && (scriptPaint || (rustFcpMs != null && rustFcpMs <= goodLcpMs))
         paint = {
           kind: 'text',
-          delayMs: textPaintDelay(metrics.lcp - metrics.fcp),
+          delayMs,
           stylesheetUrls: manifest.stylesheetUrls,
           ...(pageOnly ? { pageUrl: url } : {}),
+          ...(fontPaintMs ? { font: { requestedUrl: url, paintMs: fontPaintMs } } : {}),
           ...(scriptPaint ? { script: { requestedUrl: url, ...scriptPaint } } : {}),
         }
       }
