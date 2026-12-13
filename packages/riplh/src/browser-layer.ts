@@ -1939,7 +1939,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
 
   try {
     const cachedUrls = await cachedUrlListPromise
-    let fetchPatterns: Array<{ urlPattern?: string, resourceType?: string, requestStage: 'Request' | 'Response' }> | undefined
+    let fetchPatterns: Array<{ urlPattern?: string, resourceType?: string, requestStage: 'Request' }> | undefined
     if (cache.getHttpResponse) {
       if (cachedUrls !== undefined) {
         const originPrefix = `${origin0}/`
@@ -1964,16 +1964,12 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       }
     }
 
-    // Chrome burns CPU enforcing the slowdown even while waiting for the first byte.
-    const pauseFailure = cpuRate > 1 && cdp.supportsDocumentResponsePause
-      ? Promise.withResolvers<never>()
-      : undefined
+    // Chrome spends CPU enforcing the slowdown even while waiting for HTML.
+    // Pause in our observer so the first inline script cannot race the rate change.
+    const deferThrottle = cpuRate > 1 && cdp.supportsDocumentResponsePause
+    const observer = deferThrottle ? `debugger;\n${OBSERVER_SCRIPT}` : OBSERVER_SCRIPT
     const throttle = () => cdp.send('Emulation.setCPUThrottlingRate', { rate: cpuRate }, sessionId, { signal })
-    let throttleApplied: Promise<unknown> | undefined
-    if (pauseFailure) {
-      fetchPatterns ??= []
-      fetchPatterns.push({ resourceType: 'Document', requestStage: 'Response' })
-    }
+    let resumed: Promise<unknown> | undefined
     const setupCalls: Array<Promise<any>> = [
       cdp.send('Page.enable', {}, sessionId, { signal }),
       cdp.send('Network.enable', {}, sessionId, { signal }),
@@ -1985,13 +1981,25 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
         ? { width: 1350, height: 940, deviceScaleFactor: 1, mobile: false }
         : { width: 412, height: 823, deviceScaleFactor: 1.75, mobile: true }, sessionId, { signal }),
       cdp.send('Emulation.setUserAgentOverride', { userAgent: isDesktop ? DESKTOP_UA : MOBILE_UA }, sessionId, { signal }),
-      cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: OBSERVER_SCRIPT }, sessionId, { signal }),
+      cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: observer }, sessionId, { signal }),
     ]
     if (fetchPatterns) {
       setupCalls.push(cdp.send('Fetch.enable', { patterns: fetchPatterns }, sessionId, { signal }))
     }
-    if (cpuRate > 1 && !pauseFailure)
+    if (deferThrottle) {
+      setupCalls.push(cdp.send('Debugger.enable', { maxScriptsCacheSize: 0 }, sessionId, { signal }))
+      cdp.on('Debugger.paused', () => {
+        if (resumed || sessionClosed || signal?.aborted)
+          return
+        // Disabling the debugger resumes execution. Wait for Chrome to confirm the rate first.
+        resumed = throttle().then(() => cdp.send('Debugger.disable', {}, sessionId, { signal }))
+        // A paused page cannot fire load. Wake the waiter and rethrow below.
+        resumed.catch(loadResolve)
+      }, sessionId)
+    }
+    else if (cpuRate > 1) {
       setupCalls.push(throttle())
+    }
     await Promise.all(setupCalls)
 
     cdp.on('Target.attachedToTarget', (ev) => {
@@ -2003,20 +2011,6 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       cdp.on('Fetch.requestPaused', async (ev) => {
         if (sessionClosed || signal?.aborted)
           return
-        if (pauseFailure && ev.resourceType === 'Document') {
-          const redirect = [301, 302, 303, 307, 308].includes(ev.responseStatusCode)
-            && ev.responseHeaders?.some((header: { name: string }) => header.name.toLowerCase() === 'location')
-          const resume = () => cdp.send('Fetch.continueRequest', { requestId: ev.requestId }, sessionId, { signal })
-          if (!throttleApplied && ev.responseStatusCode && !redirect) {
-            // Send in order. Chrome may only acknowledge the rate once the response resumes.
-            throttleApplied = Promise.all([throttle(), resume()])
-            throttleApplied.catch(pauseFailure.reject)
-          }
-          else {
-            resume().catch(pauseFailure.reject)
-          }
-          return
-        }
         const reqUrl = String(ev.request?.url ?? '')
         if (ev.request?.method === 'GET' && cache.getHttpResponse) {
           const cached = await cache.getHttpResponse(reqUrl)
@@ -2192,15 +2186,9 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
     }, sessionId)
 
     const navStart = Date.now()
-    const navigate = cdp.send('Page.navigate', { url }, sessionId, { timeoutMs: navTimeoutMs, signal })
-    const navigation = await (pauseFailure ? Promise.race([navigate, pauseFailure.promise]) : navigate)
+    const navigation = await cdp.send('Page.navigate', { url }, sessionId, { timeoutMs: navTimeoutMs, signal })
     if (navigation?.errorText)
       throw new Error(`Navigation failed for ${url} (${navigation.errorText})`)
-    if (pauseFailure) {
-      if (!throttleApplied)
-        throw new Error(`Cannot apply CPU throttling without a document response for ${url}`)
-      await throttleApplied
-    }
 
     await new Promise<void>((resolve, reject) => {
       let settled = false
@@ -2253,6 +2241,10 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       }, 50)
       void loadDone.then(done)
     })
+    // A pause during stopLoading is too late to validate the measurement.
+    const resumeAtLoad = resumed
+    if (resumeAtLoad)
+      await resumeAtLoad
 
     const documentPending = () => !loadFired && mainDoc && inflightIds.has(mainDoc.requestId)
     const documentTimeout = () => new Error(`Navigation failed for ${url} (document timed out)`)
@@ -2274,6 +2266,8 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       return doc
     }
     const initialDoc = requireDocument(mainDoc)
+    if (deferThrottle && !resumeAtLoad)
+      throw new Error(`Cannot confirm CPU throttling before page scripts for ${url}`)
 
     // Cold Auto and forced browser audits have no static profile. Read the
     // response during the quiet period and reuse it for the bundle verdict.

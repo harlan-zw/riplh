@@ -1189,70 +1189,58 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     }
   })
 
-  it('starts mobile CPU throttling at the final document response before releasing the first script', async () => {
+  it('waits for mobile CPU throttling before letting the first script run', async () => {
     const mock = createMockCdpTransport({ [page1]: { html: html1 } })
-    const applied = Promise.withResolvers<void>()
-    const rates: number[][] = []
+    const events: string[] = []
     const transport: CdpSessionTransport = {
       ...mock.transport,
       supportsDocumentResponsePause: true,
       async send(method, params, sessionId, options) {
         if (method === 'Page.navigate' && sessionId) {
-          rates.push([...mock.cpuRates])
-          for (const [requestId, status] of [['redirect', 302], ['page', 200], ['iframe', 200]] as const) {
-            mock.emit(sessionId, 'Fetch.requestPaused', {
-              resourceType: 'Document',
-              requestId,
-              request: { method: 'GET', url: page1 },
-              responseStatusCode: status,
-              responseHeaders: status === 302 ? [{ name: 'Location', value: page2 }] : [],
-            })
-          }
+          events.push('navigate')
+          mock.emit(sessionId, 'Debugger.paused', {})
         }
-        if (method === 'Fetch.continueRequest') {
-          rates.push([...mock.cpuRates])
-          if (params?.requestId === 'page')
-            applied.resolve()
+        if (method === 'Emulation.setCPUThrottlingRate' && params?.rate === 4) {
+          await new Promise(resolve => setTimeout(resolve, 1))
+          events.push('throttled')
         }
-        const result = await mock.transport.send(method, params, sessionId, options)
-        if (method === 'Emulation.setCPUThrottlingRate' && params?.rate === 4 && rates.length)
-          await applied.promise
-        return result
+        if (method === 'Debugger.disable')
+          events.push('resume')
+        return mock.transport.send(method, params, sessionId, options)
       },
     }
     const browser = createBrowserLayer(transport, { cpuThrottleRate: 4, quietMs: 0 })
     const auditor = createAuditor({ fetch: mockFetch, browser, layer: 'browser' })
     try {
-      const result = await auditor.auditUrl(page1)
-      expect(mock.fetchEnableCalls[0]?.patterns).toContainEqual({ resourceType: 'Document', requestStage: 'Response' })
-      expect(mock.continuedToNetwork).toEqual(['redirect', 'page', 'iframe'])
-      expect(rates).toEqual([[], [], [4], [4]])
+      await auditor.auditUrl(page1)
+      expect(events).toEqual(['navigate', 'throttled', 'resume'])
       expect(mock.cpuRates).toEqual([4, 1])
-      expect(result.browserProvenance?.cdpCacheMisses).toBe(0)
+      expect(mock.fetchEnableCalls).toHaveLength(0)
     }
     finally {
       await auditor.close()
     }
   })
 
-  it.each(['missing response', 'throttle failure', 'resume failure'])('rejects an unthrottled mobile audit after a %s', async (failure) => {
-    const mock = createMockCdpTransport({ [page1]: { html: html1 } })
+  it.each(['missing pause', 'late pause', 'throttle failure', 'resume failure'])('rejects an unthrottled mobile audit after a %s', async (failure) => {
+    const mock = createMockCdpTransport({ [page1]: { html: html1, stalled: failure === 'missing pause' ? undefined : 'image' } })
     const transport: CdpSessionTransport = {
       ...mock.transport,
       supportsDocumentResponsePause: true,
       async send(method, params, sessionId, options) {
-        if (method === 'Page.navigate' && sessionId && failure !== 'missing response')
-          mock.emit(sessionId, 'Fetch.requestPaused', { requestId: 'page', resourceType: 'Document', responseStatusCode: 200 })
+        const pauseAt = failure === 'late pause' ? 'Page.stopLoading' : 'Page.navigate'
+        if (method === pauseAt && sessionId && failure !== 'missing pause')
+          mock.emit(sessionId, 'Debugger.paused', {})
         if (method === 'Emulation.setCPUThrottlingRate' && failure === 'throttle failure')
           throw new Error(failure)
-        if (method === 'Fetch.continueRequest' && failure === 'resume failure')
+        if (method === 'Debugger.disable' && failure === 'resume failure')
           throw new Error(failure)
         return mock.transport.send(method, params, sessionId, options)
       },
     }
-    const auditor = createAuditor({ fetch: mockFetch, browser: createBrowserLayer(transport, { quietMs: 0 }), layer: 'browser' })
+    const auditor = createAuditor({ fetch: mockFetch, browser: createBrowserLayer(transport, { quietMs: 0, timeoutMs: 20 }), layer: 'browser' })
     try {
-      await expect(auditor.auditUrl(page1)).rejects.toThrow(failure === 'missing response' ? /document response/i : failure)
+      await expect(auditor.auditUrl(page1)).rejects.toThrow(failure.endsWith('pause') ? /before page scripts/i : failure)
     }
     finally {
       await auditor.close()
