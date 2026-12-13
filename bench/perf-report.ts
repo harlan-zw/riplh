@@ -1,7 +1,9 @@
-// Renders the directional Performance section matching mdream's noise-gated rubric:
-//  - time:  |delta| > max(5%, 2x combined relative margin of error). CPU time is the gated authority.
-//  - alloc: |delta| > max(2%, 64 KiB). Peak WASM linear memory is deterministic byte-for-byte.
-// Wall time is marked `informational` and never drives the verdict.
+// Renders the directional Performance section aligned with mdream/unhead:
+//  - time:  |Δ| > max(5%, 2× combined relative margin of error). CPU time is the gated authority.
+//  - alloc: |Δ| > max(2%, 64 KiB). Peak WASM linear memory is deterministic byte-for-byte.
+//  - count: |Δ| > max(2%, 8).
+// Wall time is `informational`: shown in details for reference, never drives the verdict.
+// A metric flagged informational on either side cannot drive the verdict.
 
 export interface PerfBench {
   id: string
@@ -13,6 +15,7 @@ export interface PerfBench {
   comparisonRme?: number
   comparisonRatio?: number
   informational?: boolean
+  outputChanged?: boolean
 }
 
 export interface PerfRun {
@@ -30,6 +33,7 @@ interface Row {
   base?: PerfBench
   status: Status
   deltaPct: number
+  informational: boolean
 }
 
 export function fmtBytes(bytes: number): string {
@@ -45,7 +49,7 @@ function fmtValue(b: PerfBench): string {
   if (b.kind === 'count')
     return `${b.value} calls`
   if (b.kind === 'ratio')
-    return `${b.value.toFixed(2)}x`
+    return `${b.value.toFixed(2)}×`
   return fmtBytes(b.value)
 }
 
@@ -54,8 +58,9 @@ function fmtPct(pct: number): string {
 }
 
 export function classifyBench(pr: PerfBench, base?: PerfBench): Row {
+  const informational = pr.informational === true || base?.informational === true
   if (!base)
-    return { bench: pr, base, status: 'new', deltaPct: 0 }
+    return { bench: pr, base, status: 'new', deltaPct: 0, informational }
   const delta = pr.value - base.value
   const deltaPct = base.value !== 0 ? (delta / Math.abs(base.value)) * 100 : 0
   let significant: boolean
@@ -77,8 +82,8 @@ export function classifyBench(pr: PerfBench, base?: PerfBench): Row {
     significant = Math.abs(delta) > ALLOC_FLOOR_BYTES && (base.value === 0 || Math.abs(deltaPct) > ALLOC_FLOOR_PCT)
   }
   if (!significant)
-    return { bench: pr, base, status: 'same', deltaPct }
-  return { bench: pr, base, status: delta > 0 ? 'slower' : 'faster', deltaPct }
+    return { bench: pr, base, status: 'same', deltaPct, informational }
+  return { bench: pr, base, status: delta > 0 ? 'slower' : 'faster', deltaPct, informational }
 }
 
 function deltaCell(row: Row): string {
@@ -86,8 +91,10 @@ function deltaCell(row: Row): string {
     return '🆕 new'
   if (row.bench.kind === 'ratio')
     return `ℹ️ ${fmtPct(row.deltaPct)}`
-  if (row.bench.informational)
-    return row.status === 'same' ? `${fmtPct(row.deltaPct)} (within noise)` : `ℹ️ ${fmtPct(row.deltaPct)}`
+  if (row.informational) {
+    const delta = row.status === 'same' ? `${fmtPct(row.deltaPct)} (within noise)` : `ℹ️ ${fmtPct(row.deltaPct)}`
+    return row.bench.informational ? delta : `${delta} (base informational)`
+  }
   if (row.status === 'same')
     return `${fmtPct(row.deltaPct)} (within noise)`
   const emoji = row.status === 'slower' ? '🔴' : '🟢'
@@ -101,24 +108,46 @@ function deltaCell(row: Row): string {
 
 export function renderPerfReport(base: PerfRun | null, pr: PerfRun): string {
   const rows = pr.benches.map(b => classifyBench(b, base?.benches?.find(x => x.id === b.id)))
-  const changed = rows.filter(r => !r.bench.informational && (r.status === 'slower' || r.status === 'faster'))
+  const changed = rows.filter(r => !r.informational && (r.status === 'slower' || r.status === 'faster'))
   const slower = changed.filter(r => r.status === 'slower')
+  const inconclusive = rows.filter(r => r.informational && !r.bench.informational && (r.status === 'slower' || r.status === 'faster'))
 
   const out: string[] = ['### ⚡ Performance _(directional)_', '']
-  if (slower.length)
+  if (rows.some(row => row.bench.outputChanged || row.base?.outputChanged))
+    out.push('Measurements marked "output changed" compare different output or metadata between base and PR.', '')
+
+  if (!base)
+    out.push('ℹ️ **Baseline run** _(no base commit measurements available)_')
+  else if (slower.length)
     out.push(`⚠️ **${slower.length} slower** · past the per-metric noise gate`)
   else if (changed.length)
-    out.push(`✅ **${changed.length} faster** · no regressions`)
-  else if (!base)
-    out.push('ℹ️ Baseline run (no base commit measurements available).')
+    out.push(`🟢 **${changed.length} faster**`)
+  else if (inconclusive.length)
+    out.push('✅ **No gated significant change** _(inconclusive comparisons are excluded)_')
   else
-    out.push('✅ No significant performance or memory changes.')
+    out.push('✅ **No significant change** _(within CI noise)_')
 
-  out.push('', '| Benchmark | Base | PR | Delta |', '| --- | ---: | ---: | ---: |')
-  for (const row of rows) {
-    const baseStr = row.base ? fmtValue(row.base) : 'n/a'
-    const prStr = fmtValue(row.bench)
-    out.push(`| ${row.bench.name} | ${baseStr} | ${prStr} | ${deltaCell(row)} |`)
+  if (inconclusive.length)
+    out.push(`ℹ️ **${inconclusive.length} inconclusive** · past the gate, but the base measurement is informational`)
+
+  if (changed.length > 0) {
+    out.push('', '| Benchmark | base → PR | Δ |', '|---|---|---|')
+    for (const row of changed) {
+      const label = `${row.bench.name}${row.bench.outputChanged || row.base?.outputChanged ? ' (output changed)' : ''}`
+      out.push(`| **${label}** | ${fmtValue(row.base!)} → ${fmtValue(row.bench)} | ${deltaCell(row)} |`)
+    }
   }
+
+  out.push('', `<details><summary>All benchmarks (${rows.length})</summary>`, '')
+  out.push('| Benchmark | Base | PR | Δ | RME |', '|---|---|---|---|---|')
+  for (const row of rows) {
+    const label = `${row.bench.name}${row.bench.outputChanged || row.base?.outputChanged ? ' (output changed)' : ''}`
+    const rme = row.bench.comparisonRme != null
+      ? `±${row.bench.comparisonRme.toFixed(1)}% paired`
+      : row.bench.rme != null ? `±${row.bench.rme.toFixed(1)}%` : '—'
+    out.push(`| ${label} | ${row.base ? fmtValue(row.base) : '—'} | ${fmtValue(row.bench)} | ${deltaCell(row)} | ${rme} |`)
+  }
+  out.push('', '</details>')
+
   return out.join('\n')
 }
