@@ -2156,6 +2156,131 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     await auditor.close()
   })
 
+  describe('adaptive browser budget', () => {
+    const urls = Array.from({ length: 10 }, (_, i) => `${origin}/route-${i}`)
+    const pages = Object.fromEntries(urls.map(url => [url, { html: makeDoc(url, [`${url}.js`]) }]))
+
+    function setup(scores: number[], limit?: 'adapter' | 'auditor') {
+      const mock = createMockCdpTransport(pages)
+      const browser = createBrowserLayer(mock.transport, {
+        quietMs: 0,
+        maxBrowserRunsPerOrigin: limit === 'adapter' ? 4 : undefined,
+      })
+      const run = browser.run
+      browser.run = async (ctx) => {
+        const out = await run(ctx)
+        out.lhr.categories.performance!.score = scores[urls.indexOf(ctx.url)] ?? 1
+        return out
+      }
+      const auditor = createAuditor({
+        browser,
+        maxBrowserRunsPerOrigin: limit === 'auditor' ? 4 : undefined,
+        fetch: async input => pages[String(input)]
+          ? new Response(pages[String(input)]!.html, { headers: { 'content-type': 'text/html' } })
+          : mockFetch(input),
+      })
+      return { auditor, mock, browser }
+    }
+
+    it.each([
+      { name: 'stable', scores: [1, 0.95, 0.98, 1], visits: 4 },
+      { name: 'one outlier', scores: [0.75], visits: 5 },
+      { name: 'persistent spread', scores: [1, 0.5, 1, 0.5, 1, 0.5, 1, 0.5], visits: 8 },
+    ])('stops after $visits visits for $name', async ({ scores, visits }) => {
+      const { auditor, mock } = setup(scores)
+      try {
+        for (const [i, url] of urls.entries()) {
+          const result = await auditor.auditUrl(url)
+          if (i < visits)
+            expect(result.layer).toBe('browser')
+          else
+            expect(result.browserProvenance?.budgetFallback).toBe(true)
+        }
+        expect(mock.navigations).toEqual(urls.slice(0, visits))
+      }
+      finally {
+        await auditor.close()
+      }
+    })
+
+    it.each(['adapter', 'auditor', 'call', 'field', 'snapshot', 'duplicate'] as const)('keeps four visits for %s', async (source) => {
+      const { auditor, mock, browser } = setup([1, 0.5, 1, 0.5], source === 'adapter' || source === 'auditor' ? source : undefined)
+      if (source === 'duplicate') {
+        const run = browser.run
+        browser.run = async (ctx) => {
+          const out = await run(ctx)
+          out.lhr.finalUrl = `${origin}/shared#${urls.indexOf(ctx.url)}`
+          return out
+        }
+      }
+      try {
+        for (const url of urls.slice(0, 5)) {
+          await auditor.auditUrl(url, {
+            maxBrowserRunsPerOrigin: source === 'call' ? 4 : undefined,
+            crux: source === 'field' ? { lcpMs: 3000 } : undefined,
+            options: source === 'snapshot' ? { gatherMode: 'snapshot' } : undefined,
+          })
+        }
+        expect(mock.navigations).toEqual(urls.slice(0, 4))
+      }
+      finally {
+        await auditor.close()
+      }
+    })
+
+    it('retries a failed extra visit and still reuses matching pages', async () => {
+      const { auditor, browser, mock } = setup([0.75])
+      const run = browser.run
+      try {
+        for (const url of urls.slice(0, 4))
+          await auditor.auditUrl(url)
+        const repeat = await auditor.auditUrl(urls[0]!)
+        expect(repeat.layer).toBe('hybrid-deduped')
+        expect(repeat.browserProvenance?.budgetFallback).toBeFalsy()
+        browser.run = async () => {
+          throw new Error('navigation failed')
+        }
+        await expect(auditor.auditUrl(urls[4]!)).rejects.toThrow('navigation failed')
+        browser.run = run
+        expect((await auditor.auditUrl(urls[4]!)).layer).toBe('browser')
+        expect((await auditor.auditUrl(urls[5]!)).browserProvenance?.budgetFallback).toBe(true)
+        expect(mock.navigations).toEqual(urls.slice(0, 5))
+      }
+      finally {
+        await auditor.close()
+      }
+    })
+
+    it('rechecks variance after pending visits and admits only one extra visit at a time', async () => {
+      const { auditor, browser, mock } = setup([0.75])
+      const run = browser.run
+      const started = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      browser.run = async (ctx) => {
+        if (ctx.url === urls[3]) {
+          started.resolve()
+          await release.promise
+        }
+        return run(ctx)
+      }
+      try {
+        for (const url of urls.slice(0, 3))
+          await auditor.auditUrl(url)
+        const fourth = auditor.auditUrl(urls[3]!)
+        await started.promise
+        const pending = urls.slice(4).map(url => auditor.auditUrl(url))
+        release.resolve()
+        const results = await Promise.all([fourth, ...pending])
+        expect(mock.navigations).toHaveLength(5)
+        expect(results.filter(r => r.browserProvenance?.budgetFallback)).toHaveLength(5)
+      }
+      finally {
+        release.resolve()
+        await auditor.close()
+      }
+    })
+  })
+
   it('enforces maxBrowserRunsPerOrigin with nearest-verdict fallback while allowing emptySpaShell and explicit layer: browser bypasses', async () => {
     const origin = 'https://budget-cap.test'
     const pagesDef = [

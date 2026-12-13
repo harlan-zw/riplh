@@ -33,7 +33,6 @@ const MAX_TEXT_DOM_RATIO = 2
 const DEFAULT_TIMEOUT_MS = 15_000
 const DEFAULT_DOM_RATIO_THRESHOLD = 5.0
 const DEFAULT_SCRIPT_DIFF_THRESHOLD = 0.35
-const DEFAULT_MAX_BROWSER_RUNS_PER_ORIGIN = 4
 const DEFAULT_MAX_CACHED_BODY_BYTES = 512 * 1024
 const MAX_SCRIPT_BODY_BYTES = 1_048_576
 
@@ -2844,7 +2843,6 @@ export function createBrowserLayer(
   const pendingDisposals = new Set<Promise<void>>()
   const domRatioThreshold = browserOptions.domRatioThreshold ?? DEFAULT_DOM_RATIO_THRESHOLD
   const scriptDiffThreshold = browserOptions.scriptDiffThreshold ?? DEFAULT_SCRIPT_DIFF_THRESHOLD
-  const maxBrowserRunsPerOrigin = browserOptions.maxBrowserRunsPerOrigin ?? DEFAULT_MAX_BROWSER_RUNS_PER_ORIGIN
   const maxCachedBodyBytes = browserOptions.maxCachedBodyBytes ?? DEFAULT_MAX_CACHED_BODY_BYTES
 
   function getConnection(): Promise<ConnectedBrowser> {
@@ -2856,7 +2854,7 @@ export function createBrowserLayer(
   return {
     domRatioThreshold,
     scriptDiffThreshold,
-    maxBrowserRunsPerOrigin,
+    maxBrowserRunsPerOrigin: browserOptions.maxBrowserRunsPerOrigin,
     maxCachedBodyBytes,
     fingerprint: (url, html, manifest, profile) => profile
       ? fingerprintFromProfile(new URL(url).origin, profile)

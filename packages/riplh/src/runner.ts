@@ -33,8 +33,42 @@ const MAX_IMAGE_PROBE_BYTES = 8_192
 const MAX_ORIGIN_VERDICTS = 24
 const DEFAULT_DOM_RATIO_THRESHOLD = 5.0
 const DEFAULT_SCRIPT_DIFF_THRESHOLD = 0.35
-const DEFAULT_MAX_BROWSER_RUNS_PER_ORIGIN = 4
+const BASE_BROWSER_RUNS = 4
+const MAX_ADAPTIVE_BROWSER_RUNS = 8
+const SCORE_ERROR_POINTS = 5
 const textDecoder = new TextDecoder('utf-8', { fatal: false })
+
+interface OriginBudget {
+  runs: number
+  limit: number
+  scores?: Map<string, number>
+}
+
+function recordBrowserScore(budget: OriginBudget, url: string, score: number): void {
+  if (budget.limit >= MAX_ADAPTIVE_BROWSER_RUNS || budget.runs > budget.limit)
+    return
+  // A single navigation can populate multiple cache keys. Count its final
+  // page once, and wait for every reserved visit before extending the limit.
+  const scores = budget.scores ??= new Map<string, number>()
+  scores.set(url.split('#', 1)[0]!, Math.round(score * 100))
+  const n = scores.size
+  if (n < budget.limit)
+    return
+
+  // Use the standard error of the mean as a stopping heuristic. As the
+  // sample grows, one unusual page has less influence on the next decision.
+  let sum = 0
+  let squares = 0
+  for (const points of scores.values()) {
+    sum += points
+    squares += points * points
+  }
+  const variance = (squares - sum * sum / n) / (n - 1)
+  if (variance / n > SCORE_ERROR_POINTS ** 2)
+    budget.limit++
+  if (budget.limit === n || budget.limit === MAX_ADAPTIVE_BROWSER_RUNS)
+    budget.scores = undefined
+}
 
 function estimateTransferBytes(
   contentLengthHeader: string | null | undefined,
@@ -362,7 +396,7 @@ export function createEngineApi(bindings: EngineBindings & {
     const pendingVerdicts = new Map<string, Array<{ elementCount?: number, promise: Promise<BundleBrowserVerdict | undefined> }>>()
     const pendingOriginRuns = new Map<string, Array<{ profile?: BundleScriptProfile, elementCount?: number, promise: Promise<BundleBrowserVerdict | undefined> }>>()
     const localOriginVerdicts = new Map<string, BundleBrowserVerdict[]>()
-    const originBrowserRuns = new Map<string, number>()
+    const originBudgets = new Map<string, OriginBudget>()
 
     async function close(): Promise<void> {
       await config.browser?.close()
@@ -382,15 +416,20 @@ export function createEngineApi(bindings: EngineBindings & {
     }
 
     function incrementOriginBrowserRuns(originKey: string): void {
-      originBrowserRuns.set(originKey, (originBrowserRuns.get(originKey) ?? 0) + 1)
+      const budget = originBudgets.get(originKey)
+      if (budget)
+        budget.runs++
+      else
+        originBudgets.set(originKey, { runs: 1, limit: BASE_BROWSER_RUNS })
     }
 
     function decrementOriginBrowserRuns(originKey: string): void {
-      const next = (originBrowserRuns.get(originKey) ?? 1) - 1
-      if (next <= 0)
-        originBrowserRuns.delete(originKey)
-      else
-        originBrowserRuns.set(originKey, next)
+      const budget = originBudgets.get(originKey)
+      if (!budget)
+        return
+      budget.runs--
+      if (budget.runs === 0)
+        originBudgets.delete(originKey)
     }
 
     function hasSimilarDom(verdict: BundleBrowserVerdict, elementCount: number): boolean {
@@ -909,10 +948,13 @@ export function createEngineApi(bindings: EngineBindings & {
         ?? config.scriptDiffThreshold
         ?? config.browser?.scriptDiffThreshold
         ?? DEFAULT_SCRIPT_DIFF_THRESHOLD
-      const effectiveMaxBrowserRunsPerOrigin = overrides.maxBrowserRunsPerOrigin
+      const browserLimit = overrides.maxBrowserRunsPerOrigin
         ?? config.maxBrowserRunsPerOrigin
         ?? config.browser?.maxBrowserRunsPerOrigin
-        ?? DEFAULT_MAX_BROWSER_RUNS_PER_ORIGIN
+      const canRunBrowser = (key: string) => {
+        const budget = originBudgets.get(key)
+        return (budget?.runs ?? 0) < (browserLimit ?? budget?.limit ?? BASE_BROWSER_RUNS)
+      }
 
       const resolveSiteFile = async (reqOrigin: string, path: string): Promise<FetchedResource> => {
         if (path === '/robots.txt' && overrides.robotsTxt !== undefined) {
@@ -936,7 +978,7 @@ export function createEngineApi(bindings: EngineBindings & {
         resolvedCrux?: CruxFieldData | null,
         staticJsFingerprint?: string,
         staticProfile?: BundleScriptProfile,
-      ): Promise<FullAuditOutput> {
+      ) {
         if (signal?.aborted)
           throw createAbortError(signal)
         const browser = config.browser
@@ -964,7 +1006,7 @@ export function createEngineApi(bindings: EngineBindings & {
           onDocument: overrides.onDocument,
         })
         out.lhr.timing.total = Math.round((performance.now() - t0) * 100) / 100
-        return out
+        return { out, crux: cruxVal }
       }
 
       async function runLayer2Counted(
@@ -976,7 +1018,7 @@ export function createEngineApi(bindings: EngineBindings & {
         if (originKey)
           incrementOriginBrowserRuns(originKey)
         try {
-          const out = await runLayer2(resolvedCrux, staticJsFingerprint, staticProfile)
+          const { out } = await runLayer2(resolvedCrux, staticJsFingerprint, staticProfile)
           if (out.lhr?.finalUrl) {
             try {
               const finalOriginKey = `${formFactor}:${new URL(out.lhr.finalUrl).origin}`
@@ -1026,7 +1068,7 @@ export function createEngineApi(bindings: EngineBindings & {
 
         let resolvedVerdict: BundleBrowserVerdict | undefined
         try {
-          const out = await runLayer2(resolvedCrux, staticJsFingerprint, staticProfile)
+          const { out, crux } = await runLayer2(resolvedCrux, staticJsFingerprint, staticProfile)
           if (verdictKey)
             resolvedVerdict = await cache.getBundleVerdict?.(verdictKey)
           if (!resolvedVerdict && out.browserProvenance?.jsFingerprint) {
@@ -1049,6 +1091,11 @@ export function createEngineApi(bindings: EngineBindings & {
               recordLocalOriginVerdict(finalOriginKey, resolvedVerdict)
             if (originKey && originKey !== finalOriginKey)
               recordLocalOriginVerdict(originKey, resolvedVerdict)
+          }
+          if (finalOriginKey && browserLimit === undefined && !crux && mergedOptions.gatherMode !== 'snapshot') {
+            const score = out.lhr.categories?.performance?.score
+            if (score != null && Number.isFinite(score))
+              recordBrowserScore(originBudgets.get(finalOriginKey)!, out.lhr.finalUrl || url, score)
           }
           return out
         }
@@ -1083,7 +1130,7 @@ export function createEngineApi(bindings: EngineBindings & {
       }
 
       if (effectiveLayer === 'browser')
-        return runLayer2()
+        return (await runLayer2()).out
 
       // Cold-origin fast path: when an origin has 0 cached verdicts and no in-flight Layer 2 run,
       // skip the wasted Layer 1 HTML GET and claim pendingOriginRuns synchronously before awaiting.
@@ -1098,7 +1145,7 @@ export function createEngineApi(bindings: EngineBindings & {
           if (
             existingPool.length === 0
             && !pendingOriginRuns.has(requestedOriginKey)
-            && (originBrowserRuns.get(requestedOriginKey) ?? 0) < effectiveMaxBrowserRunsPerOrigin
+            && canRunBrowser(requestedOriginKey)
           ) {
             return runLayer2Tracked(undefined, requestedOriginKey, undefined, undefined, undefined)
           }
@@ -1228,9 +1275,8 @@ export function createEngineApi(bindings: EngineBindings & {
           // so concurrent pages coalesce onto the first page's Layer 2 run.
           pendingVerdictPromise = findPendingVerdict(verdictKey, originKey, profile, undefined, effectiveScriptDiffThreshold)
           if (!pendingVerdictPromise) {
-            if ((originBrowserRuns.get(originKey) ?? 0) >= effectiveMaxBrowserRunsPerOrigin) {
-              // Origin browser budget reached: stay on Layer 1 and await any in-flight origin run
-              // in parallel so post-L1 can apply the nearest cached verdict without launching Chrome.
+            if (!canRunBrowser(originKey)) {
+              // The pending measurement may change the budget before Layer 1 finishes.
               pendingVerdictPromise = findBestPendingOriginRun(originKey, profile)
             }
             else {
@@ -1352,7 +1398,7 @@ export function createEngineApi(bindings: EngineBindings & {
       )
 
       if (config.browser && effectiveLayer === 'escalate' && needsEscalation)
-        return runLayer2(cruxResolved ?? null)
+        return (await runLayer2(cruxResolved ?? null)).out
 
       if (config.browser && effectiveLayer === 'auto') {
         const prof = profile ?? config.browser.extractProfile?.(finalUrl, html, manifest)
@@ -1453,59 +1499,36 @@ export function createEngineApi(bindings: EngineBindings & {
         if (verdict)
           return applyMatchedVerdict(verdict, false)
 
-        // Post-L1 concurrency coalescing: before launching a duplicate Layer 2 run for a page
-        // whose newly measured elementCount missed the anchor verdict, coalesce onto any matching
-        // in-flight Layer 2 run with compatible DOM size.
+        // Prefer a compatible in-flight page. At the limit, another result
+        // can also extend the budget or release a failed reservation.
         for (;;) {
-          const postL1Pending = findPendingVerdict(vKey, oKey, prof, out.stats.elementCount, effectiveScriptDiffThreshold)
-          if (!postL1Pending)
+          const match = findPendingVerdict(vKey, oKey, prof, out.stats.elementCount, effectiveScriptDiffThreshold)
+          const pending = match ?? (!canRunBrowser(oKey) ? findBestPendingOriginRun(oKey, prof, out.stats.elementCount) : undefined)
+          if (!pending)
             break
-          const awaitedPostL1 = await raceSignal(postL1Pending.catch(() => undefined), signal)
+          const awaited = await raceSignal(pending, signal)
           verdict = await findMatch()
-            ?? matchAwaitedVerdict(awaitedPostL1)
+            ?? matchAwaitedVerdict(awaited)
           if (verdict)
             return applyMatchedVerdict(verdict, false)
+          if (!match && browserLimit !== undefined && (await getOriginPool(oKey)).length > 0)
+            break
         }
 
-        // Per-origin Layer 2 browser budget: once exhausted, await any in-flight origin run
-        // and fall back to the nearest cached verdict in the origin pool without launching Chrome.
-        if ((originBrowserRuns.get(oKey) ?? 0) >= effectiveMaxBrowserRunsPerOrigin) {
-          const bestPending = findBestPendingOriginRun(oKey, prof, out.stats.elementCount)
-          if (bestPending)
-            await raceSignal(bestPending.catch(() => undefined), signal)
-          verdict = await findMatch()
-          if (verdict)
-            return applyMatchedVerdict(verdict, false)
-
-          let pool = await getOriginPool(oKey)
-          if (pool.length === 0) {
-            const remaining = pendingOriginRuns.get(oKey)
-            if (remaining && remaining.length > 0) {
-              await raceSignal(Promise.allSettled(remaining.map(r => r.promise)), signal)
-              pool = await getOriginPool(oKey)
-            }
-          }
-          if (pool.length > 0) {
-            const fallback = prof && config.browser.matchVerdict
-              ? (config.browser.matchVerdict(prof, pool, {
-                  elementCount: out.stats.elementCount,
-                  domRatioThreshold: config.browser.domRatioThreshold,
-                  scriptDiffThreshold: effectiveScriptDiffThreshold,
-                  allowBudgetFallback: true,
-                }) ?? pool[0]!)
-              : pool[0]!
-            return applyMatchedVerdict(fallback, true)
-          }
-          if ((originBrowserRuns.get(oKey) ?? 0) >= effectiveMaxBrowserRunsPerOrigin) {
-            out.layer = 'static'
-            out.browserProvenance = { layer: 'static' }
-            out.lhr.timing.total = Math.round((performance.now() - t0) * 100) / 100
-            overrides.onDocument?.(html, finalUrl)
-            return out
-          }
+        const pool = canRunBrowser(oKey) ? undefined : await getOriginPool(oKey)
+        if (canRunBrowser(oKey))
+          return runLayer2Tracked(vKey, oKey, cruxResolved ?? null, fp, prof, out.stats.elementCount)
+        if (pool?.length) {
+          const fallback = prof && config.browser.matchVerdict
+            ? (config.browser.matchVerdict(prof, pool, {
+                elementCount: out.stats.elementCount,
+                domRatioThreshold: config.browser.domRatioThreshold,
+                scriptDiffThreshold: effectiveScriptDiffThreshold,
+                allowBudgetFallback: true,
+              }) ?? pool[0]!)
+            : pool[0]!
+          return applyMatchedVerdict(fallback, true)
         }
-
-        return runLayer2Tracked(vKey, oKey, cruxResolved ?? null, fp, prof, out.stats.elementCount)
       }
 
       out.layer = 'static'

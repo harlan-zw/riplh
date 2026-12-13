@@ -152,7 +152,15 @@ finally {
 For similar text pages, Auto can estimate Largest Contentful Paint (LCP) from each page's own first paint.
 It uses the delay Chrome observed on the earlier page only if the new page adds no stylesheets.
 If a slow LCP switches between text and an image, Auto can check the new page in Chrome.
-This check counts toward `maxBrowserRunsPerOrigin` (default `4`).
+This check counts toward the browser budget.
+
+Auto starts with four Chrome visits per origin and device type.
+It reuses matching results before spending a visit.
+When performance scores vary widely, Auto allows one more visit at a time, up to eight.
+It stops extending the budget when the standard error of the mean falls to five score points or less.
+Each visit must supply a score from a distinct page without CrUX data.
+Set `maxBrowserRunsPerOrigin: 4` for a fixed limit or `Infinity` to remove it.
+Empty app shells and explicit `browser` audits can still exceed the limit.
 
 ### Headless site scan
 

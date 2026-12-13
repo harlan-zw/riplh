@@ -455,6 +455,7 @@ export interface BrowserGapRunContext {
 export interface BrowserLayerAdapter {
   readonly domRatioThreshold?: number
   readonly scriptDiffThreshold?: number
+  /** Fixed Auto limit. Leave undefined for the adaptive budget. */
   readonly maxBrowserRunsPerOrigin?: number
   readonly maxCachedBodyBytes?: number
   fingerprint: (url: string, html: string, manifest: SubresourceManifest, profile?: BundleScriptProfile) => string
@@ -494,7 +495,7 @@ export interface BrowserAuditOptions {
   domRatioThreshold?: number
   /** Max continuous bundle diff score in [0, 1] for reusing a cached origin verdict (default: 0.35; lower = stricter). */
   scriptDiffThreshold?: number
-  /** Max Layer 2 browser runs per origin in `auto` mode before falling back to the nearest cached verdict (default: 4; `Infinity` disables the cap). */
+  /** Fixed Auto limit per origin and device. By default, score variation can extend four visits to eight. Use `Infinity` to disable the cap. */
   maxBrowserRunsPerOrigin?: number
   /** Max single response body size cached for CDP Fetch fulfillment in bytes (default: 524288). */
   maxCachedBodyBytes?: number
@@ -537,7 +538,7 @@ export interface AuditUrlOptions {
   layer?: AuditLayer
   /** Max continuous bundle diff score in [0, 1] for reusing a cached origin verdict (default: 0.35; lower = stricter). */
   scriptDiffThreshold?: number
-  /** Max Layer 2 browser runs per origin in `auto` mode before falling back to the nearest cached verdict (default: 4; `Infinity` disables the cap). */
+  /** Fixed Auto limit per origin and device. By default, score variation can extend four visits to eight. Use `Infinity` to disable the cap. */
   maxBrowserRunsPerOrigin?: number
   /** Optional AbortSignal to cancel in-flight fetches and Layer 2 browser audits. */
   signal?: AbortSignal
@@ -564,7 +565,7 @@ export interface AuditorOptions {
   layer?: AuditLayer
   /** Max continuous bundle diff score in [0, 1] for reusing a cached origin verdict (default: 0.35; lower = stricter). */
   scriptDiffThreshold?: number
-  /** Max Layer 2 browser runs per origin in `auto` mode before falling back to the nearest cached verdict (default: 4; `Infinity` disables the cap). */
+  /** Fixed Auto limit per origin and device. By default, score variation can extend four visits to eight. Use `Infinity` to disable the cap. */
   maxBrowserRunsPerOrigin?: number
   /** Optional CrUX field data resolver per URL. */
   resolveCrux?: (url: string) => Promise<CruxFieldData | null | undefined> | CruxFieldData | null | undefined
