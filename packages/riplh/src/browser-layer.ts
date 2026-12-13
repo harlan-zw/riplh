@@ -1732,10 +1732,11 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
   const maxCachedBodyBytes = browserOptions.maxCachedBodyBytes ?? DEFAULT_MAX_CACHED_BODY_BYTES
 
   const origin0 = new URL(url).origin
+  // Navigation can fail before we await these parallel cache reads.
   const siteFilesPromise = Promise.all([
     fetchSiteFile(origin0, '/robots.txt'),
     options.includeAgentic === false ? Promise.resolve(null) : fetchSiteFile(origin0, '/llms.txt'),
-  ])
+  ]).then(files => ({ files }), (error: unknown) => ({ error }))
 
   const cachedUrlListPromise = cache.getHttpResponse && cache.listHttpResponseUrls
     ? Promise.resolve(cache.listHttpResponseUrls()).then(iter => [...iter]).catch(() => undefined)
@@ -1755,6 +1756,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
   const inflightIds = new Set<string>()
   const attachedChildSessions: string[] = []
   let mainDoc = null as CdpReqRecord | null
+  let unreachable = false
   const redirectChain: string[] = []
   let ttfbMs: number | null = null
   let lastNetActivityMs = Date.now()
@@ -2062,7 +2064,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       inflightIds.delete(ev.requestId)
       const meta = reqMeta.get(ev.requestId)
       // Chrome can commit the response headers before the body breaks.
-      if (meta?.type === 'Document' && !ev.canceled)
+      if (meta?.type === 'Document')
         meta.errorText = ev.errorText || 'Incomplete document'
       const reqType = String(meta?.type ?? '')
       if (!IGNORED_SETTLE_TYPES.has(reqType)) {
@@ -2072,6 +2074,11 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
           lastCriticalNetActivityMs = now
       }
       onSettleActivity?.()
+    }, sessionId)
+
+    cdp.on('Page.frameNavigated', ({ frame }) => {
+      if (!frame.parentId)
+        unreachable = Boolean(frame.unreachableUrl)
     }, sessionId)
 
     cdp.on('Page.domContentEventFired', () => {
@@ -2141,8 +2148,12 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       void loadDone.then(done)
     })
 
-    if (!loadFired && !signal?.aborted)
+    if (!loadFired && !signal?.aborted) {
+      // stopLoading may leave a partial DOM without a loadingFailed event.
+      if (mainDoc && inflightIds.has(mainDoc.requestId))
+        throw new Error(`Navigation failed for ${url} (document timed out)`)
       await cdp.send('Page.stopLoading', {}, sessionId, { timeoutMs: 1000 }).catch(() => {})
+    }
 
     if (!mainDoc?.status)
       throw new Error(`Navigation failed for ${url} (no document response)`)
@@ -2353,7 +2364,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
     }
     const finalUrl = typeof inspected.finalUrl === 'string' ? inspected.finalUrl : ''
     // A client-side redirect can fail after Page.navigate succeeds.
-    if (mainDoc.errorText || finalUrl.startsWith('chrome-error:'))
+    if (mainDoc.errorText || unreachable || finalUrl.startsWith('chrome-error:'))
       throw new Error(`Navigation failed for ${url} (${mainDoc.errorText || 'Chrome error page'})`)
     const metrics: CdpMetricsSnapshot = inspected.metrics ?? {}
     const dom = inspected.dom
@@ -2628,7 +2639,10 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       })
     }
 
-    const [robotsTxt, llmsTxt] = await siteFilesPromise
+    const siteFiles = await siteFilesPromise
+    if ('error' in siteFiles)
+      throw siteFiles.error
+    const [robotsTxt, llmsTxt] = siteFiles.files
     const mergedCrux: CruxFieldData = {
       ...crux,
       cls: crux?.cls ?? (metrics?.cls ?? 0),

@@ -8,6 +8,8 @@ interface MockPageSpec {
   html: string
   navigationError?: string
   failedDocument?: { nextFrame?: string, errorText: string }
+  stalled?: 'document' | 'image'
+  unreachableUrl?: string
   rawHtml?: string
   finalUrl?: string
   lcpScript?: { url: string, start: number }
@@ -180,6 +182,14 @@ function createMockCdpTransport(pages: Record<string, MockPageSpec>) {
             }
             emit(sessionId, 'Network.loadingFailed', { requestId, errorText })
           }
+          if (spec.unreachableUrl)
+            emit(sessionId, 'Page.frameNavigated', { frame: { id: 'main', unreachableUrl: spec.unreachableUrl } })
+          if (spec.stalled === 'image') {
+            emit(sessionId, 'Network.loadingFinished', { requestId: 'doc' })
+            emit(sessionId, 'Network.requestWillBeSent', { requestId: 'image', type: 'Image', frameId: 'main', request: { url: `${url}/hero.png` } })
+          }
+          if (spec.stalled)
+            return
           emit(sessionId, 'Page.loadEventFired', {})
         })
         return { frameId: 'main', errorText: spec.navigationError }
@@ -1113,6 +1123,7 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
 
   it.each([
     { name: 'a redirect to a Chrome error page', page: { finalUrl: 'chrome-error://chromewebdata/' }, error: /navigation failed/i },
+    { name: 'an unreachable redirect without DOM data', page: { unreachableUrl: page2, evaluateEmpty: true }, error: /navigation failed/i },
     { name: 'a document without an HTTP status', page: { status: 0 }, error: /navigation failed/i },
     { name: 'an incomplete document', page: { failedDocument: { errorText: 'net::ERR_CONTENT_LENGTH_MISMATCH' } }, error: /ERR_CONTENT_LENGTH_MISMATCH/ },
     { name: 'an incomplete redirect target', page: { failedDocument: { nextFrame: 'main', errorText: 'net::ERR_CONNECTION_RESET' } }, error: /ERR_CONNECTION_RESET/ },
@@ -1121,6 +1132,19 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     const auditor = createAuditor({ fetch: mockFetch, browser: createBrowserLayer(mock.transport, { quietMs: 0 }), layer: 'browser' })
     try {
       await expect(auditor.auditUrl(page1)).rejects.toThrow(error)
+    }
+    finally {
+      await auditor.close()
+    }
+  })
+
+  it('rejects a stalled document but still audits a page with a stalled image', async () => {
+    const mock = createMockCdpTransport({ [page1]: { html: html1, stalled: 'document' }, [page2]: { html: html2, stalled: 'image' } })
+    const browser = createBrowserLayer(mock.transport, { quietMs: 0, timeoutMs: 10 })
+    const auditor = createAuditor({ fetch: mockFetch, browser, layer: 'browser' })
+    try {
+      await expect(auditor.auditUrl(page1)).rejects.toThrow(/timed out/i)
+      expect((await auditor.auditUrl(page2)).lhr.finalUrl).toBe(page2)
     }
     finally {
       await auditor.close()
