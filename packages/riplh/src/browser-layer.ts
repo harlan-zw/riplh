@@ -1577,17 +1577,18 @@ export function applyBundleVerdict(
   // page's document, blocking resource and layout costs through its own FCP.
   const fcp = lhr.audits['first-contentful-paint']?.numericValue
   const lcp = lhr.audits['largest-contentful-paint']
-  if (options.reuseTextPaint && verdict.paint?.kind === 'text' && ratio <= Math.min(MAX_TEXT_DOM_RATIO, threshold) && typeof fcp === 'number' && lcp?.numericValue) {
+  if (options.reuseTextPaint && verdict.paint?.kind === 'text' && typeof fcp === 'number' && lcp?.numericValue) {
     // A script can update the fragment after drawing. Match the original request
     // and the final document so the transfer cost never spreads to a sibling.
     const script = verdict.paint.script
-    const samePage = script && script.requestedUrl === lhr.requestedUrl
+    const samePage = (script?.requestedUrl ?? verdict.paint.pageUrl) === lhr.requestedUrl
       && verdict.sourceUrl.split('#', 1)[0] === lhr.finalUrl.split('#', 1)[0]
-    const estimate = Math.round(Math.max(fcp + verdict.paint.delayMs, samePage ? script.transferMs + script.renderMs : 0))
-    if (samePage || estimate < lcp.numericValue) {
+    const estimate = Math.round(Math.max(fcp + verdict.paint.delayMs, samePage && script ? script.transferMs + script.renderMs : 0))
+    // Hydration can expand the measured page beyond the size limit for siblings.
+    if (samePage || (ratio <= Math.min(MAX_TEXT_DOM_RATIO, threshold) && estimate < lcp.numericValue)) {
       const desktop = verdict.formFactor === 'desktop'
       setMetricAudit(lhr, lcp.id, lcp.title, lcp.description, estimate, desktop ? 1200 : 2500, desktop ? 2400 : 4000)
-      lhr.audits[lcp.id]!.explanation = samePage
+      lhr.audits[lcp.id]!.explanation = samePage && script
         ? 'Includes the mobile transfer and rendering time of the script that drew this text.'
         : `Estimated from this page's first paint and the text paint delay observed on ${verdict.sourceUrl}.`
       updateLcpBreakdown(lhr, { ms: estimate })
@@ -1969,7 +1970,6 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
         if (isCriticalReq(reqType, reqMethod))
           lastCriticalNetActivityMs = now
         inflightIds.add(ev.requestId)
-        onSettleActivity?.()
       }
       if (ev.type === 'Document') {
         if (ev.redirectResponse?.url)
@@ -1991,6 +1991,8 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
         initiatorType: ev.initiator?.type,
         startTs: typeof ev.timestamp === 'number' ? ev.timestamp : undefined,
       })
+      if (!IGNORED_SETTLE_TYPES.has(reqType))
+        onSettleActivity?.()
     }, sessionId)
 
     cdp.on('Network.responseReceived', (ev) => {
@@ -2207,6 +2209,23 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
           finish(createAbortError(signal))
         }
 
+        // Even one outstanding download can replace the largest element or move
+        // the layout. Keep the caller's quiet period and the existing deadline.
+        const hasPendingPaintResource = () => {
+          if (hasCallerQuiet || alreadyWaitedPostDcl || !mainDoc?.frameId)
+            return false
+          for (const id of inflightIds) {
+            const req = reqMeta.get(id)
+            if (req?.frameId !== mainDoc.frameId)
+              continue
+            if (req.type === 'Script' || req.type === 'Stylesheet' || req.type === 'Font')
+              return true
+            if (req.type === 'Image' && (req.priority === 'High' || req.priority === 'VeryHigh'))
+              return true
+          }
+          return false
+        }
+
         const schedule = () => {
           if (settled)
             return
@@ -2218,11 +2237,12 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
             return
           }
           const minEnd = Math.max(settleStart + minSettleMs, (lastThirdPartyScriptFinishedAt ?? 0) + startupGraceMs)
-          if (now >= minEnd && inflightIds.size <= 2 && now - lastNetActivityMs >= quietMs) {
+          const pending = inflightIds.size > 2 || hasPendingPaintResource()
+          if (now >= minEnd && !pending && now - lastNetActivityMs >= quietMs) {
             finish()
             return
           }
-          const target = inflightIds.size > 2
+          const target = pending
             ? deadline
             : Math.min(deadline, Math.max(minEnd, lastNetActivityMs + quietMs))
           wakeTimer = setTimeout(schedule, Math.max(1, target - now))
@@ -2733,10 +2753,17 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
         paint = { kind: 'image' }
       }
       else if (!image && out.stats.lcpCandidate === 'text' && metrics.fcp && metrics.fcp > 0 && metrics.lcp >= metrics.fcp) {
+        // A fast first paint can hide a slow text replacement. Use the measured
+        // outcome even when Chrome cannot attribute the replacement to a script.
+        const goodLcpMs = isDesktop ? 1200 : 2500
+        const lcp = out.lhr.audits['largest-contentful-paint']?.numericValue
+        const pageOnly = crux?.fcpMs == null && crux?.lcpMs == null && lcp != null && lcp > goodLcpMs
+          && (scriptPaint || (rustFcpMs != null && rustFcpMs <= goodLcpMs))
         paint = {
           kind: 'text',
           delayMs: textPaintDelay(metrics.lcp - metrics.fcp),
           stylesheetUrls: manifest.stylesheetUrls,
+          ...(pageOnly ? { pageUrl: url } : {}),
           ...(scriptPaint ? { script: { requestedUrl: url, ...scriptPaint } } : {}),
         }
       }

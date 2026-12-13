@@ -69,6 +69,31 @@ export function isHtmlContentType(contentType: string | null | undefined): boole
   return mime === '' || mime === 'text/html' || mime === 'application/xhtml+xml'
 }
 
+function paintPageUrl(verdict: BundleBrowserVerdict): string | undefined {
+  return verdict.paint?.kind === 'text' ? verdict.paint.pageUrl : undefined
+}
+
+function hasPageSpecificPaint(list: BundleBrowserVerdict[], fingerprint: string): boolean {
+  return list.some(v => v.jsFingerprint === fingerprint && paintPageUrl(v))
+}
+
+function rememberOriginVerdict(list: BundleBrowserVerdict[], verdict: BundleBrowserVerdict): void {
+  const pageUrl = paintPageUrl(verdict)
+  // Keep both fast and slow observations for a bundle that needs per-page timing.
+  const pageOnly = pageUrl || hasPageSpecificPaint(list, verdict.jsFingerprint)
+  const existingIdx = list.findIndex(v =>
+    v.jsFingerprint === verdict.jsFingerprint
+    && v.paint?.kind === verdict.paint?.kind
+    && (!pageOnly || (v.sourceUrl === verdict.sourceUrl && paintPageUrl(v) === pageUrl))
+    && Math.max(v.elementCount, verdict.elementCount) / Math.max(1, Math.min(v.elementCount, verdict.elementCount)) <= 1.5,
+  )
+  if (existingIdx >= 0)
+    list.splice(existingIdx, 1)
+  else if (list.length >= MAX_ORIGIN_VERDICTS)
+    list.shift()
+  list.push(verdict)
+}
+
 export function createMemoryCache(): SiteAssetCache {
   const assets = new Map<string, CachedAssetSummary>()
   const sheets = new Map<string, CachedStylesheetEntry>()
@@ -92,20 +117,7 @@ export function createMemoryCache(): SiteAssetCache {
     getOriginVerdicts: originKey => originVerdicts.get(originKey),
     addOriginVerdict: (originKey, verdict) => {
       const list = originVerdicts.get(originKey) ?? []
-      const existingIdx = list.findIndex(v =>
-        v.jsFingerprint === verdict.jsFingerprint
-        && v.paint?.kind === verdict.paint?.kind
-        && Math.max(v.elementCount, verdict.elementCount) / Math.max(1, Math.min(v.elementCount, verdict.elementCount)) <= 1.5,
-      )
-      if (existingIdx >= 0) {
-        list.splice(existingIdx, 1)
-        list.push(verdict)
-      }
-      else {
-        if (list.length >= MAX_ORIGIN_VERDICTS)
-          list.shift()
-        list.push(verdict)
-      }
+      rememberOriginVerdict(list, verdict)
       originVerdicts.set(originKey, list)
     },
   }
@@ -365,20 +377,7 @@ export function createEngineApi(bindings: EngineBindings & {
 
     function recordLocalOriginVerdict(originKey: string, verdict: BundleBrowserVerdict): void {
       const list = localOriginVerdicts.get(originKey) ?? []
-      const existingIdx = list.findIndex(v =>
-        v.jsFingerprint === verdict.jsFingerprint
-        && v.paint?.kind === verdict.paint?.kind
-        && Math.max(v.elementCount, verdict.elementCount) / Math.max(1, Math.min(v.elementCount, verdict.elementCount)) <= 1.5,
-      )
-      if (existingIdx >= 0) {
-        list.splice(existingIdx, 1)
-        list.push(verdict)
-      }
-      else {
-        if (list.length >= MAX_ORIGIN_VERDICTS)
-          list.shift()
-        list.push(verdict)
-      }
+      rememberOriginVerdict(list, verdict)
       localOriginVerdicts.set(originKey, list)
     }
 
@@ -413,6 +412,7 @@ export function createEngineApi(bindings: EngineBindings & {
       elementCount?: number,
       scriptDiffThreshold = DEFAULT_SCRIPT_DIFF_THRESHOLD,
       accept?: (verdict: BundleBrowserVerdict) => boolean,
+      originPool?: BundleBrowserVerdict[],
     ): Promise<BundleBrowserVerdict | undefined> {
       const exact = await cache.getBundleVerdict?.(verdictKey)
       let fallback: BundleBrowserVerdict | undefined
@@ -435,7 +435,7 @@ export function createEngineApi(bindings: EngineBindings & {
         }
       }
       if (profile && config.browser?.matchVerdict) {
-        const pool = await getOriginPool(originKey)
+        const pool = originPool ?? await getOriginPool(originKey)
         if (pool.length > 0) {
           const candidates = accept ? pool.filter(accept) : pool
           const layouts = fallback && elementCount !== undefined
@@ -1369,8 +1369,29 @@ export function createEngineApi(bindings: EngineBindings & {
           ? (v: BundleBrowserVerdict) => !v.paint || v.paint.kind === candidate || v.sourceUrl === finalUrl
           : undefined
         const acceptCls = (v: BundleBrowserVerdict) => cruxResolved?.cls != null || canShareCls(v, out.stats.elementCount, slowPaint)
-        const accept = (v: BundleBrowserVerdict) => acceptCls(v) && (!acceptPaint || acceptPaint(v))
-        const findMatch = () => findCachedVerdict(vKey, oKey, finalUrl, prof, out.stats.elementCount, effectiveScriptDiffThreshold, accept)
+        // Once a late text paint changed the rating, another page with the
+        // same scripts may be either fast or slow. Measure within the budget.
+        const checkText = !fieldPaint && candidate === 'text' && lcp != null
+        let pageOnly = false
+        const accept = (v: BundleBrowserVerdict) => {
+          if (!acceptCls(v) || (acceptPaint && !acceptPaint(v)))
+            return false
+          if (checkText) {
+            if (pageOnly && v.jsFingerprint !== fp)
+              return false
+            const pageUrl = paintPageUrl(v)
+            if (pageUrl)
+              return pageUrl === url && v.sourceUrl.split('#', 1)[0] === finalUrl.split('#', 1)[0]
+            if (pageOnly)
+              return v.sourceUrl === finalUrl
+          }
+          return true
+        }
+        const findMatch = async () => {
+          const pool = checkText ? await getOriginPool(oKey) : undefined
+          pageOnly = !!pool && hasPageSpecificPaint(pool, fp)
+          return findCachedVerdict(vKey, oKey, finalUrl, prof, out.stats.elementCount, effectiveScriptDiffThreshold, accept, pool)
+        }
 
         const applyMatchedVerdict = (verdict: BundleBrowserVerdict, budgetFallback: boolean): FullAuditOutput => {
           const score = prof && config.browser?.scoreVerdict
@@ -1435,8 +1456,10 @@ export function createEngineApi(bindings: EngineBindings & {
         // Post-L1 concurrency coalescing: before launching a duplicate Layer 2 run for a page
         // whose newly measured elementCount missed the anchor verdict, coalesce onto any matching
         // in-flight Layer 2 run with compatible DOM size.
-        const postL1Pending = findPendingVerdict(vKey, oKey, prof, out.stats.elementCount, effectiveScriptDiffThreshold)
-        if (postL1Pending) {
+        for (;;) {
+          const postL1Pending = findPendingVerdict(vKey, oKey, prof, out.stats.elementCount, effectiveScriptDiffThreshold)
+          if (!postL1Pending)
+            break
           const awaitedPostL1 = await raceSignal(postL1Pending.catch(() => undefined), signal)
           verdict = await findMatch()
             ?? matchAwaitedVerdict(awaitedPostL1)
