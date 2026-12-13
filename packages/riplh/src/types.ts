@@ -117,6 +117,8 @@ export interface AssetAnalyzeInput {
 }
 
 export interface CachedAssetSummary {
+  /** Literal pathname conditions found in an executable script. */
+  pathChecks?: BundleScriptProfile['pathChecks']
   url: string
   kind: string
   transferBytes: number
@@ -361,6 +363,8 @@ export interface CachedHttpResponse {
 }
 
 export interface BundleScriptProfile {
+  /** Routes that select different branches of otherwise identical scripts. */
+  pathChecks?: Array<{ path: string, prefix: boolean }>
   /** Order-independent key for the origins and counts of embedded frames. */
   frameFingerprint?: string
   /** Startup modules and symbols, independent of serialized capture indices. */

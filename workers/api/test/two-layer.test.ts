@@ -95,10 +95,13 @@ describe('workers/api two-layer browser escalation and R2 bundle dedupe', () => 
     const p1 = `${origin}/docs/1`
     const p2 = `${origin}/docs/2`
     const p3 = `${origin}/docs/3`
+    const editor = `${origin}/edit`
     const htmlByUrl: Record<string, string> = {
       [p1]: makeHtml('Docs 1', sharedJs),
       [p2]: makeHtml('Docs 2', sharedJs),
       [p3]: makeHtml('Docs 3', sharedJs),
+      [editor]: makeHtml('Editor', sharedJs),
+      [`${origin}/docs/4`]: makeHtml('Docs 4', sharedJs),
     }
 
     const mockFetch: typeof fetch = async (input) => {
@@ -106,7 +109,7 @@ describe('workers/api two-layer browser escalation and R2 bundle dedupe', () => 
       if (htmlByUrl[url])
         return new Response(htmlByUrl[url], { headers: { 'content-type': 'text/html; charset=utf-8' } })
       if (url === sharedJs)
-        return new Response('console.log("app")', { headers: { 'content-type': 'application/javascript', 'cache-control': 'public, max-age=31536000' } })
+        return new Response('if (location.pathname === "/edit") loadEditor()', { headers: { 'content-type': 'application/javascript', 'cache-control': 'public, max-age=31536000' } })
       if (url === `${origin}/robots.txt`)
         return new Response('User-agent: *\nAllow: /\n', { headers: { 'content-type': 'text/plain' } })
       return new Response(null, { status: 404 })
@@ -153,5 +156,14 @@ describe('workers/api two-layer browser escalation and R2 bundle dedupe', () => 
     expect(slice2.stats?.browserEscalations).toBe(0)
     expect(slice2.stats?.browserDeduped).toBe(1)
     expect(mockBrowser.navigations).toEqual([p1])
+
+    const slice3 = await client.runSlice({
+      siteKey: 'two-layer.example',
+      pages: [editor, `${origin}/docs/4`],
+      layer: 'auto',
+    })
+    expect(slice3.stats?.browserEscalations).toBe(1)
+    expect(slice3.stats?.browserDeduped).toBe(1)
+    expect(mockBrowser.navigations).toEqual([p1, editor])
   })
 })

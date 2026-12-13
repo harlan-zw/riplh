@@ -1032,7 +1032,7 @@ export async function runSliceAudit(
           || full.needsBrowser.heavyJsTbtRisk,
         )
         const manifest = extractSubresourceManifest(input)
-        const jsFingerprint = computeJsFingerprint(input.finalUrl, input.html, manifest)
+        const jsFingerprint = computeJsFingerprint(input.finalUrl, input.html, manifest, cachedAssets)
         const verdictKey = `${formFactor}:${jsFingerprint}`
         const cachedVerdict = bundleVerdicts[verdictKey]
         const domWithinRatio = cachedVerdict
