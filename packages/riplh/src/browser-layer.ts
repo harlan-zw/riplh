@@ -1541,7 +1541,8 @@ export function applyBundleVerdict(
     setTbtAudit(lhr, tbtMs, verdict.formFactor === 'desktop', `Inherited from ${verdict.sourceUrl} (${reason})`)
   }
   const hasClsAlready = lhr.audits['cumulative-layout-shift']?.score !== null && lhr.audits['cumulative-layout-shift']?.score !== undefined
-  if (!hasClsAlready && verdict.cls !== null && verdict.cls !== undefined && (ratio <= threshold || verdict.cls <= 0.05)) {
+  // Hydration can expand the same document beyond the cross-page size limit.
+  if (!hasClsAlready && verdict.cls != null && (verdict.sourceUrl === lhr.finalUrl || ratio <= threshold || verdict.cls <= 0.05)) {
     setClsAudit(lhr, verdict.cls, `Inherited from ${verdict.sourceUrl} (${reason})`)
   }
 

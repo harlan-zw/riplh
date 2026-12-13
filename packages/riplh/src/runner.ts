@@ -394,24 +394,28 @@ export function createEngineApi(bindings: EngineBindings & {
         originBrowserRuns.set(originKey, next)
     }
 
-    function isVerdictDomSafe(verdict: BundleBrowserVerdict, elementCount: number): boolean {
+    function hasSimilarDom(verdict: BundleBrowserVerdict, elementCount: number): boolean {
       const threshold = config.browser?.domRatioThreshold ?? DEFAULT_DOM_RATIO_THRESHOLD
       const pageEls = Math.max(1, elementCount)
       const refEls = Math.max(1, verdict.elementCount)
-      const ratio = Math.max(pageEls / refEls, refEls / pageEls)
-      const lowTbtSafe = verdict.tbtMs !== null && verdict.tbtMs < 50
-      return ratio < threshold || lowTbtSafe
+      return Math.max(pageEls / refEls, refEls / pageEls) < threshold
+    }
+
+    function isVerdictDomSafe(verdict: BundleBrowserVerdict, elementCount: number): boolean {
+      return (verdict.tbtMs !== null && verdict.tbtMs < 50) || hasSimilarDom(verdict, elementCount)
     }
 
     async function findCachedVerdict(
       verdictKey: string,
       originKey: string,
+      finalUrl: string,
       profile: BundleScriptProfile | undefined,
       elementCount?: number,
       scriptDiffThreshold = DEFAULT_SCRIPT_DIFF_THRESHOLD,
       accept?: (verdict: BundleBrowserVerdict) => boolean,
     ): Promise<BundleBrowserVerdict | undefined> {
       const exact = await cache.getBundleVerdict?.(verdictKey)
+      let fallback: BundleBrowserVerdict | undefined
       if (exact && (!accept || accept(exact))) {
         if (elementCount === undefined)
           return exact
@@ -422,14 +426,22 @@ export function createEngineApi(bindings: EngineBindings & {
             elementCount,
             domRatioThreshold: config.browser.domRatioThreshold,
           })
-          if (exactScore <= scriptDiffThreshold)
-            return exact
+          if (exactScore <= scriptDiffThreshold) {
+            if (exact.sourceUrl === finalUrl || hasSimilarDom(exact, elementCount))
+              return exact
+            // The latest measurement for these scripts may belong to a different layout.
+            fallback = exact
+          }
         }
       }
       if (profile && config.browser?.matchVerdict) {
         const pool = await getOriginPool(originKey)
         if (pool.length > 0) {
-          const matched = config.browser.matchVerdict(profile, accept ? pool.filter(accept) : pool, {
+          const candidates = accept ? pool.filter(accept) : pool
+          const layouts = fallback && elementCount !== undefined
+            ? candidates.filter(v => v.jsFingerprint === fallback.jsFingerprint && hasSimilarDom(v, elementCount))
+            : candidates
+          const matched = config.browser.matchVerdict(profile, layouts, {
             elementCount,
             domRatioThreshold: config.browser.domRatioThreshold,
             scriptDiffThreshold,
@@ -441,11 +453,11 @@ export function createEngineApi(bindings: EngineBindings & {
               pool.splice(idx, 1)
               pool.push(matched)
             }
+            return matched
           }
-          return matched
         }
       }
-      return undefined
+      return fallback
     }
 
     function findPendingVerdict(
@@ -1178,6 +1190,14 @@ export function createEngineApi(bindings: EngineBindings & {
       let originKey: string | undefined
       let pendingVerdictPromise: Promise<BundleBrowserVerdict | undefined> | undefined
 
+      // Across very different layouts, only small shifts can be inherited.
+      // A slow paint gives the new page more time to move before it settles.
+      function canShareCls(verdict: BundleBrowserVerdict, elementCount: number, slowPaint = false): boolean {
+        return verdict.sourceUrl === finalUrl
+          || (!slowPaint && verdict.cls != null && verdict.cls <= 0.05)
+          || hasSimilarDom(verdict, elementCount)
+      }
+
       if (config.browser && effectiveLayer === 'auto') {
         profile = config.browser.extractProfile?.(finalUrl, html, manifest)
         jsFingerprint = config.browser.fingerprint(finalUrl, html, manifest, profile)
@@ -1187,18 +1207,21 @@ export function createEngineApi(bindings: EngineBindings & {
         if (isEmptySpaHint(html, manifest))
           return runLayer2Counted(originKey, undefined, jsFingerprint, profile)
 
-        let cachedPreCheck = await findCachedVerdict(verdictKey, originKey, profile, undefined, effectiveScriptDiffThreshold)
+        let cachedPreCheck = await findCachedVerdict(verdictKey, originKey, finalUrl, profile, undefined, effectiveScriptDiffThreshold)
+        const count = manifest.elementCount
+        const checkCls = overrides.crux === undefined ? !config.resolveCrux : overrides.crux?.cls == null
         // Only skip asset discovery for identical scripts. A partial match can
         // warm Chrome's cache with new scripts. Inline HTML inserts can change
         // the element count before the full audit.
         if (
           cachedPreCheck?.jsFingerprint === jsFingerprint
-          && manifest.elementCount !== undefined
-          && !isVerdictDomSafe(cachedPreCheck, manifest.elementCount)
+          && count !== undefined
+          && (!isVerdictDomSafe(cachedPreCheck, count) || (checkCls && !canShareCls(cachedPreCheck, count)))
           && !html.includes('insertAdjacentHTML')
         ) {
           // Another cached page may fit even when the exact script match does not.
-          cachedPreCheck = await findCachedVerdict(verdictKey, originKey, profile, manifest.elementCount, effectiveScriptDiffThreshold)
+          const accept = checkCls ? (v: BundleBrowserVerdict) => canShareCls(v, count) : undefined
+          cachedPreCheck = await findCachedVerdict(verdictKey, originKey, finalUrl, profile, count, effectiveScriptDiffThreshold, accept)
         }
         if (!cachedPreCheck) {
           // Check pending runs synchronously after cache lookup with no intervening await
@@ -1339,12 +1362,15 @@ export function createEngineApi(bindings: EngineBindings & {
         const fieldPaint = cruxResolved?.fcpMs != null || cruxResolved?.lcpMs != null
         const candidate = out.stats.lcpCandidate
         const lcp = out.lhr.audits['largest-contentful-paint']?.numericValue
+        const slowPaint = cruxResolved?.lcpMs == null && lcp != null && lcp > (formFactor === 'desktop' ? 1200 : 2500)
         // Above the good LCP threshold, a change between image and text warrants
         // measuring this page. A missing observation cannot establish a change.
-        const acceptPaint = !fieldPaint && candidate && lcp != null && lcp > (formFactor === 'desktop' ? 1200 : 2500)
+        const acceptPaint = !fieldPaint && slowPaint && candidate
           ? (v: BundleBrowserVerdict) => !v.paint || v.paint.kind === candidate || v.sourceUrl === finalUrl
           : undefined
-        const findMatch = () => findCachedVerdict(vKey, oKey, prof, out.stats.elementCount, effectiveScriptDiffThreshold, acceptPaint)
+        const acceptCls = (v: BundleBrowserVerdict) => cruxResolved?.cls != null || canShareCls(v, out.stats.elementCount, slowPaint)
+        const accept = (v: BundleBrowserVerdict) => acceptCls(v) && (!acceptPaint || acceptPaint(v))
+        const findMatch = () => findCachedVerdict(vKey, oKey, finalUrl, prof, out.stats.elementCount, effectiveScriptDiffThreshold, accept)
 
         const applyMatchedVerdict = (verdict: BundleBrowserVerdict, budgetFallback: boolean): FullAuditOutput => {
           const score = prof && config.browser?.scoreVerdict
@@ -1358,7 +1384,8 @@ export function createEngineApi(bindings: EngineBindings & {
             ? new Set(verdict.paint.stylesheetUrls)
             : undefined
           const reuseTextPaint = textStyles && manifest.stylesheetUrls.every(href => textStyles.has(href))
-          config.browser!.applyVerdict(out, verdict, {
+          const applicable = budgetFallback && !acceptCls(verdict) ? { ...verdict, cls: null } : verdict
+          config.browser!.applyVerdict(out, applicable, {
             ...(reuseTextPaint ? { reuseTextPaint: true } : {}),
             ...(budgetFallback ? { domRatioThreshold: Number.POSITIVE_INFINITY, budgetFallback: true } : {}),
             ...(roundedScore !== undefined ? { scriptDiffScore: roundedScore } : {}),
@@ -1375,7 +1402,7 @@ export function createEngineApi(bindings: EngineBindings & {
         }
 
         const matchAwaitedVerdict = (awaited: BundleBrowserVerdict | undefined): BundleBrowserVerdict | undefined => {
-          if (!awaited || (acceptPaint && !acceptPaint(awaited)))
+          if (!awaited || !accept(awaited))
             return undefined
           if (awaited.jsFingerprint === fp && isVerdictDomSafe(awaited, out.stats.elementCount)) {
             if (!prof || !awaited.profile || !config.browser?.scoreVerdict)
