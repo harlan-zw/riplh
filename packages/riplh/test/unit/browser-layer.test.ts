@@ -339,6 +339,14 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     { type: 'Script', failed: true, wait: false },
     { type: 'Script', stalled: true, wait: false },
     { type: 'Fetch', wait: false },
+    { type: 'Fetch', method: 'GET', wait: true },
+    { type: 'XHR', method: 'GET', wait: true },
+    { type: 'Fetch', method: 'GET', child: true, wait: false },
+    { type: 'Fetch', method: 'GET', crossOrigin: true, wait: false },
+    { type: 'Fetch', method: 'GET', priority: 'Low', wait: false },
+    { type: 'XHR', method: 'POST', wait: false },
+    { type: 'Fetch', method: 'GET', quietMs: 300, wait: false },
+    { type: 'Fetch', method: 'GET', stalled: true, wait: false },
   ])('checks outstanding render requests before measuring paint and shift ($type, case %#)', async (scenario) => {
     vi.useFakeTimers()
     const navigation = Promise.withResolvers<void>()
@@ -355,7 +363,7 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
               type: scenario.type,
               loaderId: scenario.loaderId,
               frameId: scenario.child ? 'child' : 'main',
-              request: { url: sharedJs, initialPriority: scenario.priority },
+              request: { url: scenario.crossOrigin ? stripeJs : sharedJs, method: scenario.method, initialPriority: scenario.priority },
             })
           }
         }, 50)
@@ -1561,6 +1569,92 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
         const first = desktop.lhr.audits['first-contentful-paint']!.numericValue!
         expect(desktop.lhr.audits['largest-contentful-paint']!.numericValue).toBe(first + 40 + 48 + 160)
       }
+    }
+    finally {
+      await auditor.close()
+    }
+  })
+
+  it.each(['inline', 'external'])('measures different pathname branches in the same %s script', async (kind) => {
+    const script = `if (window.location.pathname === "/promotions") showBanner()
+      if (location.pathname.startsWith('/edit/')) loadEditor()`
+    const build = (cls: number, duration: number): MockPageSpec => ({
+      html: kind === 'inline' ? makeDoc('Shop', []).replace('</body>', `<script>${script}</script></body>`) : html1,
+      cls,
+      longTasks: [{ start: 480, duration }],
+      subresources: kind === 'inline' ? [] : [{ url: sharedJs, type: 'Script', body: script, contentType: 'application/javascript' }],
+    })
+    const promo = `${origin}/promotions`
+    const edit = `${origin}/edit/42`
+    const pages = {
+      [page1]: build(0, 0),
+      [page2]: build(0, 0),
+      [promo]: build(0.52, 0),
+      [edit]: build(0, 560),
+    }
+    const mock = createMockCdpTransport(pages)
+    const auditor = createAuditor({ fetch: mockFetch, browser: createBrowserLayer(mock.transport, { quietMs: 0 }), layer: 'auto' })
+    const visit = (url: string) => auditor.auditUrl(url, { prefetchedDocument: { html: pages[url]!.html } })
+    try {
+      await visit(page1)
+      const banner = await visit(promo)
+      expect(banner.lhr.audits['cumulative-layout-shift']?.numericValue).toBe(0.52)
+      const editor = await visit(edit)
+      expect(editor.lhr.audits['total-blocking-time']?.numericValue).toBe(510)
+      const sibling = await visit(page2)
+      expect(sibling.lhr.audits['cumulative-layout-shift']?.numericValue).toBe(0)
+      expect(sibling.lhr.audits['total-blocking-time']?.numericValue).toBe(0)
+      expect((await visit(promo)).lhr.audits['cumulative-layout-shift']?.numericValue).toBe(0.52)
+      expect(mock.navigations).toEqual([page1, promo, edit])
+    }
+    finally {
+      await auditor.close()
+    }
+  })
+
+  it('does not borrow a different pathname branch at the explicit visit limit', async () => {
+    const script = 'if (location.pathname !== "/docs/2") showBanner()'
+    const mock = createMockCdpTransport({
+      [page1]: {
+        html: html1,
+        cls: 0.4,
+        subresources: [{ url: sharedJs, type: 'Script', body: script, contentType: 'application/javascript' }],
+      },
+    })
+    const auditor = createAuditor({
+      fetch: mockFetch,
+      browser: createBrowserLayer(mock.transport, { quietMs: 0 }),
+      layer: 'auto',
+      maxBrowserRunsPerOrigin: 1,
+    })
+    try {
+      await auditor.auditUrl(page1)
+      const capped = await auditor.auditUrl(page2)
+      expect(capped.browserProvenance).toEqual({ layer: 'static', budgetFallback: true })
+      expect(mock.navigations).toEqual([page1])
+    }
+    finally {
+      await auditor.close()
+    }
+  })
+
+  it('checks pathname conditions before sharing a concurrent visit', async () => {
+    const script = 'if (location.pathname === "/docs/2") startEditor()'
+    const mock = createMockCdpTransport({
+      [page1]: { html: html1, cls: 0 },
+      [page2]: { html: html2, cls: 0.4 },
+    })
+    const auditor = createAuditor({
+      fetch: async input => String(input) === sharedJs ? new Response(script) : mockFetch(input),
+      browser: createBrowserLayer(mock.transport, { quietMs: 0 }),
+      layer: 'auto',
+    })
+    try {
+      const [a, b] = await Promise.all([auditor.auditUrl(page1), auditor.auditUrl(page2)])
+      expect(a.lhr.audits['cumulative-layout-shift']?.numericValue).toBe(0)
+      expect(b.lhr.audits['cumulative-layout-shift']?.numericValue).toBe(0.4)
+      expect((await auditor.auditUrl(page1)).lhr.audits['cumulative-layout-shift']?.numericValue).toBe(0)
+      expect(mock.navigations).toHaveLength(2)
     }
     finally {
       await auditor.close()

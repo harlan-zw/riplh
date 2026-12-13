@@ -22,6 +22,7 @@ import type {
   SubresourceManifest,
 } from './types.js'
 import { cachedResponse, utf8Length } from './http-response.js'
+import { pathMatches, scriptPaths, withScriptPaths } from './script-paths.js'
 
 const MOBILE_UA = 'Mozilla/5.0 (Linux; Android 11; moto g power (2022)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36'
 const DESKTOP_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36'
@@ -795,6 +796,7 @@ export function extractBundleProfile(
   const thirdPartyScripts = [...tpSet].sort()
 
   const inlineHashSet = new Set<string>()
+  let pathChecks: BundleScriptProfile['pathChecks']
   const inlineDetails: Record<string, { bytes: number, risky: boolean }> = {}
   let inlineBytes = 0
   INLINE_SCRIPT_RE.lastIndex = 0
@@ -813,6 +815,9 @@ export function extractBundleProfile(
       continue
     if (HYDRATION_DATA_RE.test(body.slice(0, 4096)))
       continue
+    const paths = scriptPaths(body)
+    if (paths)
+      (pathChecks ??= []).push(...paths)
     const normalized = normalizeInlineScript(body, pageDomain)
     const hash = fnv1a64Hex(normalized)
     if (!inlineHashSet.has(hash)) {
@@ -827,6 +832,7 @@ export function extractBundleProfile(
   return {
     firstPartyScripts,
     thirdPartyScripts,
+    ...(pathChecks ? { pathChecks } : {}),
     ...(manifest.eagerFrameOrigins?.length
       ? { frameFingerprint: fnv1a64Hex(JSON.stringify([...manifest.eagerFrameOrigins].sort())) }
       : {}),
@@ -1042,13 +1048,24 @@ export function computeJsFingerprint(
   url: string,
   html: string,
   manifest: SubresourceManifest,
+  assets?: CachedAssetSummary[],
 ): string {
   let origin = ''
+  let pathname = ''
   try {
-    origin = new URL(url).origin
+    const parsed = new URL(url)
+    origin = parsed.origin
+    pathname = parsed.pathname
   }
   catch {}
-  return fingerprintFromProfile(origin, extractBundleProfile(url, html, manifest))
+  const profile = extractBundleProfile(url, html, manifest)
+  const fingerprint = fingerprintFromProfile(origin, profile)
+  // Slices have all the asset summaries up front. Give each branch its own
+  // persistent key, separate from Chrome's bundle-wide key.
+  const checks = assets && withScriptPaths(profile, assets).pathChecks
+  if (!checks?.length)
+    return fingerprint
+  return fnv1a64Hex(JSON.stringify([fingerprint, checks.filter(check => pathMatches(pathname, check))]))
 }
 
 export function logNormalScore(val: number, p10: number, med: number): number {
@@ -2261,6 +2278,11 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
               return true
             if (req.type === 'Image' && (req.priority === 'High' || req.priority === 'VeryHigh'))
               return true
+            // A single startup request can still populate the page after load.
+            if ((req.type === 'Fetch' || req.type === 'XHR') && req.method === 'GET'
+              && req.origin && req.origin === mainDoc.origin && req.priority !== 'Low' && req.priority !== 'VeryLow') {
+              return true
+            }
           }
           return false
         }
@@ -2796,8 +2818,11 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
     recomputeCategoryScores(out.lhr)
 
     const manifest = extractSubresourceManifest({ url, html, finalUrl: resolvedFinalUrl })
-    const hydratedProfile = extractBundleProfile(resolvedFinalUrl, html, manifest)
+    const hydratedProfile = withScriptPaths(extractBundleProfile(resolvedFinalUrl, html, manifest), cachedAssets)
     const jsFingerprint = fingerprintFromProfile(finalOrigin, hydratedProfile)
+    // Chrome can miss the script body even though the initial fetch captured it.
+    if (staticProfile?.pathChecks && staticJsFingerprint === jsFingerprint)
+      hydratedProfile.pathChecks ??= staticProfile.pathChecks
     const formFactor = isDesktop ? 'desktop' : 'mobile'
     const originKey = `${formFactor}:${finalOrigin}`
     // A different hero on another page is only meaningful if the layout
@@ -2858,7 +2883,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       const staticVerdict: BundleBrowserVerdict = {
         ...verdict,
         jsFingerprint: effectiveStaticFp,
-        profile: effectiveStaticProfile ?? hydratedProfile,
+        profile: effectiveStaticProfile ? withScriptPaths(effectiveStaticProfile, cachedAssets) : hydratedProfile,
       }
       await cache.setBundleVerdict?.(`${formFactor}:${effectiveStaticFp}`, staticVerdict)
       await cache.addOriginVerdict?.(originKey, staticVerdict)

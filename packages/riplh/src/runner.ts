@@ -24,6 +24,7 @@ import type {
 } from './types.js'
 import { readCachePolicy } from './cache-policy.js'
 import { bytesToBase64, cachedResponse, utf8Length } from './http-response.js'
+import { pathMatches, scriptPaths, withScriptPaths } from './script-paths.js'
 
 const MOBILE_UA = 'Mozilla/5.0 (Linux; Android 11; moto g power (2022)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36'
 const stylesheetCacheHeaders = ['cache-control', 'date', 'age', 'expires', 'etag', 'last-modified', 'vary', 'pragma', 'content-type', 'content-encoding']
@@ -115,12 +116,29 @@ function hasPageSpecificPaint(list: BundleBrowserVerdict[], fingerprint: string)
   return list.some(v => v.jsFingerprint === fingerprint && paintPageUrl(v))
 }
 
+function sameScriptBranch(url: string, profile: BundleScriptProfile | undefined, verdict: BundleBrowserVerdict): boolean {
+  const current = profile?.pathChecks
+  const previous = verdict.profile?.pathChecks
+  if ((!current && !previous) || url === verdict.sourceUrl)
+    return true
+  const a = new URL(url).pathname
+  const b = new URL(verdict.sourceUrl).pathname
+  if (a === b)
+    return true
+  for (const checks of [current, previous]) {
+    if (checks?.some(check => pathMatches(a, check) !== pathMatches(b, check)))
+      return false
+  }
+  return true
+}
+
 function rememberOriginVerdict(list: BundleBrowserVerdict[], verdict: BundleBrowserVerdict): void {
   const pageUrl = paintPageUrl(verdict)
   // Keep both fast and slow observations for a bundle that needs per-page timing.
   const pageOnly = pageUrl || hasPageSpecificPaint(list, verdict.jsFingerprint)
   const existingIdx = list.findIndex(v =>
     v.jsFingerprint === verdict.jsFingerprint
+    && sameScriptBranch(verdict.sourceUrl, verdict.profile, v)
     && v.paint?.kind === verdict.paint?.kind
     && (!pageOnly || (v.sourceUrl === verdict.sourceUrl && paintPageUrl(v) === pageUrl))
     && Math.max(v.elementCount, verdict.elementCount) / Math.max(1, Math.min(v.elementCount, verdict.elementCount)) <= 1.5,
@@ -316,8 +334,18 @@ export function createEngineApi(bindings: EngineBindings & {
     return JSON.parse(raw) as FullAuditOutput
   }
 
+  function readAssetSummary(input: AssetAnalyzeInput, raw: string): CachedAssetSummary {
+    const summary = JSON.parse(raw) as CachedAssetSummary
+    if (input.kind === 'script' && input.content) {
+      const paths = scriptPaths(input.content)
+      if (paths)
+        summary.pathChecks = paths
+    }
+    return summary
+  }
+
   function analyzeAsset(input: AssetAnalyzeInput): CachedAssetSummary {
-    return JSON.parse(bindings.analyzeAssetJson(JSON.stringify(input))) as CachedAssetSummary
+    return readAssetSummary(input, bindings.analyzeAssetJson(JSON.stringify(input)))
   }
 
   async function analyzeAssetAsync(input: AssetAnalyzeInput): Promise<CachedAssetSummary> {
@@ -325,7 +353,7 @@ export function createEngineApi(bindings: EngineBindings & {
     const raw = bindings.analyzeAssetJsonAsync
       ? await bindings.analyzeAssetJsonAsync(json)
       : bindings.analyzeAssetJson(json)
-    return JSON.parse(raw) as CachedAssetSummary
+    return readAssetSummary(input, raw)
   }
 
   function extractPageSnapshot(input: PageSnapshotInput): PageSnapshot {
@@ -1405,7 +1433,8 @@ export function createEngineApi(bindings: EngineBindings & {
         return (await runLayer2(cruxResolved ?? null)).out
 
       if (config.browser && effectiveLayer === 'auto') {
-        const prof = profile ?? config.browser.extractProfile?.(finalUrl, html, manifest)
+        const baseProfile = profile ?? config.browser.extractProfile?.(finalUrl, html, manifest)
+        const prof = baseProfile && withScriptPaths(baseProfile, cachedAssets)
         const fp = jsFingerprint ?? config.browser.fingerprint(finalUrl, html, manifest, prof)
         const vKey = verdictKey ?? `${formFactor}:${fp}`
         const oKey = originKey ?? `${formFactor}:${origin}`
@@ -1424,7 +1453,7 @@ export function createEngineApi(bindings: EngineBindings & {
         const checkText = !fieldPaint && candidate === 'text' && lcp != null
         let pageOnly = false
         const accept = (v: BundleBrowserVerdict) => {
-          if (!acceptCls(v) || (acceptPaint && !acceptPaint(v)))
+          if (!sameScriptBranch(finalUrl, prof, v) || !acceptCls(v) || (acceptPaint && !acceptPaint(v)))
             return false
           if (checkText) {
             if (pageOnly && v.jsFingerprint !== fp)
@@ -1519,10 +1548,10 @@ export function createEngineApi(bindings: EngineBindings & {
             break
         }
 
-        const pool = canRunBrowser(oKey) ? undefined : await getOriginPool(oKey)
         if (canRunBrowser(oKey))
           return runLayer2Tracked(vKey, oKey, cruxResolved ?? null, fp, prof, out.stats.elementCount)
-        if (pool?.length) {
+        const pool = (await getOriginPool(oKey)).filter(v => sameScriptBranch(finalUrl, prof, v))
+        if (pool.length) {
           const fallback = prof && config.browser.matchVerdict
             ? (config.browser.matchVerdict(prof, pool, {
                 elementCount: out.stats.elementCount,
@@ -1536,7 +1565,9 @@ export function createEngineApi(bindings: EngineBindings & {
       }
 
       out.layer = 'static'
-      out.browserProvenance = { layer: 'static' }
+      out.browserProvenance = config.browser && effectiveLayer === 'auto'
+        ? { layer: 'static', budgetFallback: true }
+        : { layer: 'static' }
       out.lhr.timing.total = Math.round((performance.now() - t0) * 100) / 100
       overrides.onDocument?.(html, finalUrl)
       return out
