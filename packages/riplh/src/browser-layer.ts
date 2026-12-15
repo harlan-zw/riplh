@@ -665,6 +665,23 @@ function base64ToBytes(b64: string): Uint8Array {
 }
 
 const textDecoder = new TextDecoder('utf-8', { fatal: false })
+const assetDecoder = new TextDecoder('utf-8', { fatal: true })
+
+function readAssetBody(body: string, base64Encoded: boolean) {
+  if (!base64Encoded)
+    return { bodyText: body, decodedBytes: utf8Length(body) }
+
+  const bytes = base64ToBytes(body)
+  try {
+    return { bodyText: assetDecoder.decode(bytes), decodedBytes: bytes.byteLength }
+  }
+  catch (error) {
+    // Binary responses can still be replayed verbatim, but cannot be analyzed as UTF-8.
+    if (!(error instanceof TypeError))
+      throw error
+    return { bodyText: '', decodedBytes: bytes.byteLength }
+  }
+}
 
 function getRegistrableDomain(urlOrHost: string): string {
   let host = urlOrHost
@@ -1730,6 +1747,33 @@ function escapeCdpUrlPattern(url: string): string {
   return url.replace(/[\\*?]/g, '\\$&')
 }
 
+async function replayPatterns(cache: SiteAssetCache, origin: string) {
+  if (!cache.getHttpResponse)
+    return
+  if (cache.listHttpResponseUrls) {
+    try {
+      const prefix = `${origin}/`
+      const patterns = []
+      for (const url of await cache.listHttpResponseUrls()) {
+        if (url !== origin && !url.startsWith(prefix))
+          continue
+        patterns.push({ urlPattern: escapeCdpUrlPattern(url), requestStage: 'Request' })
+        if (patterns.length === 100)
+          break
+      }
+      return patterns.length ? patterns : undefined
+    }
+    catch {
+      // A missing cache index still permits lookups by URL.
+    }
+  }
+  const urlPattern = `${escapeCdpUrlPattern(origin)}/*`
+  return [
+    { urlPattern, resourceType: 'Stylesheet', requestStage: 'Request' },
+    { urlPattern, resourceType: 'Script', requestStage: 'Request' },
+  ]
+}
+
 function inferImageFormat(
   contentType: string | null | undefined,
   url: string,
@@ -1807,9 +1851,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
     options.includeAgentic === false ? Promise.resolve(null) : fetchSiteFile(origin0, '/llms.txt'),
   ]).then(files => ({ files }), (error: unknown) => ({ error }))
 
-  const cachedUrlListPromise = cache.getHttpResponse && cache.listHttpResponseUrls
-    ? Promise.resolve(cache.listHttpResponseUrls()).then(iter => [...iter]).catch(() => undefined)
-    : Promise.resolve(undefined)
+  const patternsPromise = replayPatterns(cache, origin0)
 
   const { browserContextId } = await cdp.send('Target.createBrowserContext', { disposeOnDetach: true }, undefined, { signal })
   const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', browserContextId }, undefined, { signal })
@@ -1938,31 +1980,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
   }
 
   try {
-    const cachedUrls = await cachedUrlListPromise
-    let fetchPatterns: Array<{ urlPattern?: string, resourceType?: string, requestStage: 'Request' }> | undefined
-    if (cache.getHttpResponse) {
-      if (cachedUrls !== undefined) {
-        const originPrefix = `${origin0}/`
-        const originCachedUrls: string[] = []
-        for (const u of cachedUrls) {
-          if (u !== origin0 && !u.startsWith(originPrefix))
-            continue
-          originCachedUrls.push(u)
-          if (originCachedUrls.length >= 100)
-            break
-        }
-        if (originCachedUrls.length > 0) {
-          fetchPatterns = originCachedUrls.map(u => ({ urlPattern: escapeCdpUrlPattern(u), requestStage: 'Request' }))
-        }
-      }
-      else {
-        const originGlob = `${escapeCdpUrlPattern(origin0)}/*`
-        fetchPatterns = [
-          { urlPattern: originGlob, resourceType: 'Stylesheet', requestStage: 'Request' },
-          { urlPattern: originGlob, resourceType: 'Script', requestStage: 'Request' },
-        ]
-      }
-    }
+    const fetchPatterns = await patternsPromise
 
     // Chrome spends CPU enforcing the slowdown even while waiting for HTML.
     // Pause in our observer so the first inline script cannot race the rate change.
@@ -2652,8 +2670,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
         const isHero = Boolean(lcpUrl && reqUrl === lcpUrl)
         try {
           const b = await cdp.send('Network.getResponseBody', { requestId: req.requestId }, sessionId, { timeoutMs: 4000, signal })
-          const bodyText = b.base64Encoded ? '' : String(b.body ?? '')
-          const decodedBytes = b.base64Encoded ? base64ToBytes(b.body).byteLength : utf8Length(bodyText)
+          const { bodyText, decodedBytes } = readAssetBody(String(b.body ?? ''), b.base64Encoded)
           const transferBytes = req.encodedDataLength || decodedBytes
 
           const reqHeaders = req.headers || {}

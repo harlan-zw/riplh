@@ -78,12 +78,13 @@ function recordBrowserScore(budget: OriginBudget, url: string, score: number): v
 function estimateTransferBytes(
   contentLengthHeader: string | null | undefined,
   contentEncodingHeader: string | null | undefined,
-  decodedBytes: number,
+  decoded: number | string,
   kind: 'html' | 'stylesheet' | 'script' | 'other',
 ): number {
   const cl = Number(contentLengthHeader)
   if (Number.isFinite(cl) && cl > 0)
     return cl
+  const decodedBytes = typeof decoded === 'string' ? utf8Length(decoded) : decoded
   const enc = contentEncodingHeader?.toLowerCase() ?? ''
   if (enc.includes('br') || enc.includes('zstd')) {
     const ratio = kind === 'stylesheet' ? 0.14 : kind === 'html' ? 0.20 : kind === 'script' ? 0.26 : 0.25
@@ -232,9 +233,9 @@ async function fetchWithDeadline(
   }
 }
 
-async function readBoundedText(res: Response, maxBytes: number): Promise<string> {
+async function readBoundedText(res: Response, maxBytes: number) {
   const bytes = await readBoundedBytes(res, maxBytes)
-  return textDecoder.decode(bytes)
+  return { content: textDecoder.decode(bytes), decodedBytes: bytes.byteLength }
 }
 
 async function readBoundedBytes(res: Response, maxBytes: number): Promise<Uint8Array> {
@@ -680,7 +681,7 @@ export function createEngineApi(bindings: EngineBindings & {
             out = { status: res.status, content: '' }
           }
           else {
-            const content = await readBoundedText(res, MAX_SITE_FILE_BYTES)
+            const { content } = await readBoundedText(res, MAX_SITE_FILE_BYTES)
             out = { status: res.status, content }
           }
           await cache.setSiteFile?.(origin, path, out)
@@ -766,11 +767,11 @@ export function createEngineApi(bindings: EngineBindings & {
             entry = { ...hit, summary, responseHeaders, cachedAt }
           }
           else if (response.ok) {
-            const content = await readBoundedText(response, MAX_TEXT_SUBRESOURCE_BYTES)
+            const { content, decodedBytes } = await readBoundedText(response, MAX_TEXT_SUBRESOURCE_BYTES)
             const transferBytes = estimateTransferBytes(
               response.headers.get('content-length'),
               response.headers.get('content-encoding'),
-              content.length,
+              decodedBytes,
               'stylesheet',
             )
             const [summary, contentHash] = await Promise.all([
@@ -779,7 +780,7 @@ export function createEngineApi(bindings: EngineBindings & {
                 kind: 'stylesheet',
                 content,
                 transferBytes,
-                decodedBytes: content.length,
+                decodedBytes,
                 statusCode: response.status,
                 cacheControl: responseHeaders['cache-control'],
                 expires: responseHeaders.expires,
@@ -854,7 +855,7 @@ export function createEngineApi(bindings: EngineBindings & {
         catch {}
         const scriptTimeout = Math.min(timeoutMs, isFirstParty ? 4000 : 2500)
         const { response: r, clear } = await fetchWithDeadline(fetcher, src, { headers: { 'user-agent': MOBILE_UA } }, scriptTimeout)
-        let content: string
+        let body
         const scriptHeaders: Record<string, string> = {}
         try {
           if (!r.ok) {
@@ -862,7 +863,7 @@ export function createEngineApi(bindings: EngineBindings & {
             failedUrls.add(src)
             return undefined
           }
-          content = await readBoundedText(r, MAX_TEXT_SUBRESOURCE_BYTES)
+          body = await readBoundedText(r, MAX_TEXT_SUBRESOURCE_BYTES)
           r.headers.forEach((v, k) => {
             scriptHeaders[k.toLowerCase()] = v
           })
@@ -870,10 +871,11 @@ export function createEngineApi(bindings: EngineBindings & {
         finally {
           clear()
         }
+        const { content, decodedBytes } = body
         const transferBytes = estimateTransferBytes(
           scriptHeaders['content-length'],
           scriptHeaders['content-encoding'],
-          content.length,
+          decodedBytes,
           'script',
         )
         const summary = await analyzeAssetAsync({
@@ -881,7 +883,7 @@ export function createEngineApi(bindings: EngineBindings & {
           kind: 'script',
           content,
           transferBytes,
-          decodedBytes: content.length,
+          decodedBytes,
           statusCode: r.status,
           cacheControl: scriptHeaders['cache-control'] ?? null,
           expires: scriptHeaders.expires ?? null,
@@ -1402,7 +1404,7 @@ export function createEngineApi(bindings: EngineBindings & {
       const htmlTransferBytes = estimateTransferBytes(
         headers['content-length'],
         headers['content-encoding'],
-        html.length,
+        html,
         'html',
       )
 
