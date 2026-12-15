@@ -142,7 +142,7 @@ pub fn compute_layout(
       && (el.attr("src").is_some_and(|s| !s.is_empty() && !s.starts_with("data:"))
         || el.attr("srcset").is_some_and(|s| !s.trim().is_empty()));
     let is_text_hero = matches!(el.tag.as_str(), "h1" | "h2" | "h3" | "p" | "blockquote" | "figcaption" | "li")
-      && !doc.visible_text(nid).is_empty();
+      && doc.visible_char_count(nid, 1) > 0;
     if (is_img || is_text_hero)
       && best_hero.is_none_or(|(_, best_area, _)| vis_area > best_area) {
         best_hero = Some((nid, vis_area, is_img));
@@ -587,7 +587,7 @@ fn run_taffy_pass(
         let mut max_chars = 8usize;
         for opt_id in doc.descendants(dom_id) {
           if doc.element(opt_id).is_some_and(|e| e.tag == "option") {
-            let n = doc.visible_text(opt_id).chars().count();
+            let n = doc.visible_char_count(opt_id, usize::MAX);
             if n > max_chars {
               max_chars = n;
             }
@@ -609,8 +609,7 @@ fn run_taffy_pass(
           tstyle.size.height = length((lh * 2.0 + 12.0).max(48.0));
         }
       } else {
-        let txt = doc.visible_text(dom_id);
-        let char_count = txt.chars().count();
+        let char_count = doc.visible_char_count(dom_id, usize::MAX);
         if char_count > 0 {
           let est_w = (char_count as f32 * fs * 0.55).min(viewport_w);
           let lines = ((char_count as f32 * fs * 0.55) / viewport_w.max(60.0)).ceil().max(1.0);

@@ -2044,7 +2044,7 @@ fn rule_link_in_text_block(doc: &Document, styles: &StyleEngine) -> A11yRuleOutc
         continue;
       }
     // Skip icon-only links with no visible text
-    if doc.visible_text(id).trim().is_empty() {
+    if doc.visible_char_count(id, 1) == 0 {
       continue;
     }
     // Exact axe-core `isInTextBlock(node, { noLengthCompare: false, includeInlineBlock: false })`
@@ -2183,7 +2183,7 @@ fn find_text_block_parent(
     for child in doc.children(cur) {
       if child == target {
         *saw_target = true;
-        *widget_len += doc.visible_text(child).trim().chars().count();
+        *widget_len += doc.visible_char_count(child, usize::MAX);
         continue;
       }
       if let Some(txt) = doc.nodes[child].as_text() {
@@ -2219,7 +2219,7 @@ fn find_text_block_parent(
       }
       // Widget siblings contribute to `widgetText`, NOT `parentText`!
       if is_widget_role(effective_role(el), &el.tag) {
-        *widget_len += doc.visible_text(child).trim().chars().count();
+        *widget_len += doc.visible_char_count(child, usize::MAX);
         continue;
       }
       if walk(doc, styles, child, target, saw_target, parent_len, widget_len) {
@@ -2394,7 +2394,7 @@ fn closest_ancestor_is_widget(doc: &Document, id: NodeId) -> bool {
 }
 
 fn has_accessible_subtree_text(doc: &Document, styles: &StyleEngine, id: NodeId) -> bool {
-  if !doc.visible_text(id).trim().is_empty() {
+  if doc.visible_char_count(id, 1) > 0 {
     return true;
   }
   for desc in doc.descendants(id) {
