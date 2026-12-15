@@ -1,12 +1,4 @@
-import {
-  analyzeAsset,
-  audit,
-  auditChecksAsync,
-  auditHtml,
-  extractPageSnapshot,
-  extractSubresourceManifest,
-  finalizePageAudit,
-} from 'riplh'
+import { analyzeAsset, audit, auditAsync, auditHtml, extractPageSnapshot, extractSubresourceManifest, finalizePageAudit } from 'riplh'
 
 export default {
   async fetch(request: Request): Promise<Response> {
@@ -24,8 +16,8 @@ export default {
     }
 
     if (url.pathname === '/checks' && request.method === 'POST') {
-      const body = await request.json() as Parameters<typeof auditChecksAsync>[0]
-      return Response.json(await auditChecksAsync(body))
+      const body = await request.json() as Parameters<typeof auditAsync>[0]
+      return Response.json(await auditAsync(body, { output: 'checks' }))
     }
 
     if (url.pathname === '/manifest' && request.method === 'POST') {

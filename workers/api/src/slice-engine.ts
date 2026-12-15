@@ -25,16 +25,7 @@ import type {
   SlicePageTarget,
   WorkerEnv,
 } from './types.js'
-import {
-  analyzeAsset,
-  audit,
-  createAuditor,
-  extractPageSnapshot,
-  extractSubresourceManifest,
-  finalizePageAudit,
-  isHtmlContentType,
-  readCachePolicy,
-} from 'riplh'
+import { analyzeAsset, audit, createAuditor, extractPageSnapshot, extractSubresourceManifest, finalizePageAudit, isHtmlContentType, readCachePolicy } from 'riplh'
 import {
   applyBundleVerdict,
   computeJsFingerprint,

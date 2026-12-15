@@ -20,32 +20,49 @@ The Node.js entry loads native NAPI platform binaries (`@riplh/rust-*`). If a se
 
 ## Quickstart
 
-```ts
-import { auditHtml, createAuditor } from 'riplh'
+Audit HTML without network requests. The default result includes a Lighthouse report and axe results.
 
-const report = auditHtml(
-  'https://example.com/',
-  '<!DOCTYPE html><html lang="en"><head><title>Hi</title></head><body><main><h1>Hi</h1></main></body></html>',
-)
-console.log(report.lhr.categories.seo?.score)
+```ts
+import { audit } from 'riplh'
+
+const page = { url: 'https://example.com/', html: '<title>Pricing</title>' }
+const { lhr } = audit(page)
+console.log(lhr.audits['document-title']?.score) // 1
+```
+
+If you already use Lighthouse, pass `lhr` directly to `generateReport(lhr, 'html')` from `lighthouse`.
+For scores alone, use `audit(page, { output: 'checks' })`. The compact result omits report details.
+Use `options.onlyCategories` to limit checks. Unknown names throw before a URL audit fetches the page.
+
+For one live URL, import `auditUrl` from `riplh`. For multiple pages, reuse the same asset cache.
+
+```ts
+import { createAuditor } from 'riplh'
 
 const auditor = createAuditor()
-const page1 = await auditor.auditUrl('https://example.com/')
-const page2 = await auditor.auditUrl('https://example.com/about')
+try {
+  for (const path of ['/', '/about']) {
+    const { lhr } = await auditor.auditUrl(`https://example.com${path}`)
+    console.log(path, lhr.categories.seo?.score)
+  }
+}
+finally {
+  await auditor.close()
+}
 ```
 
 ## Compact audit results
 
-Use `auditChecks` or `auditChecksAsync` when you only need measurements. Both accept the same input as `audit`.
+For measurements alone, pass `{ output: 'checks' }` to `audit` or `auditAsync`. Both return full reports by default.
 
 ```ts
-import { auditChecksAsync } from 'riplh'
+import { auditAsync } from 'riplh'
 
-const result = await auditChecksAsync({
+const result = await auditAsync({
   url: 'https://example.com/',
   html: '<title>Pricing</title>',
   options: { onlyCategories: ['seo'] },
-})
+}, { output: 'checks' })
 const title = result.checks['document-title']
 if (title)
   console.log(title[0]) // 1
@@ -105,7 +122,20 @@ export default {
 }
 ```
 
-Outside `workerd`, import from `riplh/wasm` and call `await default()` or `initSync()` before auditing.
+In a browser, initialise the standalone module once before the first audit.
+
+```ts
+import init, { audit } from 'riplh/wasm'
+
+await init()
+const { lhr } = audit({ url: location.href, html: document.documentElement.outerHTML })
+console.log(lhr.categories.seo?.score)
+```
+
+If you supply the bytes, use `initSync({ module: bytes })` from `riplh/wasm`.
+Import `createAuditor` and snapshot helpers from the same `riplh/wasm` module.
+In a browser, `auditAsync` still runs on the calling thread.
+Use the [Web Worker example](https://github.com/harlan-zw/riplh/tree/main/examples/wasm-worker) to keep the page responsive during large audits.
 
 ## Two-phase zero-HTML crawling
 

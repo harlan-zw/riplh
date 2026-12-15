@@ -2,22 +2,25 @@ import { unlinkSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { defineBuildConfig } from 'obuild/config'
 
-const rolldown = {
-  external: [/\.\.\/napi\//],
-}
-
-const rolldownWasm = {
-  external: [/\.\.\/wasm\//, /\.\.\/wasm-bundler\//, /\.\.\/napi\//],
-}
-
 export default defineBuildConfig({
-  entries: [
-    { type: 'bundle', input: './src/index.ts', rolldown },
-    { type: 'bundle', input: './src/edge.ts', rolldown: rolldownWasm },
-    { type: 'bundle', input: './src/wasm.ts', rolldown: rolldownWasm },
-    { type: 'bundle', input: './src/browser.ts', rolldown },
-    { type: 'bundle', input: './src/browser-node.ts', rolldown },
-  ],
+  entries: [{
+    type: 'bundle',
+    input: [
+      './src/cache.ts',
+      './src/node-runner.ts',
+      './src/node-pipeline.ts',
+      './src/edge-runner.ts',
+      './src/edge-pipeline.ts',
+      './src/wasm-runner.ts',
+      './src/wasm-pipeline.ts',
+      './src/index.ts',
+      './src/edge.ts',
+      './src/wasm.ts',
+      './src/browser.ts',
+      './src/browser-node.ts',
+    ],
+    rolldown: { external: [/\.\.\/(?:napi|wasm|wasm-bundler)\//] },
+  }],
   hooks: {
     end(ctx) {
       const cwd = ctx?.cwd || process.cwd()

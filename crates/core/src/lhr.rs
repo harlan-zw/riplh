@@ -5,12 +5,15 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::audits::perf::simulated_throttling;
 use crate::audits::{AuditEntry, AuditResult};
 use crate::input::AuditInput;
 use crate::lh_schema::{
   ACCESSIBILITY_REFS, AGENTIC_BROWSING_REFS, BEST_PRACTICES_REFS, CategoryAuditRef,
   LIGHTHOUSE_SCHEMA_VERSION, PERFORMANCE_REFS, SEO_REFS,
 };
+
+const USER_AGENT: &str = concat!("riplh/", env!("CARGO_PKG_VERSION"));
 
 pub trait ScoreableAudit {
   fn audit_score(&self) -> Option<f64>;
@@ -109,7 +112,7 @@ pub fn build_lhr<A: ScoreableAudit>(
     final_displayed_url: final_url,
     fetch_time: timestamp.to_string(),
     gather_mode,
-    user_agent: "riplh/0.1.0 (zero-chrome; workerd-compatible)".to_string(),
+    user_agent: USER_AGENT.to_string(),
     environment,
     config_settings,
     run_warnings,
@@ -244,7 +247,7 @@ fn build_categories(
   }
 
   // Optional Lighthouse Plugin-style category for `gpu-a11y` extra semantic checks (per plugins.md)
-  if input.options.include_semantic {
+  if input.options.wants_semantic() {
     let sem_refs = vec![
       AuditRef { id: "semantic-image-alt-quality".to_string(), weight: 1.0, group: None, acronym: None },
       AuditRef { id: "semantic-aria-label-role-echo".to_string(), weight: 1.0, group: None, acronym: None },
@@ -266,27 +269,78 @@ fn build_categories(
   categories
 }
 
+fn config_settings(input: &AuditInput, is_snapshot: bool) -> Value {
+  let is_desktop = input.options.form_factor.eq_ignore_ascii_case("desktop");
+  let (width, height, dpr) = crate::simulated_viewport(is_desktop);
+  let mut throttling = if is_snapshot {
+    json!({ "rttMs": 0, "throughputKbps": 0, "cpuSlowdownMultiplier": 1 })
+  } else {
+    json!(simulated_throttling(is_desktop))
+  };
+  // Simulation uses RTT and throughput. It applies no DevTools traffic shaping.
+  throttling["requestLatencyMs"] = json!(0);
+  throttling["downloadThroughputKbps"] = json!(0);
+  throttling["uploadThroughputKbps"] = json!(0);
+
+  // Lighthouse requires the browser controls even for already collected inputs.
+  // Report zero wait times and no storage changes for static evaluation.
+  json!({
+    "channel": "riplh",
+    "output": "json",
+    "locale": "en-US",
+    "formFactor": if is_desktop { "desktop" } else { "mobile" },
+    "screenEmulation": {
+      "width": width,
+      "height": height,
+      "mobile": !is_desktop,
+      "deviceScaleFactor": dpr,
+      "disabled": false,
+    },
+    "emulatedUserAgent": false,
+    "throttlingMethod": if is_snapshot { "provided" } else { "simulate" },
+    "throttling": throttling,
+    "onlyCategories": input.options.only_categories,
+    "onlyAudits": null,
+    "skipAudits": null,
+    "auditMode": true,
+    "gatherMode": false,
+    "disableStorageReset": true,
+    "clearStorageTypes": [],
+    "debugNavigation": false,
+    "skipAboutBlank": true,
+    "usePassiveGathering": true,
+    "disableFullPageScreenshot": true,
+    "ignoreStatusCode": false,
+    "blankPage": "about:blank",
+    "maxWaitForFcp": 0,
+    "maxWaitForLoad": 0,
+    "pauseAfterFcpMs": 0,
+    "pauseAfterLoadMs": 0,
+    "networkQuietThresholdMs": 0,
+    "cpuQuietThresholdMs": 0,
+    "blockedUrlPatterns": null,
+    "additionalTraceCategories": null,
+    "extraHeaders": null,
+    "precomputedLanternData": null,
+  })
+}
+
 fn build_lhr_meta(input: &AuditInput, elapsed_ms: f64) -> (String, String, Value, Value, Value, Value, Value) {
   let is_snapshot = input.options.gather_mode.eq_ignore_ascii_case("snapshot");
   let final_url = input.effective_url().to_string();
   let gather_mode = if is_snapshot { "snapshot" } else { "navigation" }.to_string();
   let environment = json!({
-    "hostUserAgent": "riplh/0.1.0",
-    "networkUserAgent": "riplh/0.1.0",
-    "benchmarkIndex": 1000,
+    "hostUserAgent": USER_AGENT,
+    "networkUserAgent": USER_AGENT,
+    "benchmarkIndex": 0, // Static audits collect no Chrome CPU benchmark.
     "credits": {
-      "axe-core": "4.14.0-ssr",
+      "axe-core": "4.14.1-ssr",
       "ard": "1.0",
       "taffy": "0.7",
       "oxc_parser": "0.56"
     }
   });
-  let config_settings = json!({
-    "formFactor": input.options.form_factor,
-    "throttlingMethod": if is_snapshot { "provided" } else { "simulate" },
-    "channel": "riplh",
-    "locale": "en-US",
-  });
+  let config_settings = config_settings(input, is_snapshot);
   let category_groups = json!({
     "metrics": { "title": "Metrics" },
     "insights": { "title": "Insights" },

@@ -125,6 +125,15 @@ struct Evaluated {
   run_warnings: Vec<String>,
 }
 
+// CSS, layout, image selection and the Lighthouse report use the same device.
+fn simulated_viewport(is_desktop: bool) -> (u16, u16, f64) {
+  if is_desktop {
+    (1350, 940, 1.0)
+  } else {
+    (412, 823, 1.75)
+  }
+}
+
 fn evaluate(input: &AuditInput, mut doc: Document) -> Evaluated {
   let js = analyze_scripts(&doc, input);
   if !js.prepaint.mutations.is_empty() {
@@ -136,7 +145,7 @@ fn evaluate(input: &AuditInput, mut doc: Document) -> Evaluated {
   }
 
   let is_desktop = input.options.form_factor.eq_ignore_ascii_case("desktop");
-  let (vw, vh) = if is_desktop { (1350.0f32, 940.0f32) } else { (412.0f32, 823.0f32) };
+  let (vw, vh, dpr) = simulated_viewport(is_desktop);
 
   let want_cat = |name| input.options.wants_category(name);
   let want_seo = want_cat("seo");
@@ -145,8 +154,9 @@ fn evaluate(input: &AuditInput, mut doc: Document) -> Evaluated {
   let want_perf = want_cat("performance");
   let agentic_category = want_cat("agentic-browsing");
   let want_agentic = input.options.include_agentic && agentic_category;
-  let css_needed = input.options.include_css && (want_a11y || want_perf || want_bp || agentic_category);
-  if css_needed || want_a11y || want_agentic || want_perf || want_seo {
+  let want_semantic = input.options.wants_semantic();
+  let css_needed = input.options.include_css && (want_a11y || want_perf || want_bp || agentic_category || want_semantic);
+  if css_needed || want_a11y || want_agentic || want_perf || want_seo || want_semantic {
     doc.prepare_for_audit();
   }
 
@@ -181,7 +191,6 @@ fn evaluate(input: &AuditInput, mut doc: Document) -> Evaluated {
   );
 
   // Sniff 24-byte image headers from any provided `headerBytesB64` resources
-  let dpr = if is_desktop { 1.0 } else { 1.75 };
   let img_metas = collect_sniffed_images(&doc, input, vw as f64, js.head_adds_dark, dpr);
 
   // Run Taffy 2D layout + 2-pass Image-Shift CLS
@@ -189,8 +198,8 @@ fn evaluate(input: &AuditInput, mut doc: Document) -> Evaluated {
     &doc,
     &styles,
     &img_metas,
-    vw,
-    vh,
+    vw.into(),
+    vh.into(),
     input.options.include_layout && css_needed,
   );
 
@@ -239,7 +248,7 @@ fn evaluate(input: &AuditInput, mut doc: Document) -> Evaluated {
   }
 
   // 6. Opt-in semantic checks (`gpu-a11y` plugin category)
-  if input.options.include_semantic {
+  if want_semantic {
     for a in audits::semantic::run_semantic_audits(&doc, &styles) {
       audit_map.insert(a.id.clone(), a);
     }
@@ -298,6 +307,22 @@ fn run_audit_with_document(input: &AuditInput, doc: Document) -> FullAuditOutput
     needs_browser,
     run_warnings,
   } = evaluate(input, doc);
+  let timestamp = input
+    .fetch_time
+    .as_deref()
+    .unwrap_or("2026-12-03T00:00:00.000Z");
+  let axe = if input.options.include_axe {
+    build_axe_results(&doc, input.effective_url(), timestamp, &a11y_outcomes)
+  } else {
+    axe::empty_axe_results(input.effective_url(), timestamp)
+  };
+  let element_count = doc.element_count;
+  let max_dom_depth = doc.max_depth;
+  let stylesheets_parsed = doc.inline_styles.len() + input.stylesheets.len();
+  // Free the DOM and rule findings before allocating the remaining report metadata.
+  drop(doc);
+  drop(a11y_outcomes);
+
   // 7. Emit every audit in the Lighthouse registry, including opted-out audits with `score: None`.
   for &audit_id in ALL_AUDITS {
     let key = audit_id.as_str();
@@ -317,23 +342,14 @@ fn run_audit_with_document(input: &AuditInput, doc: Document) -> FullAuditOutput
     }
   }
 
-  let timestamp = input
-    .fetch_time
-    .as_deref()
-    .unwrap_or("2026-12-03T00:00:00.000Z");
-  let axe = if input.options.include_axe {
-    build_axe_results(&doc, input.effective_url(), timestamp, &a11y_outcomes)
-  } else {
-    axe::empty_axe_results(input.effective_url(), timestamp)
-  };
   let lhr = build_lhr(input, audit_map, timestamp, 0.0, run_warnings);
 
   let (agentic_passed, agentic_applicable) = lhr.agentic_counts();
   let stats = AuditStats {
     html_bytes: input.html.len(),
-    element_count: doc.element_count,
-    max_dom_depth: doc.max_depth,
-    stylesheets_parsed: doc.inline_styles.len() + input.stylesheets.len(),
+    element_count,
+    max_dom_depth,
+    stylesheets_parsed,
     agentic_passed,
     agentic_applicable,
     ssr_image_cls,
@@ -893,6 +909,67 @@ mod tests {
   }
 
   #[test]
+  fn reports_the_effective_device_and_requested_categories() {
+    for (factor, width, height, dpr) in [("mobile", 412, 823, 1.75), ("desktop", 1350, 940, 1.0)] {
+      let mut input = minimal_input("<title>Title</title>");
+      input.options.form_factor = factor.to_string();
+      input.options.only_categories = Some(vec!["seo".to_string()]);
+      let report = run_audit(&input).lhr;
+      let settings = &report.config_settings;
+      assert_eq!(settings["onlyCategories"], serde_json::json!(["seo"]));
+      assert_eq!(settings["formFactor"], factor);
+      let screen = &settings["screenEmulation"];
+      assert_eq!(screen["width"], width);
+      assert_eq!(screen["height"], height);
+      assert_eq!(screen["deviceScaleFactor"], dpr);
+      assert_eq!(screen["mobile"], factor == "mobile");
+      assert_eq!(
+        report.user_agent,
+        format!("riplh/{}", env!("CARGO_PKG_VERSION"))
+      );
+      assert_eq!(report.environment["hostUserAgent"], report.user_agent);
+    }
+  }
+
+  #[test]
+  fn snapshot_reports_no_network_or_cpu_slowdown() {
+    let mut input = minimal_input("<title>Title</title>");
+    input.options.gather_mode = "snapshot".to_string();
+    let report = run_audit(&input).lhr;
+    assert_eq!(report.gather_mode, "snapshot");
+    let settings = &report.config_settings;
+    assert_eq!(settings["throttlingMethod"], "provided");
+    assert_eq!(
+      settings["throttling"],
+      serde_json::json!({
+        "rttMs": 0,
+        "throughputKbps": 0,
+        "cpuSlowdownMultiplier": 1,
+        "requestLatencyMs": 0,
+        "downloadThroughputKbps": 0,
+        "uploadThroughputKbps": 0,
+      })
+    );
+  }
+
+  #[test]
+  fn navigation_reports_the_simulated_network_and_cpu_to_lighthouse() {
+    for (form_factor, rtt_ms, throughput_kbps, cpu_multiplier) in [
+      ("mobile", 150.0, 1638.4, 4.0),
+      ("desktop", 40.0, 10240.0, 1.0),
+    ] {
+      let mut input = minimal_input("<title>Test</title>");
+      input.options.form_factor = form_factor.to_string();
+      let settings = run_audit(&input).lhr.config_settings;
+      assert_eq!(settings["throttlingMethod"], "simulate");
+      let throttling = &settings["throttling"];
+      assert_eq!(throttling["rttMs"], rtt_ms);
+      assert_eq!(throttling["throughputKbps"], throughput_kbps);
+      assert_eq!(throttling["cpuSlowdownMultiplier"], cpu_multiplier);
+    }
+  }
+
+  #[test]
   fn spa_detection_counts_visible_characters_and_shares_the_css_decision() {
     for (body, sparse) in [
       ("界".repeat(149), true),
@@ -1001,6 +1078,32 @@ mod tests {
       "div#gallery > img:nth-of-type(1)", "div#gallery > img:nth-of-type(3)",
       r#"img[id="3:foo.bar"]"#, "img#normal", r#"img[id="a\"b\\c"]"#,
     ]);
+  }
+
+  #[test]
+  fn axe_keeps_both_failures_and_manual_reviews_for_the_same_rule() {
+    let out = run_audit(&minimal_input(
+      r#"<body><button id="bad" aria-expanded="invalid">A</button><button id="check" aria-describedby="missing">B</button></body>"#,
+    ));
+    let rule = "aria-valid-attr-value";
+    let failed = out.axe.violations.iter().find(|v| v.id == rule).unwrap();
+    let review = out.axe.incomplete.iter().find(|v| v.id == rule).unwrap();
+    assert_eq!(failed.nodes[0].target, ["button#bad"]);
+    assert_eq!(review.nodes[0].target, ["button#check"]);
+    assert!(!out.axe.passes.iter().any(|v| v.id == rule));
+  }
+
+  #[test]
+  fn lighthouse_and_axe_keep_the_same_truncated_unicode_snippet() {
+    let prefix = "猫".repeat(79);
+    let input = minimal_input(&format!("<body><img src='{prefix}&quot;more'></body>"));
+    let out = run_audit(&input);
+    let node = &out.lhr.audits["image-alt"].details.as_ref().unwrap()["items"][0]["node"];
+    let images = out.axe.violations.iter().find(|v| v.id == "image-alt").unwrap();
+    assert_eq!(node["snippet"], format!(r#"<img src="{prefix}&quot;...">"#));
+    assert_eq!(node["snippet"], images.nodes[0].html);
+    assert_eq!(node["selector"], images.nodes[0].target[0]);
+    assert_eq!(node["explanation"], images.nodes[0].failure_summary);
   }
 
   #[test]

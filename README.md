@@ -85,22 +85,35 @@ pnpm add riplh
 
 ### Quickstart
 
-Audit raw HTML in memory with zero network calls, or reuse a shared auditor across URLs:
+Audit HTML without network requests. The default result includes a Lighthouse report and axe results.
 
 ```ts
-import { auditHtml, createAuditor } from 'riplh'
+import { audit } from 'riplh'
 
-// 1. Audit raw HTML in memory (zero network)
-const report = auditHtml(
-  'https://example.com/',
-  '<!DOCTYPE html><html lang="en"><head><title>Hi</title></head><body><main><h1>Hi</h1></main></body></html>',
-)
-console.log(report.lhr.categories.seo?.score)
+const page = { url: 'https://example.com/', html: '<title>Pricing</title>' }
+const { lhr } = audit(page)
+console.log(lhr.audits['document-title']?.score) // 1
+```
 
-// 2. Audit live URLs with site-wide asset caching
+If you already use Lighthouse, pass `lhr` directly to `generateReport(lhr, 'html')` from `lighthouse`.
+For scores alone, use `audit(page, { output: 'checks' })`. The compact result omits report details.
+Use `options.onlyCategories` to limit checks. Unknown names throw before a URL audit fetches the page.
+
+For one live URL, import `auditUrl` from `riplh`. For multiple pages, reuse the same asset cache.
+
+```ts
+import { createAuditor } from 'riplh'
+
 const auditor = createAuditor()
-const page1 = await auditor.auditUrl('https://example.com/')
-const page2 = await auditor.auditUrl('https://example.com/about')
+try {
+  for (const path of ['/', '/about']) {
+    const { lhr } = await auditor.auditUrl(`https://example.com${path}`)
+    console.log(path, lhr.categories.seo?.score)
+  }
+}
+finally {
+  await auditor.close()
+}
 ```
 
 ### CLI
@@ -231,7 +244,20 @@ export default {
 }
 ```
 
-Outside `workerd` (such as browsers or standalone WASM runtimes), import from `riplh/wasm` and call `await default()` or `initSync()` before auditing.
+In a browser, initialise the standalone module once before the first audit.
+
+```ts
+import init, { audit } from 'riplh/wasm'
+
+await init()
+const { lhr } = audit({ url: location.href, html: document.documentElement.outerHTML })
+console.log(lhr.categories.seo?.score)
+```
+
+If you supply the bytes, use `initSync({ module: bytes })` from `riplh/wasm`.
+Import `createAuditor` and snapshot helpers from the same `riplh/wasm` module.
+In a browser, `auditAsync` still runs on the calling thread.
+Use the [Web Worker example](./examples/wasm-worker/) to keep the page responsive during large audits.
 
 ### Rust crate
 
@@ -239,21 +265,26 @@ Use the `riplh` crate directly in Rust projects. See [crates/core/README.md](./c
 
 ## API Reference
 
+Use `riplh` for supplied HTML, live URLs, asset analysis and snapshots.
+The shared auditor exposes `auditUrl`, `cache` and `close`.
+Import cache helpers from `riplh/cache` to avoid loading the audit engine.
+
 | Export | Entry | Purpose |
 | --- | --- | --- |
 | `auditHtml(url, html)` | `riplh`, `riplh/wasm` | Synchronously audit raw HTML with default options. |
 | `audit(input)` | `riplh`, `riplh/wasm` | Synchronously audit HTML with headers, assets, CrUX, and `AuditOptions`. |
-| `auditChecks(input)` | `riplh`, `riplh/wasm` | Return category scores, executed checks, warnings and browser signals without building full reports. |
-| `auditChecksAsync(input)` | `riplh`, `riplh/wasm` | Run the compact audit on the Node worker pool. WASM runs synchronously and returns a promise. |
+| `audit(input, { output: 'checks' })` | `riplh`, `riplh/wasm` | Return category scores, executed checks, warnings and browser signals without building full reports. |
+| `auditAsync(input, { output: 'checks' })` | `riplh`, `riplh/wasm` | Run the compact audit on the Node worker pool. WASM runs synchronously and returns a promise. |
 | `auditUrl(url, options?)` | `riplh`, `riplh/wasm` | Fetch a live URL, probe subresources, and return a `FullAuditOutput`. |
 | `createAuditor(config?)` | `riplh`, `riplh/wasm` | Create a reusable auditor with a `SiteAssetCache`, custom `fetch`, and CrUX resolver. |
 | `extractPageSnapshot(input)` | `riplh`, `riplh/wasm` | Extract a compact zero-HTML `PageSnapshot` and subresource manifest. |
 | `extractSubresourceManifest(input)` | `riplh`, `riplh/wasm` | Discover unique stylesheet, script, image, and preload URLs from HTML. |
 | `analyzeAsset(input)` | `riplh`, `riplh/wasm` | Analyze one stylesheet, script, or image into a reusable `CachedAssetSummary`. |
 | `finalizePageAudit(input)` | `riplh`, `riplh/wasm` | Merge a `PageSnapshot` with cached assets, site files, and optional CrUX data. |
-| `auditAsync`, `auditHtmlAsync`, `analyzeAssetAsync`, `extractPageSnapshotAsync`, `extractSubresourceManifestAsync`, `finalizePageAuditAsync` | `riplh` (Node) | Async libuv-threadpool variants of the synchronous Rust calls. |
+| `auditAsync`, `auditHtmlAsync` | `riplh`, `riplh/wasm` | Node uses the worker pool. WASM runs synchronously and returns a promise. |
+| `analyzeAssetAsync`, `extractPageSnapshotAsync`, `extractSubresourceManifestAsync`, `finalizePageAuditAsync` | `riplh` (Node) | Async libuv-threadpool variants of the synchronous Rust calls. |
 | `registerStylesheet`, `registerStylesheetAsync`, `hasStylesheet`, `clearStylesheetCache` | `riplh` (Node) | Manage the native Rust parsed-stylesheet cache by content hash. |
-| `createMemoryCache()`, `isHtmlContentType(header)`, `readCachePolicy(headers)` | `riplh`, `riplh/wasm` | In-memory asset cache and HTTP response helpers for custom crawlers. |
+| `createMemoryCache()`, `isHtmlContentType(header)`, `readCachePolicy(headers, nowMs)` | `riplh`, `riplh/cache` | In-memory asset cache and HTTP response helpers for custom crawlers. |
 | `createBrowserLayer(target, options?)`, `computeJsFingerprint(...)`, `extractBundleProfile(...)`, `computeBundleDiffScore(...)`, `matchBundleVerdict(...)` | `riplh/browser` | Treeshakable Layer 2 CDP adapter (`env.BROWSER`, `{ wsUrl }`, or custom transport) and JS-fingerprint deduping. |
 | `launchBrowser(options?)`, `findChromeExecutable()` | `riplh/browser/node` | Discover and launch local `chrome-headless-shell` or Chrome for Layer 2 in Node.js. |
 | `default`, `initSync` | `riplh/wasm` | Initialize the standalone WebAssembly module outside `workerd`. |

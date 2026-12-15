@@ -198,11 +198,31 @@ pub struct AuditOptions {
   /// Lighthouse gatherMode: "navigation" (default) or "snapshot" (pure DOM, no perf metrics)
   #[serde(default = "default_navigation")]
   pub gather_mode: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "parse_categories")]
   pub only_categories: Option<Vec<String>>,
 }
 
+fn parse_categories<'de, D: serde::Deserializer<'de>>(
+  deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+  use crate::lh_schema::AUDIT_CATEGORIES;
+  let categories = Option::<Vec<String>>::deserialize(deserializer)?;
+  for name in categories.as_deref().unwrap_or_default() {
+    if !AUDIT_CATEGORIES.iter().any(|id| id.eq_ignore_ascii_case(name)) {
+      return Err(serde::de::Error::custom(format_args!(
+        "onlyCategories includes an unknown category {name:?}. Use one of {}.",
+        AUDIT_CATEGORIES.join(", ")
+      )));
+    }
+  }
+  Ok(categories)
+}
+
 impl AuditOptions {
+  pub(crate) fn wants_semantic(&self) -> bool {
+    self.include_semantic && self.wants_category("lighthouse-plugin-semantic-a11y")
+  }
+
   pub(crate) fn wants_category(&self, name: &str) -> bool {
     self.only_categories.as_ref().is_none_or(|list| list.iter().any(|c| c.eq_ignore_ascii_case(name)))
   }
@@ -287,5 +307,19 @@ impl AuditInput {
         decoded_bytes
       }
     })
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::AuditOptions;
+
+  #[test]
+  fn only_categories_reports_unknown_names() {
+    let error = serde_json::from_str::<AuditOptions>(r#"{"onlyCategories":["seoo"]}"#)
+      .unwrap_err()
+      .to_string();
+    assert!(error.contains("onlyCategories"));
+    assert!(error.contains("seoo"));
   }
 }

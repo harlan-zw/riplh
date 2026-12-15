@@ -170,6 +170,15 @@ pub enum LighthouseAuditId {
 pub const LIGHTHOUSE_SCHEMA_VERSION: &str = "13.7.0";
 pub const TOTAL_LIGHTHOUSE_AUDITS: usize = 162;
 
+pub const AUDIT_CATEGORIES: &[&str] = &[
+  "accessibility",
+  "agentic-browsing",
+  "best-practices",
+  "lighthouse-plugin-semantic-a11y",
+  "performance",
+  "seo",
+];
+
 pub const ALL_AUDITS: &[LighthouseAuditId] = &[
   LighthouseAuditId::Accesskeys,
   LighthouseAuditId::AgentAccessibilityTree,

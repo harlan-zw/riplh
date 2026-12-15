@@ -34,6 +34,10 @@
       },
       "default": "./dist/index.mjs"
     },
+    "./cache": {
+      "types": "./dist/cache.d.mts",
+      "default": "./dist/cache.mjs"
+    },
     "./browser": {
       "types": "./dist/browser.d.mts",
       "default": "./dist/browser.mjs"
@@ -68,7 +72,7 @@
     "build": "obuild",
     "build:native": "pnpm --dir ../../crates/node run build:platform",
     "build:edge": "node ../../scripts/build-wasm-edge.mjs --target web --out-dir ../../packages/riplh/wasm --out-name riplh_edge && node ../../scripts/build-wasm-edge.mjs --target bundler --out-dir ../../packages/riplh/wasm-bundler --out-name riplh_edge",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p test/consumer && tsc -p test/consumer --customConditions workerd",
     "dev:prepare": "obuild --stub",
     "test": "vitest run",
     "test:attw": "attw --pack",

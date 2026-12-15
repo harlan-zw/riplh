@@ -1,24 +1,5 @@
+import { analyzeAsset, analyzeAssetAsync, audit, auditAsync, auditHtml, auditHtmlAsync, clearStylesheetCache, createAuditor, createMemoryCache, extractPageSnapshot, extractPageSnapshotAsync, extractSubresourceManifest, extractSubresourceManifestAsync, finalizePageAudit, finalizePageAuditAsync, hasStylesheet, registerStylesheet, registerStylesheetAsync } from 'riplh'
 import { describe, expect, it } from 'vitest'
-import {
-  analyzeAsset,
-  analyzeAssetAsync,
-  audit,
-  auditAsync,
-  auditHtml,
-  auditHtmlAsync,
-  clearStylesheetCache,
-  createAuditor,
-  createMemoryCache,
-  extractPageSnapshot,
-  extractPageSnapshotAsync,
-  extractSubresourceManifest,
-  extractSubresourceManifestAsync,
-  finalizePageAudit,
-  finalizePageAuditAsync,
-  hasStylesheet,
-  registerStylesheet,
-  registerStylesheetAsync,
-} from '../../src/index.js'
 import { expectedManifest, manifestInput } from '../fixtures/manifest.js'
 
 const CLEAN_HTML = `<!DOCTYPE html>

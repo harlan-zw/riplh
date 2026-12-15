@@ -1,6 +1,7 @@
 //! Single-pass HTML scanner (adapted from mdream's byte scanner patterns) + flat arena DOM.
 
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::ops::ControlFlow;
 use std::sync::OnceLock;
 
@@ -988,7 +989,9 @@ impl Document {
 
   /// Generate a compact CSS selector path like Lighthouse/axe.
   pub fn selector_for(&self, node_id: NodeId) -> String {
+    let mut selector = String::new();
     let mut parts = Vec::new();
+    let mut path_len = 0;
     let mut cur = Some(node_id);
     while let Some(id) = cur {
       if let Some(el) = self.element(id) {
@@ -997,25 +1000,34 @@ impl Document {
           && !value.chars().any(char::is_control) {
           let simple = value.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
             && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
-          parts.push(if simple {
+          selector = if simple {
             format!("{}#{}", el.tag, value)
           } else {
             let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
             format!(r#"{}[id="{}"]"#, el.tag, escaped)
-          });
+          };
           break;
         }
-        let mut seg = el.tag.clone();
         let nth = self.sibling_position(id, &el.tag);
+        path_len += el.tag.len() + " > ".len();
         if nth > 0 {
-          seg.push_str(&format!(":nth-of-type({})", nth));
+          path_len += ":nth-of-type()".len() + nth.ilog10() as usize + 1;
         }
-        parts.push(seg);
+        parts.push((&el.tag, nth));
       }
       cur = self.nodes[id].parent;
     }
-    parts.reverse();
-    parts.join(" > ")
+    selector.reserve_exact(path_len);
+    for (tag, nth) in parts.into_iter().rev() {
+      if !selector.is_empty() {
+        selector.push_str(" > ");
+      }
+      selector.push_str(tag);
+      if nth > 0 {
+        write!(selector, ":nth-of-type({nth})").unwrap();
+      }
+    }
+    selector
   }
 
   /// Generate an outer HTML opening-tag snippet (matching Lighthouse `node.snippet`).
@@ -1032,9 +1044,15 @@ impl Document {
       s.push_str(k);
       if !v.is_empty() {
         s.push_str("=\"");
-        let truncated: String = v.chars().take(80).collect();
-        s.push_str(&truncated.replace('"', "&quot;"));
-        if v.chars().count() > 80 {
+        let mut chars = v.chars();
+        for c in chars.by_ref().take(80) {
+          if c == '"' {
+            s.push_str("&quot;");
+          } else {
+            s.push(c);
+          }
+        }
+        if chars.next().is_some() {
           s.push_str("...");
         }
         s.push('"');

@@ -131,6 +131,9 @@ catalogs:
     chrome-launcher:
       specifier: 1.2.3
       version: 1.2.3
+    esbuild:
+      specifier: 0.28.2
+      version: 0.28.2
     eslint:
       specifier: ^10.12.0
       version: 10.16.0
@@ -149,6 +152,9 @@ catalogs:
     parse5-sax-parser:
       specifier: ^8.0.1
       version: 8.0.1
+    rolldown:
+      specifier: 1.3.4
+      version: 1.3.4
     saxes:
       specifier: ^6.0.0
       version: 6.0.0
@@ -191,6 +197,9 @@ importers:
       chrome-launcher:
         specifier: 'catalog:'
         version: 1.2.3(supports-color@10.2.2)
+      esbuild:
+        specifier: 'catalog:'
+        version: 0.28.2
       eslint:
         specifier: 'catalog:'
         version: 10.16.0(jiti@2.7.0)(supports-color@10.2.2)
@@ -206,6 +215,9 @@ importers:
       riplh:
         specifier: workspace:*
         version: link:packages/riplh
+      rolldown:
+        specifier: 'catalog:'
+        version: 1.3.4
       typescript:
         specifier: 'catalog:'
         version: '@typescript/typescript6@6.0.2'

@@ -4,7 +4,7 @@ import type {
   BundleScriptProfile,
   PrefetchedDocument,
   SubresourceManifest,
-} from '../packages/riplh/src/types.ts'
+} from 'riplh'
 import type { PerfBench, PerfRun } from './perf-report.ts'
 import { once } from 'node:events'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -12,13 +12,9 @@ import { createServer } from 'node:http'
 import { dirname, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import process from 'node:process'
-import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { buildCss, buildJs, buildPageHtml, docsAuditFixture } from './perf-fixtures.ts'
 import { classifyBench } from './perf-report.ts'
-
-const currentDir = dirname(fileURLToPath(import.meta.url))
-const distDir = resolve(currentDir, '../packages/riplh/dist')
 
 interface CliOptions {
   help: boolean
@@ -98,25 +94,6 @@ function parseCli(argv: string[]): CliOptions {
     out: values.out,
     compare: values.compare,
   }
-}
-
-async function loadRiplhDist() {
-  const indexPath = resolve(distDir, 'index.mjs')
-  const browserPath = resolve(distDir, 'browser.mjs')
-  const browserNodePath = resolve(distDir, 'browser-node.mjs')
-  for (const p of [indexPath, browserPath, browserNodePath]) {
-    if (!existsSync(p)) {
-      throw new Error(
-        `Missing built riplh artifact at ${p}.\nRun \`pnpm build\` (or \`pnpm build:ts\`) before running bench:features.`,
-      )
-    }
-  }
-  const [core, browser, browserNode] = await Promise.all([
-    import(pathToFileURL(indexPath).href) as Promise<typeof import('../packages/riplh/src/index.ts')>,
-    import(pathToFileURL(browserPath).href) as Promise<typeof import('../packages/riplh/src/browser.ts')>,
-    import(pathToFileURL(browserNodePath).href) as Promise<typeof import('../packages/riplh/src/browser-node.ts')>,
-  ])
-  return { core, browser, browserNode }
 }
 
 function computeStats(samples: number[]): { mean: number, rme: number } {
@@ -457,7 +434,12 @@ async function main() {
     return
   }
 
-  const { core, browser, browserNode } = await loadRiplhDist()
+  const [core, browser, browserNode] = await Promise.all([
+    import('riplh'),
+    import('riplh/browser'),
+    import('riplh/browser/node'),
+  ])
+  const { createAuditor, createMemoryCache } = core
   const results: FeatureBenchResult[] = []
   const tStart = performance.now()
 
@@ -728,7 +710,7 @@ async function main() {
 
       if (shouldRun('auditor-pipeline', 'pipeline-l1-fetch-10p', 'createAuditor L1 10p (HTTP fetch)')) {
         const m = await measureAsync(async () => {
-          const auditor = core.createAuditor({ cache: core.createMemoryCache(), layer: 'static' })
+          const auditor = createAuditor({ cache: createMemoryCache(), layer: 'static' })
           const [home, ...rest] = srv.urls
           await auditor.auditUrl(home!)
           await Promise.all(rest.map(u => auditor.auditUrl(u)))
@@ -739,7 +721,7 @@ async function main() {
       if (shouldRun('auditor-pipeline', 'pipeline-l1-prefetched-10p', 'createAuditor L1 10p (prefetched + robotsTxt)')) {
         const robots = { status: 200, content: srv.robotsTxt }
         const m = await measureAsync(async () => {
-          const auditor = core.createAuditor({ cache: core.createMemoryCache(), layer: 'static' })
+          const auditor = createAuditor({ cache: createMemoryCache(), layer: 'static' })
           const [home, ...rest] = srv.urls
           await auditor.auditUrl(home!, { prefetchedDocument: srv.prefetched.get(home!), robotsTxt: robots })
           await Promise.all(rest.map(u => auditor.auditUrl(u, { prefetchedDocument: srv.prefetched.get(u), robotsTxt: robots })))
@@ -765,8 +747,8 @@ async function main() {
           try {
             const chromeIters = Math.max(2, Math.min(opts.iterations, 3))
             const m = await measureAsync(async () => {
-              const auditor = core.createAuditor({
-                cache: core.createMemoryCache(),
+              const auditor = createAuditor({
+                cache: createMemoryCache(),
                 browser: browserLayer,
                 layer: 'auto',
               })

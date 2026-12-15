@@ -92,7 +92,11 @@ const LIGHTHOUSE_INSPECTOR_ISSUES = new Set([
   'ContentSecurityPolicyIssue',
 ])
 
-const OBSERVER_SCRIPT = `
+// Helper-only imports never need the scripts sent to Chrome.
+let cachedBrowserScripts: ReturnType<typeof createBrowserScripts> | undefined
+
+function createBrowserScripts() {
+  const observer = `
 (() => {
   const m = window.__riplhCdp = {
     fp: null,
@@ -202,7 +206,7 @@ const OBSERVER_SCRIPT = `
 })();
 `
 
-const DOM_INSPECT_FUNCTION = `(() => {
+  const inspect = `(() => {
   try {
     const obs = window.__riplhObs;
     if (obs?.lcp && obs.recordLcp) obs.recordLcp(obs.lcp.takeRecords());
@@ -620,11 +624,10 @@ const DOM_INSPECT_FUNCTION = `(() => {
   };
 })`
 
-const DOM_INSPECT_EXPRESSION = `${DOM_INSPECT_FUNCTION}()`
-// Reuse the paint observer and the same CDP call. A blank background can
-// persist after load while a client-rendered page is still starting up.
-const WAIT_FOR_CONTENT_EXPRESSION = `(() => {
-  const inspect = ${DOM_INSPECT_FUNCTION};
+  // Reuse the paint observer and the same CDP call. A blank background can
+  // persist after load while a client-rendered page is still starting up.
+  const waitForContent = `(() => {
+  const inspect = ${inspect};
   const obs = window.__riplhObs;
   const m = window.__riplhCdp;
   if (!obs?.paint || m?.fcp !== null) return inspect();
@@ -638,6 +641,8 @@ const WAIT_FOR_CONTENT_EXPRESSION = `(() => {
     return inspect();
   });
 })()`
+  return { observer, inspect: `${inspect}()`, waitForContent }
+}
 
 function fnv1a64Hex(input: string): string {
   // The FNV prime is 2^40 + 435. Each half times 435 fits exactly in a JS number.
@@ -1113,21 +1118,27 @@ export function recomputeCategoryScores(lhr: LighthouseResult): void {
   for (const cat of Object.values(lhr.categories)) {
     if (!cat?.auditRefs)
       continue
-    let num = 0
-    let den = 0
-    for (const ref of cat.auditRefs) {
-      if (!ref.weight)
-        continue
-      const a = lhr.audits[ref.id]
-      if (!a || a.score === null || a.score === undefined)
-        continue
-      if (a.scoreDisplayMode === 'notApplicable' || a.scoreDisplayMode === 'manual' || a.scoreDisplayMode === 'informative')
-        continue
-      num += a.score * ref.weight
-      den += ref.weight
+    // Match the Rust category rules after replacing static results with browser data.
+    if (cat.id === 'performance' && lhr.gatherMode === 'snapshot') {
+      cat.score = null
+      continue
     }
-    if (den > 0)
-      cat.score = Math.round((num / den) * 100) / 100
+    const fraction = cat.categoryScoreDisplayMode === 'fraction'
+    let score = 0
+    let weight = 0
+    for (const ref of cat.auditRefs) {
+      if (!fraction && ref.weight <= 0)
+        continue
+      const audit = lhr.audits[ref.id]
+      if (audit?.score == null)
+        continue
+      const mode = audit.scoreDisplayMode
+      if (mode === 'notApplicable' || mode === 'manual' || mode === 'informative' || mode === 'error')
+        continue
+      score += fraction ? Number(audit.score >= 0.9) : audit.score * ref.weight
+      weight += fraction ? 1 : ref.weight
+    }
+    cat.score = weight ? Math.round((score / weight) * 100) / 100 : null
   }
 }
 
@@ -1608,9 +1619,9 @@ function setClsAudit(lhr: LighthouseResult, cls: number, note?: string): void {
 
 function updateLcpBreakdown(lhr: LighthouseResult, estimate: PaintEstimate): void {
   const breakdown = lhr.audits['lcp-breakdown-insight']
-  const items = breakdown?.details?.items
-  if (!breakdown || !Array.isArray(items))
+  if (breakdown?.details?.type !== 'table')
     return
+  const items = breakdown.details.items
   const ttfb = items.find(item => item.subpart === 'Time to first byte')?.duration
   const render = items.find(item => item.subpart === 'Element render delay')
   if (typeof ttfb === 'number' && render) {
@@ -1985,7 +1996,8 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
     // Chrome spends CPU enforcing the slowdown even while waiting for HTML.
     // Pause in our observer so the first inline script cannot race the rate change.
     const deferThrottle = cpuRate > 1 && cdp.supportsDocumentResponsePause
-    const observer = deferThrottle ? `debugger;\n${OBSERVER_SCRIPT}` : OBSERVER_SCRIPT
+    const scripts = cachedBrowserScripts ??= createBrowserScripts()
+    const observer = deferThrottle ? `debugger;\n${scripts.observer}` : scripts.observer
     const throttle = () => cdp.send('Emulation.setCPUThrottlingRate', { rate: cpuRate }, sessionId, { signal })
     let resumed: Promise<unknown> | undefined
     const setupCalls: Array<Promise<any>> = [
@@ -2453,7 +2465,7 @@ export async function runBrowserGapAudit(params: BrowserGapRunParams): Promise<F
       try {
         const res = await raceWithTimeoutAndSignal(
           cdp.send('Runtime.evaluate', {
-            expression: browserOptions.quietMs === undefined ? WAIT_FOR_CONTENT_EXPRESSION : DOM_INSPECT_EXPRESSION,
+            expression: browserOptions.quietMs === undefined ? scripts.waitForContent : scripts.inspect,
             awaitPromise: true,
             returnByValue: true,
           }, sessionId, { timeoutMs: 6000, signal }),

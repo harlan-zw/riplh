@@ -24,7 +24,7 @@ const auditor = createAuditor()
 const live = await auditor.auditUrl('https://example.com/')
 ```
 
-- `auditHtml`, `audit`, `analyzeAsset`, `extractPageSnapshot`, `extractSubresourceManifest`, and `finalizePageAudit` are synchronous (the Node entry also exports `*Async` libuv-threadpool variants and `registerStylesheet`, `registerStylesheetAsync`, `hasStylesheet`, and `clearStylesheetCache`).
+- Node runs async audits on its worker pool. WASM runs them synchronously and returns a promise.
 - `auditUrl` and `auditor.auditUrl` are async. They fetch HTML, `/robots.txt`, `/llms.txt`, stylesheets, scripts, and image header ranges (`bytes=0-65535`, first 4 KB sniffed).
 - If a Node bundler fails on native bindings, mark `riplh` external (for example, `serverExternalPackages` in Next.js).
 
@@ -128,7 +128,7 @@ cat pages.txt | riplh scan --urls - --same-origin-assets > scan.jsonl
 - **`auditUrl` throws on non-HTML responses** (`Skipping non-HTML response (...)`). Guard with `isHtmlContentType(header)` or catch per URL.
 - **Pass `warmStylesheets` during `extractPageSnapshot`.** `finalizePageAudit` merges cached script, image, and header summaries only; CSS cascade rules require raw HTML and stylesheet text together.
 - **Default `auditUrl` subresource caps:** `maxStylesheets: 8`, `maxScripts: 12`, `maxImages: 12`, `timeoutMs: 10000`. Override them in `createAuditor(...)` for asset-heavy pages.
-- **Initialize `riplh/wasm` outside `workerd` and `edge-light`.** Cloudflare Workers import `riplh` directly with no init step. In browsers or standalone WASM runtimes, import from `riplh/wasm` and call `await default()` (or `initSync()`) before auditing.
+- **Initialize `riplh/wasm` outside `workerd` and `edge-light`.** Cloudflare Workers import `riplh` directly with no init step. For standalone WASM, use `import init from 'riplh/wasm'`. Call `await init()` or `initSync({ module: bytes })` before auditing.
 
 ## Compatibility and runtimes
 
@@ -136,7 +136,11 @@ Read [references/compatibility.md](references/compatibility.md) for the exact Li
 
 ## API summary
 
-- `riplh` and `riplh/wasm`: `auditHtml`, `audit`, `auditUrl`, `createAuditor`, `extractPageSnapshot`, `extractSubresourceManifest`, `analyzeAsset`, `finalizePageAudit`, `createMemoryCache`, `isHtmlContentType`, `readCachePolicy` (`riplh/wasm` adds `default`, `initSync`; Node `riplh` adds `*Async` variants and `registerStylesheet`, `registerStylesheetAsync`, `hasStylesheet`, `clearStylesheetCache`).
+- Import `audit`, `auditAsync`, `auditHtml` and `auditHtmlAsync` from `riplh`. For compact results, call `audit(input, { output: 'checks' })`.
+- Import `auditUrl` and `createAuditor` from `riplh`. The auditor exposes `auditUrl`, `cache` and `close`.
+- Import `extractPageSnapshot`, `extractSubresourceManifest`, `analyzeAsset` and `finalizePageAudit` from `riplh`. Node also provides async variants and stylesheet caching.
+- Import `createMemoryCache`, `isHtmlContentType` and `readCachePolicy` from `riplh/cache`.
+- For standalone WASM, initialize `riplh/wasm` once. Import URL and snapshot functions from the same module.
 - `riplh/browser`: `createBrowserLayer`, `computeJsFingerprint`, `extractBundleProfile`, `computeBundleDiffScore`, `matchBundleVerdict`, `applyBundleVerdict`, `connectBrowserTarget`, `createWebSocketCdpTransport`, `logNormalScore`, `recomputeCategoryScores`, `runBrowserGapAudit`.
 - `riplh/browser/node`: `launchBrowser`, `findChromeExecutable`.
 

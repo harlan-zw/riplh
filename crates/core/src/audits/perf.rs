@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
-use super::{AuditResult, make_node_item, make_table_details};
+use super::{AuditResult, make_node_item, make_node_row, make_table_details};
 use crate::css::StyleEngine;
 use crate::html::dom::ScriptKind;
 use crate::html::url::ParsedUrl;
@@ -21,10 +21,22 @@ use crate::js_ast::JsAnalysis;
 use crate::layout::LayoutEngine;
 use crate::third_party::{is_third_party, lookup_entity, root_domain};
 
-const MOBILE_RTT_MS: f64 = 150.0;
-const MOBILE_THROUGHPUT_BPS: f64 = 1_638_400.0; // bits/sec
-const DESKTOP_RTT_MS: f64 = 40.0;
-const DESKTOP_THROUGHPUT_BPS: f64 = 10_240_000.0;
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Throttling {
+  rtt_ms: f64,
+  throughput_kbps: f64,
+  cpu_slowdown_multiplier: f64,
+}
+
+pub(crate) fn simulated_throttling(is_desktop: bool) -> Throttling {
+  if is_desktop {
+    Throttling { rtt_ms: 40.0, throughput_kbps: 10_240.0, cpu_slowdown_multiplier: 1.0 }
+  } else {
+    Throttling { rtt_ms: 150.0, throughput_kbps: 1_638.4, cpu_slowdown_multiplier: 4.0 }
+  }
+}
+
 const TCP_SEGMENT_BYTES: f64 = 1460.0;
 const INITIAL_CWND: f64 = 10.0; // 14,600 B arrives with TTFB
 
@@ -78,9 +90,10 @@ pub(crate) fn run_perf_audits_with_shell(
 ) -> Vec<AuditResult> {
   let is_desktop = input.options.form_factor.eq_ignore_ascii_case("desktop");
   let is_snapshot = input.options.gather_mode.eq_ignore_ascii_case("snapshot");
-  let rtt = if is_desktop { DESKTOP_RTT_MS } else { MOBILE_RTT_MS };
-  let throughput_bps = if is_desktop { DESKTOP_THROUGHPUT_BPS } else { MOBILE_THROUGHPUT_BPS };
-  let cpu_mult = if is_desktop { 1.0 } else { 4.0 };
+  let throttling = simulated_throttling(is_desktop);
+  let rtt = throttling.rtt_ms;
+  let throughput_bps = throttling.throughput_kbps * 1000.0;
+  let cpu_mult = throttling.cpu_slowdown_multiplier;
   let layout_mult = if is_desktop { 0.5 } else { 2.0 };
 
   let html_wire_bytes = input.html_wire_bytes(input.html.len());
@@ -788,7 +801,7 @@ pub(crate) fn run_perf_audits_with_shell(
         unsized_imgs
           .iter()
           .take(30)
-          .map(|&nid| json!({"node": make_node_item(doc, nid, Some("Missing width/height attribute or CSS aspect-ratio"))}))
+          .map(|&nid| make_node_row(doc, nid, Some("Missing width/height attribute or CSS aspect-ratio")))
           .collect(),
       ))
     },
@@ -911,7 +924,7 @@ pub(crate) fn run_perf_audits_with_shell(
         },
         Some(make_table_details(
           json!([{"key": "node", "valueType": "node", "label": "Hero Image Candidate"}]),
-          vec![json!({"node": make_node_item(doc, nid, None)})],
+          vec![make_node_row(doc, nid, None)],
         )),
       )
     }

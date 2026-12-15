@@ -1,8 +1,8 @@
-import type { AuditInput } from '../../src/index.js'
+import type { AuditInput } from 'riplh'
 import { readFileSync } from 'node:fs'
-import { describe, expect, it } from 'vitest'
-import { audit, auditChecks, auditChecksAsync, createAuditor } from '../../src/index.js'
-import * as wasm from '../../src/wasm.js'
+import { audit, auditAsync } from 'riplh'
+import * as wasm from 'riplh/wasm'
+import { beforeAll, describe, expect, it } from 'vitest'
 
 const input: AuditInput = {
   url: 'https://example.com/pricing',
@@ -10,20 +10,39 @@ const input: AuditInput = {
   options: { onlyCategories: ['seo'] },
 }
 
-describe('compact audit results', () => {
-  it('returns the same SEO checks in standalone WASM and Node', async () => {
+describe('standalone WASM', () => {
+  beforeAll(() => {
     wasm.initSync({ module: readFileSync(new URL('../../wasm/riplh_edge_bg.wasm', import.meta.url)) })
-    const native = auditChecks(input)
-    expect(wasm.auditChecks(input)).toEqual(native)
-    expect(await wasm.auditChecksAsync(input)).toEqual(native)
   })
 
+  it('returns the same SEO checks as Node', async () => {
+    const native = audit(input, { output: 'checks' })
+    expect(wasm.audit(input, { output: 'checks' })).toEqual(native)
+    expect(await wasm.auditAsync(input, { output: 'checks' })).toEqual(native)
+  })
+
+  it('shares one initialization across raw, deferred and URL audits', async () => {
+    const direct = wasm.audit(input)
+    const deferred = wasm.finalizePageAudit({ snapshot: wasm.extractPageSnapshot(input) })
+    const prefetched = await wasm.auditUrl(input.url, {
+      prefetchedDocument: { html: input.html },
+      options: input.options,
+      robotsTxt: null,
+      llmsTxt: null,
+      fetch: async () => { throw new Error('Unexpected network request') },
+    })
+    for (const { lhr } of [direct, deferred, prefetched])
+      expect(lhr.audits['document-title']?.score).toBe(1)
+  })
+})
+
+describe('compact audit results', () => {
   it('shows independent regressions and fixes even when the category score stays flat', async () => {
-    const before = auditChecks(input)
-    const after = await auditChecksAsync({
+    const before = audit(input, { output: 'checks' })
+    const after = await auditAsync({
       ...input,
       html: input.html.replace('<title>Pricing</title>', '<meta name="description" content="Pricing plans">'),
-    })
+    }, { output: 'checks' })
 
     expect(after.categories.seo).toBe(before.categories.seo)
     expect(before.checks['document-title']?.[0]).toBe(1)
@@ -37,9 +56,8 @@ describe('compact audit results', () => {
   it.each([{}, { gatherMode: 'snapshot' as const }, { includeSemantic: true, experimentalTbt: true }])('matches the full report with %o', async (options) => {
     const page = { ...input, options, headers: { 'x-robots-tag': 'noindex' }, ttfbMs: 300 }
     const { lhr, needsBrowser } = audit(page)
-    const auditor = createAuditor()
-    const result = auditor.auditChecks(page)
-    expect(await auditor.auditChecksAsync(page)).toEqual(result)
+    const result = audit(page, { output: 'checks' })
+    expect(await auditAsync(page, { output: 'checks' })).toEqual(result)
     expect(result.categories).toEqual(Object.fromEntries(Object.entries(lhr.categories).map(([id, c]) => [id, c.score])))
     expect(result.needsBrowser).toEqual(needsBrowser)
     expect(result.warnings).toEqual(lhr.runWarnings)
@@ -50,12 +68,12 @@ describe('compact audit results', () => {
         expect(result.checks[id], id).toEqual([check.score, check.scoreDisplayMode, check.numericValue ?? null, check.numericUnit ?? null])
       }
     }
-    await auditor.close()
   })
 
   it('honours custom JSON serialization on the async path', async () => {
     const page = { ...input, toJSON: () => ({ ...input, html: '<p>Untitled</p>' }) }
-    expect(await auditChecksAsync(page)).toEqual(auditChecks(page))
-    expect(auditChecks(page).checks['document-title']?.[0]).toBe(0)
+    const result = audit(page, { output: 'checks' })
+    expect(await auditAsync(page, { output: 'checks' })).toEqual(result)
+    expect(result.checks['document-title']?.[0]).toBe(0)
   })
 })

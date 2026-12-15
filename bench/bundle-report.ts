@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { gzipSync } from 'node:zlib'
 
@@ -21,6 +21,13 @@ const TRACKED_ARTIFACTS = [
   { id: 'dist-index', label: 'Node entry', path: 'dist/index.mjs' },
   { id: 'dist-edge', label: 'Workers entry', path: 'dist/edge.mjs' },
   { id: 'dist-wasm', label: 'Manual WASM entry', path: 'dist/wasm.mjs' },
+  { id: 'dist-cache', label: 'Cache helpers', path: 'dist/cache.mjs' },
+  { id: 'dist-node-runner', label: 'Node runner', path: 'dist/node-runner.mjs' },
+  { id: 'dist-node-pipeline', label: 'Node pipeline', path: 'dist/node-pipeline.mjs' },
+  { id: 'dist-edge-runner', label: 'Workers runner', path: 'dist/edge-runner.mjs' },
+  { id: 'dist-edge-pipeline', label: 'Workers pipeline', path: 'dist/edge-pipeline.mjs' },
+  { id: 'dist-wasm-runner', label: 'Manual WASM runner', path: 'dist/wasm-runner.mjs' },
+  { id: 'dist-wasm-pipeline', label: 'Manual WASM pipeline', path: 'dist/wasm-pipeline.mjs' },
   { id: 'dist-browser', label: 'Browser entry', path: 'dist/browser.mjs' },
   { id: 'dist-browser-node', label: 'Node browser entry', path: 'dist/browser-node.mjs' },
 ] as const
@@ -49,6 +56,19 @@ export function measurePackageArtifacts(pkgDir: string): ArtifactSize[] {
       budgetGzipBytes: 'budgetGzipBytes' in item ? item.budgetGzipBytes : undefined,
     })
   }
+  // Count each shared file once, including when comparing against a build without chunks.
+  const dir = resolve(pkgDir, 'dist/_chunks')
+  const shared = { id: 'dist-shared', label: 'Shared JavaScript', path: 'dist/_chunks', rawBytes: 0, gzipBytes: 0 }
+  if (existsSync(dir)) {
+    for (const file of readdirSync(dir, { recursive: true, encoding: 'utf8' })) {
+      if (!file.endsWith('.mjs'))
+        continue
+      const buf = readFileSync(resolve(dir, file))
+      shared.rawBytes += buf.byteLength
+      shared.gzipBytes += gzipSync(buf, { level: 9 }).byteLength
+    }
+  }
+  results.push(shared)
   return results
 }
 

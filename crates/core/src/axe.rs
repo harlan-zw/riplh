@@ -3,7 +3,7 @@
 use serde::Serialize;
 
 use crate::audits::a11y::A11yRuleOutcome;
-use crate::html::Document;
+use crate::html::{Document, NodeId};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -47,7 +47,7 @@ pub fn empty_axe_results(url: &str, timestamp: &str) -> AxeResults {
   AxeResults {
     test_engine: AxeTestEngine {
       name: "lighthouse-ssr-axe".to_string(),
-      version: "0.1.0".to_string(),
+      version: env!("CARGO_PKG_VERSION").to_string(),
     },
     url: url.to_string(),
     timestamp: timestamp.to_string(),
@@ -64,96 +64,38 @@ pub fn build_axe_results(
   timestamp: &str,
   rules: &[A11yRuleOutcome],
 ) -> AxeResults {
-  let mut passes = Vec::new();
-  let mut violations = Vec::new();
-  let mut incomplete = Vec::new();
-  let mut inapplicable = Vec::new();
-
+  let mut results = empty_axe_results(url, timestamp);
   for r in rules {
-    let help_url = format!(
-      "https://dequeuniversity.com/rules/axe/4.14/{}?application=riplh",
-      r.id
-    );
-    let tags: Vec<String> = r.tags.iter().map(|t| (*t).to_string()).collect();
-
+    let result = |findings: &[(NodeId, String)]| AxeRuleResult {
+      id: r.id.to_string(),
+      impact: (!findings.is_empty()).then(|| r.impact.to_string()),
+      tags: r.tags.iter().map(|t| (*t).to_string()).collect(),
+      description: r.description.to_string(),
+      help: r.help.to_string(),
+      help_url: format!("https://dequeuniversity.com/rules/axe/4.14/{}?application=riplh", r.id),
+      nodes: findings
+        .iter()
+        .take(50)
+        .map(|(nid, reason)| AxeNodeResult {
+          html: doc.snippet_for(*nid),
+          target: vec![doc.selector_for(*nid)],
+          failure_summary: reason.clone(),
+        })
+        .collect(),
+    };
     if !r.applicable {
-      inapplicable.push(AxeRuleResult {
-        id: r.id.to_string(),
-        impact: None,
-        tags,
-        description: r.description.to_string(),
-        help: r.help.to_string(),
-        help_url,
-        nodes: Vec::new(),
-      });
-      continue;
-    }
-
-    if !r.failing_nodes.is_empty() {
-      let nodes = r
-        .failing_nodes
-        .iter()
-        .take(50)
-        .map(|(nid, reason)| AxeNodeResult {
-          html: doc.snippet_for(*nid),
-          target: vec![doc.selector_for(*nid)],
-          failure_summary: reason.clone(),
-        })
-        .collect();
-      violations.push(AxeRuleResult {
-        id: r.id.to_string(),
-        impact: Some(r.impact.to_string()),
-        tags: tags.clone(),
-        description: r.description.to_string(),
-        help: r.help.to_string(),
-        help_url: help_url.clone(),
-        nodes,
-      });
-    } else if r.incomplete_nodes.is_empty() {
-      passes.push(AxeRuleResult {
-        id: r.id.to_string(),
-        impact: None,
-        tags: tags.clone(),
-        description: r.description.to_string(),
-        help: r.help.to_string(),
-        help_url: help_url.clone(),
-        nodes: Vec::new(),
-      });
-    }
-
-    if !r.incomplete_nodes.is_empty() {
-      let nodes = r
-        .incomplete_nodes
-        .iter()
-        .take(50)
-        .map(|(nid, reason)| AxeNodeResult {
-          html: doc.snippet_for(*nid),
-          target: vec![doc.selector_for(*nid)],
-          failure_summary: reason.clone(),
-        })
-        .collect();
-      incomplete.push(AxeRuleResult {
-        id: r.id.to_string(),
-        impact: Some(r.impact.to_string()),
-        tags,
-        description: r.description.to_string(),
-        help: r.help.to_string(),
-        help_url,
-        nodes,
-      });
+      results.inapplicable.push(result(&[]));
+    } else if r.failing_nodes.is_empty() && r.incomplete_nodes.is_empty() {
+      results.passes.push(result(&[]));
+    } else {
+      // A rule can have both definite failures and findings that need review.
+      if !r.failing_nodes.is_empty() {
+        results.violations.push(result(&r.failing_nodes));
+      }
+      if !r.incomplete_nodes.is_empty() {
+        results.incomplete.push(result(&r.incomplete_nodes));
+      }
     }
   }
-
-  AxeResults {
-    test_engine: AxeTestEngine {
-      name: "lighthouse-ssr-axe".to_string(),
-      version: "0.1.0".to_string(),
-    },
-    url: url.to_string(),
-    timestamp: timestamp.to_string(),
-    passes,
-    violations,
-    incomplete,
-    inapplicable,
-  }
+  results
 }

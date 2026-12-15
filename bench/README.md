@@ -6,6 +6,12 @@ Build the package before running any Node benchmark:
 pnpm build
 ```
 
+## Import sizes
+
+Run `pnpm bench:imports` to measure single imports with esbuild and Rolldown.
+Pass a consumer directory to check an installed tarball, for example `pnpm bench:imports ./consumer`.
+The command fails when minified and gzipped JavaScript exceeds its budget. It excludes the native loader and WASM binary.
+
 ## Feature micro-benchmarks
 
 Run deterministic, offline subsystem benchmarks in about 10 seconds:
