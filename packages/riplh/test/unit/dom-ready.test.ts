@@ -1,4 +1,4 @@
-import { auditUrl } from 'riplh/runner'
+import { auditUrl } from 'riplh'
 import { it } from 'vitest'
 import { expectHydratedSettingsAudits, hydratedSettingsCases } from '../fixtures/hydrated-settings.js'
 

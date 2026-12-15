@@ -5,6 +5,9 @@
  * and re-throw an actionable Error keeping the trap as `cause`.
  */
 export function wasmPanicError(error: unknown, takeMessage: () => string | undefined): unknown {
+  // wasm-bindgen throws Rust validation messages as bare strings.
+  if (typeof error === 'string')
+    return new Error(error)
   if (!(error instanceof WebAssembly.RuntimeError))
     return error
 

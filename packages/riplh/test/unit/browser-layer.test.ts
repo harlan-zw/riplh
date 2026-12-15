@@ -1,7 +1,6 @@
 import type { CdpSessionTransport } from '../../src/types.js'
 import { runInNewContext } from 'node:vm'
-import { createMemoryCache } from 'riplh/cache'
-import { createAuditor } from 'riplh/runner'
+import { createAuditor, createMemoryCache } from 'riplh'
 import { describe, expect, it, vi } from 'vitest'
 import { computeBundleDiffScore, computeJsFingerprint, createBrowserLayer, createWebSocketCdpTransport, extractBundleProfile, matchBundleVerdict } from '../../src/browser.js'
 

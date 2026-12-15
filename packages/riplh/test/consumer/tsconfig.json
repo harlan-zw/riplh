@@ -5,5 +5,5 @@
     "noUncheckedIndexedAccess": true,
     "noEmit": true
   },
-  "include": ["./*.ts", "../unit/output.test.ts"]
+  "include": ["./*.ts", "../unit/output.test.ts", "../unit/lighthouse-contract.test.ts", "../unit/public-api.test.ts"]
 }

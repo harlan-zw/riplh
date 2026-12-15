@@ -1,6 +1,5 @@
 import { readFileSync } from 'node:fs'
-import init, { audit, auditAsync } from 'riplh/wasm'
-import { extractPageSnapshot } from 'riplh/wasm/pipeline'
+import init, { audit, auditAsync, extractPageSnapshot } from 'riplh/wasm'
 import { expect, it } from 'vitest'
 
 it('explains how to initialize standalone WASM and supports retrying', async () => {

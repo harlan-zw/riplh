@@ -247,7 +247,7 @@ fn build_categories(
   }
 
   // Optional Lighthouse Plugin-style category for `gpu-a11y` extra semantic checks (per plugins.md)
-  if input.options.include_semantic {
+  if input.options.wants_semantic() {
     let sem_refs = vec![
       AuditRef { id: "semantic-image-alt-quality".to_string(), weight: 1.0, group: None, acronym: None },
       AuditRef { id: "semantic-aria-label-role-echo".to_string(), weight: 1.0, group: None, acronym: None },

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { gzipSync } from 'node:zlib'
 
@@ -56,6 +56,19 @@ export function measurePackageArtifacts(pkgDir: string): ArtifactSize[] {
       budgetGzipBytes: 'budgetGzipBytes' in item ? item.budgetGzipBytes : undefined,
     })
   }
+  // Count each shared file once, including when comparing against a build without chunks.
+  const dir = resolve(pkgDir, 'dist/_chunks')
+  const shared = { id: 'dist-shared', label: 'Shared JavaScript', path: 'dist/_chunks', rawBytes: 0, gzipBytes: 0 }
+  if (existsSync(dir)) {
+    for (const file of readdirSync(dir, { recursive: true, encoding: 'utf8' })) {
+      if (!file.endsWith('.mjs'))
+        continue
+      const buf = readFileSync(resolve(dir, file))
+      shared.rawBytes += buf.byteLength
+      shared.gzipBytes += gzipSync(buf, { level: 9 }).byteLength
+    }
+  }
+  results.push(shared)
   return results
 }
 

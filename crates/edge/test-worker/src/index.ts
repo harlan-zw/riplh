@@ -1,10 +1,4 @@
-import { audit, auditAsync, auditHtml } from 'riplh'
-import {
-  analyzeAsset,
-  extractPageSnapshot,
-  extractSubresourceManifest,
-  finalizePageAudit,
-} from 'riplh/pipeline'
+import { analyzeAsset, audit, auditAsync, auditHtml, extractPageSnapshot, extractSubresourceManifest, finalizePageAudit } from 'riplh'
 
 export default {
   async fetch(request: Request): Promise<Response> {

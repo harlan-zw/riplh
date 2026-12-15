@@ -434,14 +434,12 @@ async function main() {
     return
   }
 
-  const [core, browser, browserNode, { createMemoryCache }, pipeline, { createAuditor }] = await Promise.all([
+  const [core, browser, browserNode] = await Promise.all([
     import('riplh'),
     import('riplh/browser'),
     import('riplh/browser/node'),
-    import('riplh/cache'),
-    import('riplh/pipeline'),
-    import('riplh/runner'),
   ])
+  const { createAuditor, createMemoryCache } = core
   const results: FeatureBenchResult[] = []
   const tStart = performance.now()
 
@@ -558,7 +556,7 @@ async function main() {
       const m = measureSync(() => core.audit(coldInput), {
         warmup: 1,
         iterations: opts.iterations,
-        beforeEach: () => pipeline.clearStylesheetCache(),
+        beforeEach: () => core.clearStylesheetCache(),
       })
       pushMs('css-cache', coldId, coldName, m, { pages: 1, meta: { bytes: css.length, mode: 'cold' } })
     }
@@ -566,9 +564,9 @@ async function main() {
     const warmId = `css-cache-warm-${tier.key}`
     const warmName = `${tier.label} (~${cssKb} KB) warm contentHash`
     if (shouldRun('css-cache', warmId, warmName)) {
-      pipeline.clearStylesheetCache()
-      const hash = pipeline.registerStylesheet(css)
-      if (!hash || !pipeline.hasStylesheet(hash))
+      core.clearStylesheetCache()
+      const hash = core.registerStylesheet(css)
+      if (!hash || !core.hasStylesheet(hash))
         throw new Error(`Rust stylesheet cache failed to register ${tier.key} stylesheet`)
       const warmInput: AuditInput = {
         ...coldInput,
@@ -642,13 +640,13 @@ async function main() {
     const syncId = `js-ast-sync-${tier.key}`
     const syncName = `analyzeAsset sync ${tier.label} (~${kb} KB)`
     if (shouldRun('js-ast', syncId, syncName)) {
-      const m = measureSync(() => pipeline.analyzeAsset(assetInput), { warmup: 2, iterations: opts.iterations, innerRuns: 2 })
+      const m = measureSync(() => core.analyzeAsset(assetInput), { warmup: 2, iterations: opts.iterations, innerRuns: 2 })
       pushMs('js-ast', syncId, syncName, m, { ops: 1, meta: { bytes: content.length } })
     }
     const asyncId = `js-ast-async-${tier.key}`
     const asyncName = `analyzeAssetAsync ${tier.label} (~${kb} KB)`
     if (shouldRun('js-ast', asyncId, asyncName)) {
-      const m = await measureAsync(() => pipeline.analyzeAssetAsync(assetInput), { warmup: 1, iterations: opts.iterations })
+      const m = await measureAsync(() => core.analyzeAssetAsync(assetInput), { warmup: 1, iterations: opts.iterations })
       pushMs('js-ast', asyncId, asyncName, m, { ops: 1, meta: { bytes: content.length } })
     }
   }
@@ -657,7 +655,7 @@ async function main() {
   const manifestName = 'extractSubresourceManifest (docs HTML)'
   if (shouldRun('js-ast', manifestId, manifestName)) {
     const m = measureSync(
-      () => pipeline.extractSubresourceManifest({ url: docsInput.url, html: docsInput.html }),
+      () => core.extractSubresourceManifest({ url: docsInput.url, html: docsInput.html }),
       { warmup: 2, iterations: opts.iterations, innerRuns: 20 },
     )
     pushUs('js-ast', manifestId, manifestName, m, { htmlBytes: docsInput.html.length })

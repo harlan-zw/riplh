@@ -304,11 +304,10 @@ async function main() {
     return
   }
 
-  const [browser, browserNode, { createMemoryCache }, { createAuditor }] = await Promise.all([
+  const [browser, browserNode, { createMemoryCache, createAuditor }] = await Promise.all([
     import('riplh/browser'),
     import('riplh/browser/node'),
-    import('riplh/cache'),
-    import('riplh/runner'),
+    import('riplh'),
   ])
 
   let baseline: LighthouseBaseline | null = null

@@ -1,7 +1,11 @@
 import type { ArtifactSize } from './bundle-report.ts'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { gzipSync } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
 import { renderAnalysisReport } from './analyze.ts'
-import { renderBundleReport, WASM_GZIP_BUDGET_BYTES } from './bundle-report.ts'
+import { measurePackageArtifacts, renderBundleReport, WASM_GZIP_BUDGET_BYTES } from './bundle-report.ts'
 import { classifyBench, renderPerfReport } from './perf-report.ts'
 
 function artifact(overrides: Partial<ArtifactSize> & Pick<ArtifactSize, 'id' | 'label' | 'gzipBytes'>): ArtifactSize {
@@ -155,4 +159,24 @@ describe('combined analysis report', () => {
     expect(md).toContain('\n\n---\n\n### ⚡ Performance _(directional)_')
     expect(md.endsWith('<sub>Baseline: main @ 1234567 · 2026-12-13 · gzip is the headline size metric · perf is directional (shared runner, noise-gated)</sub>')).toBe(true)
   })
+})
+
+it('counts shared JS once even when multiple entries import it', () => {
+  const pkg = mkdtempSync(join(tmpdir(), 'riplh-size-'))
+  try {
+    const dist = join(pkg, 'dist')
+    mkdirSync(join(dist, '_chunks'), { recursive: true })
+    const entry = 'export { run } from \'./_chunks/shared.mjs\''
+    const shared = 'export function run() {}'
+    writeFileSync(join(dist, 'index.mjs'), entry)
+    writeFileSync(join(dist, 'edge.mjs'), entry)
+    writeFileSync(join(dist, '_chunks/shared.mjs'), shared)
+    writeFileSync(join(dist, '_chunks/shared.d.mts'), 'export declare function run(): void')
+    const sizes = measurePackageArtifacts(pkg)
+    expect(sizes.reduce((total, file) => total + file.gzipBytes, 0))
+      .toBe(2 * gzipSync(entry, { level: 9 }).length + gzipSync(shared, { level: 9 }).length)
+  }
+  finally {
+    rmSync(pkg, { recursive: true, force: true })
+  }
 })

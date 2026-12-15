@@ -4,7 +4,7 @@ import { createServer } from 'node:http'
 import { parseArgs } from 'node:util'
 import { launch } from 'chrome-launcher'
 import lighthouse from 'lighthouse'
-import { createAuditor } from 'riplh/runner'
+import { createAuditor } from 'riplh'
 import baseline from './a11y-baseline.json' with { type: 'json' }
 import { fixtures } from './a11y-fixtures.mjs'
 import { assessAudit } from './a11y-gate.mjs'

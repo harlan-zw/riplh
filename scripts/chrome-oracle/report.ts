@@ -8,8 +8,7 @@ import { join } from 'node:path'
 import process from 'node:process'
 import { pathToFileURL } from 'node:url'
 import { generateReport } from 'lighthouse'
-import { audit } from 'riplh'
-import { extractPageSnapshot, finalizePageAudit } from 'riplh/pipeline'
+import { audit, extractPageSnapshot, finalizePageAudit } from 'riplh'
 
 const chrome = process.env.CHROME_PATH
 assert.ok(chrome, 'Set CHROME_PATH to the Chrome for Testing binary')

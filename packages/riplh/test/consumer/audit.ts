@@ -1,15 +1,7 @@
-import type { AuditChecksOutput, AuditInput, AuditOutputOptions, FullAuditOutput } from 'riplh'
-import type { SiteAssetCache } from 'riplh/cache'
-import type { PageSnapshot } from 'riplh/pipeline'
-import type { Auditor, AuditorOptions } from 'riplh/runner'
+import type { AuditChecksOutput, AuditInput, Auditor, AuditorOptions, AuditOutputOptions, FullAuditOutput, PageSnapshot, SiteAssetCache } from 'riplh'
 import { generateReport } from 'lighthouse'
-import { audit, auditAsync } from 'riplh'
-import { createMemoryCache } from 'riplh/cache'
-import { extractPageSnapshot, finalizePageAudit } from 'riplh/pipeline'
-import { createAuditor } from 'riplh/runner'
-import { audit as auditWasm } from 'riplh/wasm'
-import { finalizePageAudit as finalizeWasm } from 'riplh/wasm/pipeline'
-import { auditUrl as auditWasmUrl } from 'riplh/wasm/runner'
+import { audit, auditAsync, createAuditor, createMemoryCache, extractPageSnapshot, finalizePageAudit } from 'riplh'
+import { audit as auditWasm, auditUrl as auditWasmUrl, finalizePageAudit as finalizeWasm } from 'riplh/wasm'
 
 // Compile against the published entries. Lighthouse is only a dependency of the consumer.
 const input = { url: 'https://example.org/', html: '<title>Hello</title>', options: { onlyCategories: ['seo'] } } as const satisfies AuditInput

@@ -25,7 +25,7 @@ async function verify() {
     import('chrome-launcher'),
     import('lighthouse'),
     import('lighthouse/package.json', { with: { type: 'json' } }),
-    import('riplh/runner'),
+    import('riplh'),
     import('undici'),
   ])
   const lighthouseVersion = lighthousePackage.version

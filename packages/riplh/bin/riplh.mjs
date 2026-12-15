@@ -71,7 +71,7 @@ async function main() {
   if (!targetUrl && (useBrowser || layer !== 'static'))
     return usageError('Pass a URL to use --browser or a non-static --layer.')
   if (targetUrl) {
-    const { createAuditor } = await import('riplh/runner')
+    const { createAuditor } = await import('riplh')
     let browser
     if (layer !== 'static') {
       const [{ createBrowserLayer }, { launchBrowser }] = await Promise.all([

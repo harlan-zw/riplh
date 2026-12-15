@@ -1,4 +1,5 @@
 import type { AuditDetails } from './audit-details.js'
+import type { auditCategories } from './categories.js'
 
 export type * from './audit-details.js'
 
@@ -66,7 +67,7 @@ export interface CruxFieldData {
 }
 
 /** Built-in Lighthouse categories. Use includeSemantic for the optional semantic checks. */
-export type AuditCategory = 'accessibility' | 'agentic-browsing' | 'best-practices' | 'performance' | 'seo'
+export type AuditCategory = typeof auditCategories[number]
 
 /** Select the result shape separately from the checks to run. */
 export interface AuditOutputOptions {
@@ -83,7 +84,7 @@ export interface AuditOptions {
   experimentalTbt?: boolean
   formFactor?: 'mobile' | 'desktop'
   gatherMode?: 'navigation' | 'snapshot'
-  /** Omit to run all enabled categories. For a subset, use e.g. ['seo', 'performance']. */
+  /** Omit to run all enabled categories. Names are case-insensitive. Unknown names throw. */
   onlyCategories?: readonly (AuditCategory | (string & {}))[] | null
 }
 

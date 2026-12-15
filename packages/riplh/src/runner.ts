@@ -19,11 +19,13 @@ import type {
 } from './types.js'
 import { createAudits } from './audit.js'
 import { readCachePolicy } from './cache-policy.js'
+import { auditCategories } from './categories.js'
 import { bytesToBase64, cachedResponse, utf8Length } from './http-response.js'
 import { createMemoryCache, hasPageSpecificPaint, isHtmlContentType, paintPageUrl, rememberOriginVerdict, sameScriptBranch } from './memory-cache.js'
 import { createPipeline } from './pipeline.js'
 import { withScriptPaths } from './script-paths.js'
 
+const supportedCategories: readonly string[] = auditCategories
 const MOBILE_UA = 'Mozilla/5.0 (Linux; Android 11; moto g power (2022)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36'
 const stylesheetCacheHeaders = ['cache-control', 'date', 'age', 'expires', 'etag', 'last-modified', 'vary', 'pragma', 'content-type', 'content-encoding']
 const MAX_TEXT_SUBRESOURCE_BYTES = 1_048_576
@@ -783,6 +785,11 @@ export function createEngineApi(bindings: AuditBindings & PipelineBindings) {
 
       const t0 = performance.now()
       const mergedOptions: AuditOptions = { ...config.options, ...overrides.options }
+      // Reject a typo before the runner fetches the page or any site files.
+      for (const name of mergedOptions.onlyCategories ?? []) {
+        if (typeof name !== 'string' || !supportedCategories.includes(name.toLowerCase()))
+          throw new TypeError(`onlyCategories includes an unknown category ${JSON.stringify(name)}. Use one of ${auditCategories.join(', ')}.`)
+      }
       const effectiveLayer: AuditLayer = overrides.layer ?? config.layer ?? (config.browser ? 'auto' : 'static')
 
       if (effectiveLayer === 'browser' && !config.browser)

@@ -154,8 +154,9 @@ fn evaluate(input: &AuditInput, mut doc: Document) -> Evaluated {
   let want_perf = want_cat("performance");
   let agentic_category = want_cat("agentic-browsing");
   let want_agentic = input.options.include_agentic && agentic_category;
-  let css_needed = input.options.include_css && (want_a11y || want_perf || want_bp || agentic_category);
-  if css_needed || want_a11y || want_agentic || want_perf || want_seo {
+  let want_semantic = input.options.wants_semantic();
+  let css_needed = input.options.include_css && (want_a11y || want_perf || want_bp || agentic_category || want_semantic);
+  if css_needed || want_a11y || want_agentic || want_perf || want_seo || want_semantic {
     doc.prepare_for_audit();
   }
 
@@ -247,7 +248,7 @@ fn evaluate(input: &AuditInput, mut doc: Document) -> Evaluated {
   }
 
   // 6. Opt-in semantic checks (`gpu-a11y` plugin category)
-  if input.options.include_semantic {
+  if want_semantic {
     for a in audits::semantic::run_semantic_audits(&doc, &styles) {
       audit_map.insert(a.id.clone(), a);
     }

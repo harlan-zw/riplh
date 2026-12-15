@@ -25,20 +25,12 @@ import type {
   SlicePageTarget,
   WorkerEnv,
 } from './types.js'
-import { audit } from 'riplh'
+import { analyzeAsset, audit, createAuditor, extractPageSnapshot, extractSubresourceManifest, finalizePageAudit, isHtmlContentType, readCachePolicy } from 'riplh'
 import {
   applyBundleVerdict,
   computeJsFingerprint,
   createBrowserLayer,
 } from 'riplh/browser'
-import { isHtmlContentType, readCachePolicy } from 'riplh/cache'
-import {
-  analyzeAsset,
-  extractPageSnapshot,
-  extractSubresourceManifest,
-  finalizePageAudit,
-} from 'riplh/pipeline'
-import { createAuditor } from 'riplh/runner'
 import {
   buildOriginRequestHeaders,
   detectBotChallenge,

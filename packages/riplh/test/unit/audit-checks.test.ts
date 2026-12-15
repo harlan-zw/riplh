@@ -2,8 +2,6 @@ import type { AuditInput } from 'riplh'
 import { readFileSync } from 'node:fs'
 import { audit, auditAsync } from 'riplh'
 import * as wasm from 'riplh/wasm'
-import { extractPageSnapshot, finalizePageAudit } from 'riplh/wasm/pipeline'
-import { auditUrl } from 'riplh/wasm/runner'
 import { beforeAll, describe, expect, it } from 'vitest'
 
 const input: AuditInput = {
@@ -25,8 +23,8 @@ describe('standalone WASM', () => {
 
   it('shares one initialization across raw, deferred and URL audits', async () => {
     const direct = wasm.audit(input)
-    const deferred = finalizePageAudit({ snapshot: extractPageSnapshot(input) })
-    const prefetched = await auditUrl(input.url, {
+    const deferred = wasm.finalizePageAudit({ snapshot: wasm.extractPageSnapshot(input) })
+    const prefetched = await wasm.auditUrl(input.url, {
       prefetchedDocument: { html: input.html },
       options: input.options,
       robotsTxt: null,

@@ -10,6 +10,7 @@ const cases = [
   ['node', 'riplh', 'audit', 1024],
   ['node', 'riplh', 'auditAsync', 1024],
   ['worker', 'riplh', 'audit', 2560],
+  ['worker', 'riplh', 'audit, createAuditor, isHtmlContentType, readCachePolicy, analyzeAsset, extractPageSnapshot, extractSubresourceManifest, finalizePageAudit', 12288],
   ['browser', 'riplh/wasm', 'default, audit', 2560],
   ['browser', 'riplh/cache', 'readCachePolicy', 1024],
   ['browser', 'riplh/browser', 'recomputeCategoryScores', 1024],
@@ -44,7 +45,7 @@ async function main() {
         external: id => platform === 'node' ? id.endsWith('/napi/index.mjs') : entry === 'riplh' && id.endsWith('.wasm'),
       })
       try {
-        const { output } = await bundle.generate({ format: 'esm', minify: true })
+        const { output } = await bundle.generate({ format: 'esm', minify: true, codeSplitting: false })
         const sizes = [result.outputFiles[0].contents, output[0].code].map(code => gzipSync(code, { level: 9 }).length)
         process.stdout.write(`${target} ${entry} { ${name} }   esbuild ${sizes[0]} B   Rolldown ${sizes[1]} B   budget ${budget} B gzip\n`)
         if (sizes.some(bytes => bytes > budget))

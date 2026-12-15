@@ -32,11 +32,12 @@ console.log(lhr.audits['document-title']?.score) // 1
 
 If you already use Lighthouse, pass `lhr` directly to `generateReport(lhr, 'html')` from `lighthouse`.
 For scores alone, use `audit(page, { output: 'checks' })`. The compact result omits report details.
+Use `options.onlyCategories` to limit checks. Unknown names throw before a URL audit fetches the page.
 
-For one live URL, import `auditUrl` from `riplh/runner`. For multiple pages, reuse the same asset cache.
+For one live URL, import `auditUrl` from `riplh`. For multiple pages, reuse the same asset cache.
 
 ```ts
-import { createAuditor } from 'riplh/runner'
+import { createAuditor } from 'riplh'
 
 const auditor = createAuditor()
 try {
@@ -77,9 +78,9 @@ Node runs the async variant on its worker pool. WASM runs synchronously and retu
 Layer 2 is opt-in and treeshakable. Combine `riplh/browser` (`env.BROWSER` in Workers or `{ wsUrl }`) with `riplh/browser/node` (`launchBrowser()` locally), and choose a `layer` (`static`, `auto`, `escalate`, or `browser`):
 
 ```ts
+import { createAuditor } from 'riplh'
 import { createBrowserLayer } from 'riplh/browser'
 import { launchBrowser } from 'riplh/browser/node'
-import { createAuditor } from 'riplh/runner'
 
 const auditor = createAuditor({
   browser: createBrowserLayer(await launchBrowser()),
@@ -132,12 +133,14 @@ console.log(lhr.categories.seo?.score)
 ```
 
 If you supply the bytes, use `initSync({ module: bytes })` from `riplh/wasm`.
-Use `riplh/wasm/runner` and `riplh/wasm/pipeline` to share that instance.
+Import `createAuditor` and snapshot helpers from the same `riplh/wasm` module.
+In a browser, `auditAsync` still runs on the calling thread.
+Use the [Web Worker example](https://github.com/harlan-zw/riplh/tree/main/examples/wasm-worker) to keep the page responsive during large audits.
 
 ## Two-phase zero-HTML crawling
 
 ```ts
-import { analyzeAsset, extractPageSnapshot, finalizePageAudit } from 'riplh/pipeline'
+import { analyzeAsset, extractPageSnapshot, finalizePageAudit } from 'riplh'
 
 const snapshot = extractPageSnapshot({ url: 'https://example.com/', html })
 const asset = analyzeAsset({
