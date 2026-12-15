@@ -8,6 +8,7 @@ import {
   auditHtmlAsync,
   clearStylesheetCache,
   createAuditor,
+  createMemoryCache,
   extractPageSnapshot,
   extractPageSnapshotAsync,
   extractSubresourceManifest,
@@ -37,6 +38,22 @@ const CLEAN_HTML = `<!DOCTYPE html>
 </html>`
 
 describe('riplh native NAPI engine', () => {
+  it('counts UTF-8 bytes for documents and assets without Content-Length', async () => {
+    const url = 'https://example.com/'
+    const html = '<link rel="stylesheet" href="/app.css"><script src="/app.js"></script><p>東京</p>'
+    const css = `p::before{content:"${'☕'.repeat(600)}"}`
+    const js = `console.log("${'🌏'.repeat(300)}")`
+    const cache = createMemoryCache()
+    const auditor = createAuditor({
+      cache,
+      fetch: async input => new Response(String(input).endsWith('.css') ? css : js),
+    })
+    const { lhr } = await auditor.auditUrl(url, { prefetchedDocument: { html }, robotsTxt: null, llmsTxt: null })
+    expect(lhr.audits['total-byte-weight']?.numericValue).toBe(Buffer.byteLength(html + css + js))
+    expect((await cache.getAsset(`${url}app.css`))?.transferBytes).toBe(Buffer.byteLength(css))
+    expect((await cache.getAsset(`${url}app.js`))?.transferBytes).toBe(Buffer.byteLength(js))
+  })
+
   it('audits raw HTML with 121 implemented Lighthouse 13.5 audits', () => {
     const out = auditHtml('https://example.com/', CLEAN_HTML)
     expect(out.coverage.totalAudits).toBe(162)

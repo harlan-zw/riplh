@@ -495,6 +495,24 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     await auditor.close()
   })
 
+  it('analyzes UTF-8 scripts returned as base64 and keeps the original bytes for replay', async () => {
+    const script = 'if (location.pathname === "/pricing") console.log("☕")'
+    const body = Buffer.from(script).toString('base64')
+    const mock = createMockCdpTransport({
+      [page1]: { html: html1, subresources: [{ url: sharedJs, type: 'Script', body, contentType: 'application/javascript' }] },
+    })
+    const send = mock.transport.send
+    mock.transport.send = async (method, params, ...args) => method === 'Network.getResponseBody' && params?.requestId !== 'doc'
+      ? { body, base64Encoded: true }
+      : send(method, params, ...args)
+    const cache = createMemoryCache()
+    const auditor = createAuditor({ cache, layer: 'browser', fetch: mockFetch, browser: createBrowserLayer(mock.transport, { quietMs: 0 }) })
+    await auditor.auditUrl(page1)
+    expect((await cache.getAsset(sharedJs))?.pathChecks).toEqual([{ path: '/pricing', prefix: false }])
+    expect(await cache.getHttpResponse?.(sharedJs)).toMatchObject({ bodyText: script, bodyBase64: body })
+    await auditor.close()
+  })
+
   it('keeps pre-encoded browser responses intact for replay', async () => {
     const body = Buffer.from([0xFF, 0, 0x80]).toString('base64')
     const mock = createMockCdpTransport({
@@ -1891,6 +1909,40 @@ describe('two-layer auditor with explicit layer control and JS-fingerprint dedup
     for (const r of results)
       expect(r.lhr.audits['total-blocking-time']?.numericValue).toBe(45)
 
+    await auditor.close()
+  })
+
+  it('stops reading the cache after the first 100 same-origin replay URLs', async () => {
+    const mock = createMockCdpTransport({ [page1]: { html: html1 } })
+    const cache = createMemoryCache()
+    let consumed = 0
+    cache.listHttpResponseUrls = function* () {
+      yield stripeJs
+      for (let i = 0; i < 150; i++) {
+        consumed++
+        yield `${origin}/${i}.js`
+      }
+    }
+    const auditor = createAuditor({ cache, layer: 'browser', fetch: mockFetch, browser: createBrowserLayer(mock.transport, { quietMs: 0 }) })
+    await auditor.auditUrl(page1)
+    expect(consumed).toBe(100)
+    const patterns = mock.fetchEnableCalls[0]?.patterns as Array<{ urlPattern: string }>
+    expect(patterns.map(p => p.urlPattern)).toEqual(Array.from({ length: 100 }, (_, i) => `${origin}/${i}.js`))
+    await auditor.close()
+  })
+
+  it('falls back to scoped interception if a cache cannot list URLs', async () => {
+    const mock = createMockCdpTransport({ [page1]: { html: html1 } })
+    const cache = createMemoryCache()
+    cache.listHttpResponseUrls = () => {
+      throw new Error('Cache index unavailable')
+    }
+    const auditor = createAuditor({ cache, layer: 'browser', fetch: mockFetch, browser: createBrowserLayer(mock.transport, { quietMs: 0 }) })
+    await auditor.auditUrl(page1)
+    expect(mock.fetchEnableCalls[0]?.patterns).toEqual([
+      { urlPattern: `${origin}/*`, resourceType: 'Stylesheet', requestStage: 'Request' },
+      { urlPattern: `${origin}/*`, resourceType: 'Script', requestStage: 'Request' },
+    ])
     await auditor.close()
   })
 
