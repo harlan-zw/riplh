@@ -442,7 +442,8 @@ fn collect_subresource_manifest(doc: &Document, page_url: &str) -> SubresourceMa
           }
       }
       "script" => {
-        if let Some(src) = el.attr("src").and_then(resolve_url)
+        if let Some((src, _)) = el.external_script()
+          && let Some(src) = resolve_url(src)
           && seen_scripts.insert(src.clone()) {
             script_urls.push(src);
           }
@@ -897,6 +898,16 @@ mod tests {
     let html = format!("{}<img src='last.png'><img src='over.png'>", "<p>text</p>".repeat(pairs));
     let manifest = extract_subresource_manifest("https://example.com/", &html);
     assert_eq!(manifest.image_urls, ["https://example.com/last.png"]);
+  }
+
+  #[test]
+  fn script_discovery_skips_data_blocks_and_legacy_fallbacks() {
+    let html = r#"<script nomodule src="/legacy.js"></script>
+      <script type="application/json" src="/config.json"></script>
+      <script type="MoDuLe" src="/app.js"></script>
+      <script type="text/javascript" src="/classic.js"></script>"#;
+    let manifest = extract_subresource_manifest("https://example.com/", html);
+    assert_eq!(manifest.script_urls, ["https://example.com/app.js", "https://example.com/classic.js"]);
   }
 
   #[test]

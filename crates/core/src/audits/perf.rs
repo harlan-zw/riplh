@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use super::{AuditResult, make_node_item, make_table_details};
 use crate::css::StyleEngine;
+use crate::html::dom::ScriptKind;
 use crate::html::url::ParsedUrl;
 use crate::html::{Document, NodeId};
 use crate::image_sniff::{ImageFormat, ImageMeta};
@@ -46,6 +47,15 @@ struct SimCpuNode {
   depends_on_cpu: Vec<usize>,
 }
 
+pub(crate) fn is_empty_spa_shell(doc: &Document) -> bool {
+  const MIN_CHARS: usize = 150;
+  doc.visible_char_count(doc.body_node.unwrap_or(0), MIN_CHARS) < MIN_CHARS
+    && doc.elements_by_tag("script").any(|id| {
+      let Some(el) = doc.element(id) else { return false };
+      !el.in_template && el.external_script().is_some() && !doc.has_ancestor_tag(id, "noscript")
+    })
+}
+
 pub fn run_perf_audits(
   doc: &Document,
   styles: &StyleEngine,
@@ -53,6 +63,18 @@ pub fn run_perf_audits(
   js: &JsAnalysis,
   img_metas: &HashMap<NodeId, ImageMeta>,
   input: &AuditInput,
+) -> Vec<AuditResult> {
+  run_perf_audits_with_shell(doc, styles, layout, js, img_metas, input, is_empty_spa_shell(doc))
+}
+
+pub(crate) fn run_perf_audits_with_shell(
+  doc: &Document,
+  styles: &StyleEngine,
+  layout: &LayoutEngine,
+  js: &JsAnalysis,
+  img_metas: &HashMap<NodeId, ImageMeta>,
+  input: &AuditInput,
+  is_empty_spa: bool,
 ) -> Vec<AuditResult> {
   let is_desktop = input.options.form_factor.eq_ignore_ascii_case("desktop");
   let is_snapshot = input.options.gather_mode.eq_ignore_ascii_case("snapshot");
@@ -128,11 +150,6 @@ pub fn run_perf_audits(
         .and_then(|e| e.attr("fetchpriority"))
         .is_some_and(|p| p.eq_ignore_ascii_case("high"))
     });
-  let body_text_len = doc.body_node.map(|b| doc.visible_text(b).len()).unwrap_or(0);
-  let is_empty_spa = body_text_len < 150
-    && doc
-      .elements_by_tag("script")
-      .any(|id| doc.element(id).is_some_and(|e| e.has_attr("src")));
 
   // Build Lantern DAG nodes
   let mut net_nodes: Vec<SimNetNode> = Vec::new();
@@ -2337,31 +2354,6 @@ fn find_img_resource<'a>(
   None
 }
 
-fn is_valid_js_script_type(script_type: Option<&str>) -> bool {
-  let Some(raw) = script_type else { return true };
-  let t = raw.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-  t.is_empty()
-    || matches!(
-      t.as_str(),
-      "text/javascript"
-        | "application/javascript"
-        | "text/ecmascript"
-        | "application/ecmascript"
-        | "text/jscript"
-        | "text/javascript1.0"
-        | "text/javascript1.1"
-        | "text/javascript1.2"
-        | "text/javascript1.3"
-        | "text/javascript1.4"
-        | "text/javascript1.5"
-        | "text/livescript"
-        | "text/x-ecmascript"
-        | "text/x-javascript"
-        | "application/x-ecmascript"
-        | "application/x-javascript"
-    )
-}
-
 fn parse_media_px_constraint(media: &str, key: &str) -> Option<f64> {
   let idx = media.find(key)?;
   let rest = media[idx + key.len()..].trim_start();
@@ -2434,7 +2426,9 @@ fn scan_html_perf(
 
   for id in doc.element_ids() {
     let Some(el) = doc.element(id) else { continue };
-    if el.in_template || doc.has_ancestor_tag(id, "noscript") {
+    if !matches!(el.tag.as_str(), "link" | "script" | "img")
+      || el.in_template || doc.has_ancestor_tag(id, "noscript")
+    {
       continue;
     }
     match el.tag.as_str() {
@@ -2478,15 +2472,14 @@ fn scan_html_perf(
         }
       }
       "script" => {
-        if let Some(src) = el.attr("src").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if let Some((src, kind)) = el.external_script() {
           let resolved = resolve_str(base, src);
           all_html_asset_urls.insert(resolved.clone());
           let explicit_render_blocking = el
             .attr("blocking")
             .is_some_and(|b| b.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("render")));
-          let is_js = is_valid_js_script_type(el.attr("type"));
           let is_async = el.has_attr("async") || el.has_attr("defer");
-          if is_js && !is_async && (el.in_head || explicit_render_blocking) {
+          if kind == ScriptKind::Classic && !is_async && (el.in_head || explicit_render_blocking) {
             blocking.push((resolved, false));
           }
         }

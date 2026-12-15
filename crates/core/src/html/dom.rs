@@ -1,6 +1,7 @@
 //! Single-pass HTML scanner (adapted from mdream's byte scanner patterns) + flat arena DOM.
 
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 
 use super::entities::{decode_html_attribute_entities, decode_html_entities};
 use super::url::ParsedUrl;
@@ -88,7 +89,40 @@ pub struct ElementData {
   pub in_template: bool,
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) enum ScriptKind {
+  Classic,
+  Module,
+}
+
+fn is_classic_script_type(script_type: Option<&str>) -> bool {
+  let Some(raw) = script_type else { return true };
+  let t = raw.split(';').next().unwrap_or("").trim();
+  t.is_empty()
+    || [
+      "text/javascript", "application/javascript", "text/ecmascript", "application/ecmascript",
+      "text/jscript", "text/javascript1.0", "text/javascript1.1", "text/javascript1.2",
+      "text/javascript1.3", "text/javascript1.4", "text/javascript1.5", "text/livescript",
+      "text/x-ecmascript", "text/x-javascript", "application/x-ecmascript", "application/x-javascript",
+    ].iter().any(|mime| t.eq_ignore_ascii_case(mime))
+}
+
 impl ElementData {
+  pub(crate) fn external_script(&self) -> Option<(&str, ScriptKind)> {
+    let src = self.attr("src")?.trim();
+    if src.is_empty() {
+      return None;
+    }
+    let ty = self.attr("type");
+    if ty.is_some_and(|t| t.trim().eq_ignore_ascii_case("module")) {
+      Some((src, ScriptKind::Module))
+    } else if !self.has_attr("nomodule") && is_classic_script_type(ty) {
+      Some((src, ScriptKind::Classic))
+    } else {
+      None
+    }
+  }
+
   #[inline]
   pub fn is_declarative_shadow_template(&self) -> bool {
     self.tag == "template"
@@ -218,6 +252,24 @@ enum Visibility {
   Hidden,
 }
 
+enum TextPart<'a> {
+  Text(&'a str),
+  BlockBoundary,
+}
+
+#[derive(Default)]
+struct OpenElement {
+  id: NodeId,
+  // The stack index of the paragraph in button scope. Zero is the document root.
+  paragraph: usize,
+}
+
+impl OpenElement {
+  fn tag<'a>(&self, doc: &'a Document) -> &'a str {
+    doc.element(self.id).map_or("", |el| el.tag.as_str())
+  }
+}
+
 #[derive(Debug, Clone)]
 pub struct Document {
   pub nodes: Vec<Node>,
@@ -301,7 +353,7 @@ impl Document {
       next_sibling: None,
     });
 
-    let mut stack: Vec<(NodeId, String)> = vec![(0, String::new())];
+    let mut stack = vec![OpenElement::default()];
     let bytes = html.as_bytes();
     let len = bytes.len();
     let mut pos = 0usize;
@@ -313,15 +365,15 @@ impl Document {
     while pos < len {
       // Fast scan for next '<'
       let text_start = pos;
-      while pos < len && bytes[pos] != b'<' {
-        pos += 1;
+      if bytes[pos] != b'<' {
+        pos = memchr::memchr(b'<', &bytes[pos..]).map_or(len, |offset| pos + offset);
       }
       if pos > text_start && skipped_svg_depth == 0 {
         if doc.nodes.len() < MAX_DOM_NODES {
           // Keep text nodes for the same DOM limit and parent relationships in both passes.
           let raw_text = if manifest_only { "" } else { &html[text_start..pos] };
           let decoded = decode_html_entities(raw_text);
-          let parent_id = stack.last().map(|(id, _)| *id).unwrap_or(0);
+          let parent_id = stack.last().unwrap().id;
           doc.append_child(parent_id, NodeKind::Text(decoded.into_owned()));
         } else {
           doc.dom_truncated = true;
@@ -341,7 +393,7 @@ impl Document {
           if let Some(end) = find_bytes(&bytes[pos + 9..], b"]]>") {
             if skipped_svg_depth == 0 && doc.nodes.len() < MAX_DOM_NODES {
               let text = if manifest_only { "" } else { &html[pos + 9..pos + 9 + end] };
-              let parent_id = stack.last().map(|(id, _)| *id).unwrap_or(0);
+              let parent_id = stack.last().unwrap().id;
               doc.append_child(parent_id, NodeKind::Text(text.to_string()));
             }
             pos = pos + 9 + end + 3;
@@ -407,13 +459,13 @@ impl Document {
             continue;
           }
           // Find matching open tag in stack (bounded search to handle broken HTML cleanly)
-          if let Some(idx) = stack.iter().rposition(|(_, t)| t.eq_ignore_ascii_case(tag_name))
+          if let Some(idx) = stack.iter().rposition(|entry| entry.tag(&doc).eq_ignore_ascii_case(tag_name))
             && idx > 0 {
-              for (_, popped_tag) in stack.drain(idx..) {
-                if popped_tag == "head" {
-                  in_head = false;
-                } else if popped_tag == "svg" {
-                  svg_depth = svg_depth.saturating_sub(1);
+              for entry in stack.drain(idx..) {
+                match entry.tag(&doc) {
+                  "head" => in_head = false,
+                  "svg" => svg_depth = svg_depth.saturating_sub(1),
+                  _ => {}
                 }
               }
             }
@@ -481,7 +533,7 @@ impl Document {
         }
 
         // HTML5 implicit closing rules
-        apply_implicit_closes(&tag_name, &mut stack, &mut in_head);
+        apply_implicit_closes(&doc, &tag_name, &mut stack, &mut in_head);
 
         if tag_name == "body" {
           in_head = false;
@@ -517,14 +569,14 @@ impl Document {
 
         let skip_json_script_body = tag_name == "script" && is_json_data_script(&attrs);
 
-        let parent_id = stack.last().map(|(id, _)| *id).unwrap_or(0);
+        let parent_id = stack.last().unwrap().id;
         let in_template = doc.element(parent_id).is_some_and(|parent| {
           parent.in_template || (parent.tag == "template" && !parent.is_declarative_shadow_template())
         });
         let node_id = doc.append_child(
           parent_id,
           NodeKind::Element(ElementData {
-            tag: tag_name.clone(),
+            tag: tag_name,
             attrs,
             in_head: elem_in_head,
             in_svg: elem_in_svg,
@@ -546,6 +598,7 @@ impl Document {
           }
         }
 
+        let tag_name = doc.nodes[node_id].as_element().unwrap().tag.as_str();
         if tag_name == "html" && doc.html_node.is_none() {
           doc.html_node = Some(node_id);
         } else if tag_name == "head" && doc.head_node.is_none() {
@@ -555,9 +608,9 @@ impl Document {
         }
 
         // Raw text tags: scan verbatim until matching `</tag>`
-        if !is_void && is_raw_text_tag(&tag_name) {
+        if !is_void && is_raw_text_tag(tag_name) {
           let content_start = pos;
-          let (content_end, after_close) = scan_raw_text_end(bytes, pos, &tag_name);
+          let (content_end, after_close) = scan_raw_text_end(bytes, pos, tag_name);
           let raw = &html[content_start..content_end];
           #[cfg(feature = "js-ast")]
           if tag_name == "script" {
@@ -600,14 +653,19 @@ impl Document {
           } else if tag_name == "svg" {
             svg_depth += 1;
           }
-          stack.push((node_id, tag_name));
+          let paragraph = match tag_name {
+            "p" => stack.len(),
+            "applet" | "caption" | "html" | "table" | "td" | "th" | "marquee" | "object" | "template" | "button" => 0,
+            _ => stack.last().unwrap().paragraph,
+          };
+          stack.push(OpenElement { id: node_id, paragraph });
         }
         continue;
       }
 
       // Stray '<' treated as literal text
       if skipped_svg_depth == 0 && doc.nodes.len() < MAX_DOM_NODES {
-        let parent_id = stack.last().map(|(id, _)| *id).unwrap_or(0);
+        let parent_id = stack.last().unwrap().id;
         doc.append_child(parent_id, NodeKind::Text("<".to_string()));
       }
       pos += 1;
@@ -698,47 +756,90 @@ impl Document {
   /// Collect raw text content of a subtree (ignoring script/style).
   pub fn text_content(&self, root: NodeId) -> String {
     let mut out = String::new();
-    self.collect_text(root, &mut out, false);
+    let _ = self.visit_text(root, false, &mut |part| {
+      match part {
+        TextPart::Text(t) => out.push_str(t),
+        TextPart::BlockBoundary if !out.is_empty() && !out.ends_with(' ') => out.push(' '),
+        TextPart::BlockBoundary => {}
+      }
+      ControlFlow::Continue(())
+    });
     out
   }
 
   /// Collect visible text content of a subtree (skipping script/style/noscript/template/hidden).
   pub fn visible_text(&self, root: NodeId) -> String {
     let mut out = String::new();
-    self.collect_text(root, &mut out, true);
-    collapse_whitespace(&out)
+    self.visible_chars(root, usize::MAX, |ch| out.push(ch));
+    out
   }
 
-  fn collect_text(&self, id: NodeId, out: &mut String, visible_only: bool) {
-    match &self.nodes[id].kind {
-      NodeKind::Text(t) => out.push_str(t),
-      NodeKind::Element(e) => {
-        if matches!(
-          e.tag.as_str(),
-          "script" | "style" | "template" | "noscript"
-        ) {
-          return;
+  pub(crate) fn visible_char_count(&self, root: NodeId, limit: usize) -> usize {
+    self.visible_chars(root, limit, |_| {})
+  }
+
+  fn visible_chars(&self, root: NodeId, limit: usize, mut emit: impl FnMut(char)) -> usize {
+    let mut count = 0;
+    let mut pending_space = false;
+    let _ = self.visit_text(root, true, &mut |part| {
+      let TextPart::Text(text) = part else {
+        pending_space = count > 0;
+        return ControlFlow::Continue(());
+      };
+      for ch in text.chars() {
+        if ch.is_whitespace() {
+          pending_space = count > 0;
+          continue;
         }
-        if visible_only && e.is_hidden_attr() {
-          return;
+        // A separator counts only when another visible character follows.
+        if pending_space {
+          emit(' ');
+          count += 1;
+          pending_space = false;
+        }
+        emit(ch);
+        count += 1;
+        if count >= limit {
+          return ControlFlow::Break(());
+        }
+      }
+      ControlFlow::Continue(())
+    });
+    count.min(limit)
+  }
+
+  fn visit_text(&self, id: NodeId, visible_only: bool, emit: &mut impl FnMut(TextPart<'_>) -> ControlFlow<()>) -> ControlFlow<()> {
+    match &self.nodes[id].kind {
+      NodeKind::Text(t) => emit(TextPart::Text(t))?,
+      NodeKind::Element(e) => {
+        if matches!(e.tag.as_str(), "script" | "style" | "template" | "noscript")
+          || (visible_only && (e.tag == "head" || e.is_hidden_attr())) {
+          return ControlFlow::Continue(());
         }
         let is_block = is_block_tag(&e.tag);
-        if is_block && !out.is_empty() && !out.ends_with(' ') {
-          out.push(' ');
+        if is_block {
+          emit(TextPart::BlockBoundary)?;
         }
-        for child in self.children(id) {
-          self.collect_text(child, out, visible_only);
+        if visible_only && e.tag == "details" && !e.has_attr("open") {
+          if let Some(summary) = self.children(id).find(|&c| self.element(c).is_some_and(|el| el.tag == "summary")) {
+            self.visit_text(summary, visible_only, emit)?;
+          }
+        } else {
+          for child in self.children(id) {
+            self.visit_text(child, visible_only, emit)?;
+          }
         }
-        if is_block && !out.is_empty() && !out.ends_with(' ') {
-          out.push(' ');
+        if is_block {
+          emit(TextPart::BlockBoundary)?;
         }
       }
       NodeKind::Document => {
         for child in self.children(id) {
-          self.collect_text(child, out, visible_only);
+          self.visit_text(child, visible_only, emit)?;
         }
       }
     }
+    ControlFlow::Continue(())
   }
 
   /// True if `node_id` is inside a closed `<details>` (without `open`) and NOT inside its first `<summary>` child.
@@ -1458,46 +1559,45 @@ fn scan_raw_text_end(bytes: &[u8], start: usize, tag: &str) -> (usize, usize) {
   (len, len)
 }
 
-fn apply_implicit_closes(tag: &str, stack: &mut Vec<(NodeId, String)>, in_head: &mut bool) {
+fn apply_implicit_closes(doc: &Document, tag: &str, stack: &mut Vec<OpenElement>, in_head: &mut bool) {
   if tag == "body" {
-    if let Some(idx) = stack.iter().rposition(|(_, t)| t == "head") {
+    if let Some(idx) = stack.iter().rposition(|entry| entry.tag(doc) == "head") {
       stack.truncate(idx);
       *in_head = false;
     }
     return;
   }
-  if is_p_closing_tag(tag) {
-    pop_in_scope(
-      stack,
-      &["p"],
-      &["applet", "caption", "html", "table", "td", "th", "marquee", "object", "template", "button"],
-    );
+  let paragraph = stack.last().unwrap().paragraph;
+  if paragraph != 0 && is_p_closing_tag(tag) {
+    stack.truncate(paragraph);
   }
   match tag {
     "li" => pop_in_scope(
+      doc,
       stack,
       &["li"],
       &["ul", "ol", "menu", "dir", "table", "td", "th", "caption", "template", "html", "body", "marquee", "object", "applet", "button"],
     ),
     "dt" | "dd" => pop_in_scope(
+      doc,
       stack,
       &["dt", "dd"],
       &["dl", "table", "td", "th", "caption", "template", "html", "body", "marquee", "object", "applet", "button"],
     ),
-    "td" | "th" => pop_if_top(stack, &["td", "th"]),
-    "tr" => pop_if_top(stack, &["td", "th", "tr"]),
+    "td" | "th" => pop_if_top(doc, stack, &["td", "th"]),
+    "tr" => pop_if_top(doc, stack, &["td", "th", "tr"]),
     "thead" | "tbody" | "tfoot" => {
-      pop_if_top(stack, &["td", "th", "tr", "thead", "tbody", "tfoot"])
+      pop_if_top(doc, stack, &["td", "th", "tr", "thead", "tbody", "tfoot"])
     }
-    "option" => pop_if_top(stack, &["option"]),
-    "optgroup" => pop_if_top(stack, &["option", "optgroup"]),
+    "option" => pop_if_top(doc, stack, &["option"]),
+    "optgroup" => pop_if_top(doc, stack, &["option", "optgroup"]),
     _ => {}
   }
 }
 
-fn pop_in_scope(stack: &mut Vec<(NodeId, String)>, targets: &[&str], barriers: &[&str]) {
+fn pop_in_scope(doc: &Document, stack: &mut Vec<OpenElement>, targets: &[&str], barriers: &[&str]) {
   for idx in (1..stack.len()).rev() {
-    let t = stack[idx].1.as_str();
+    let t = stack[idx].tag(doc);
     if targets.contains(&t) {
       stack.truncate(idx);
       return;
@@ -1508,14 +1608,9 @@ fn pop_in_scope(stack: &mut Vec<(NodeId, String)>, targets: &[&str], barriers: &
   }
 }
 
-fn pop_if_top(stack: &mut Vec<(NodeId, String)>, tags: &[&str]) {
-  while stack.len() > 1 {
-    if let Some((_, top)) = stack.last()
-      && tags.contains(&top.as_str()) {
-        stack.pop();
-        continue;
-      }
-    break;
+fn pop_if_top(doc: &Document, stack: &mut Vec<OpenElement>, tags: &[&str]) {
+  while stack.len() > 1 && tags.contains(&stack.last().unwrap().tag(doc)) {
+    stack.pop();
   }
 }
 
@@ -1658,6 +1753,20 @@ pub fn collapse_whitespace(s: &str) -> String {
     out.pop();
   }
   out
+}
+
+#[cfg(test)]
+#[test]
+fn paragraph_scope_returns_after_nested_buttons_and_explicit_closes() {
+  let doc = Document::parse(
+    "<body><P id=outer><button><p id=inner>Inside<div id=a></div></button>After<section id=b></section>
+     <p id=next>More</P><span id=c>Tail</span></body>",
+  );
+  let id = |name: &str| doc.id_map[name][0];
+  assert_eq!(doc.text_content(id("inner")), "Inside ");
+  assert_eq!(doc.visible_text(id("outer")), "Inside After");
+  assert_eq!(doc.nodes[id("b")].parent, doc.body_node);
+  assert_eq!(doc.nodes[id("c")].parent, doc.body_node);
 }
 
 #[cfg(test)]

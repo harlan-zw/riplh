@@ -191,8 +191,9 @@ fn run_audit_with_document(input: &AuditInput, mut doc: Document) -> FullAuditOu
   }
 
   // 4. Performance (Lantern FCP/LCP + 15 SSR insights/diagnostics)
+  let empty_spa_shell = audits::perf::is_empty_spa_shell(&doc);
   if want_perf {
-    for a in audits::perf::run_perf_audits(&doc, &styles, &layout, &js, &img_metas, input) {
+    for a in audits::perf::run_perf_audits_with_shell(&doc, &styles, &layout, &js, &img_metas, input, empty_spa_shell) {
       audit_map.insert(a.id.clone(), a);
     }
   }
@@ -243,13 +244,6 @@ fn run_audit_with_document(input: &AuditInput, mut doc: Document) -> FullAuditOu
   }
 
   // Escalation detection (0-byte auto-router hints)
-  let body_text_len = doc
-    .body_node
-    .map(|b| doc.visible_text(b).len())
-    .unwrap_or(0);
-  let has_ext_script = doc.elements_by_tag("script").any(|id| {
-    doc.element(id).is_some_and(|e| e.has_attr("src"))
-  });
   let eager_js_bytes: usize = input
     .resources
     .iter()
@@ -257,7 +251,7 @@ fn run_audit_with_document(input: &AuditInput, mut doc: Document) -> FullAuditOu
     .map(|r| r.transfer_bytes)
     .sum();
   let needs_browser = EscalationSignals {
-    empty_spa_shell: body_text_len < 150 && has_ext_script,
+    empty_spa_shell,
     uses_imperative_webmcp: !js.imperative_webmcp_tools.is_empty(),
     heavy_js_tbt_risk: js.tbt.predicted_tbt_ms >= 200.0 || eager_js_bytes > 250_000,
     predicted_tbt_ms: js.tbt.predicted_tbt_ms,
@@ -779,6 +773,50 @@ mod tests {
         gather_mode: "navigation".to_string(),
         only_categories: None,
       },
+    }
+  }
+
+  #[test]
+  fn spa_detection_counts_visible_characters_and_shares_the_css_decision() {
+    for (body, sparse) in [
+      ("界".repeat(149), true),
+      ("界".repeat(150), false),
+      (format!("<p>{}</p> \n <p>z</p>", "x".repeat(148)), false),
+      (format!("<span>{}</span><span>z</span>", "x".repeat(148)), true),
+      (format!("{} \n\t <span hidden>z</span>", "x".repeat(149)), true),
+      (format!("<details><summary>More</summary>{}</details>", "x".repeat(150)), true),
+      (format!("<details open><summary>More</summary>{}</details>", "x".repeat(150)), false),
+    ] {
+      let html = format!("<body>{body}<script type=module src='/app.js'></script></body>");
+      let out = run_audit(&minimal_input(&html));
+      assert_eq!(out.needs_browser.empty_spa_shell, sparse, "{body}");
+      #[cfg(feature = "css")]
+      assert_eq!(out.lhr.audits["unused-css-rules"].score.is_none(), sparse, "{body}");
+    }
+  }
+
+  #[test]
+  fn spa_detection_handles_omitted_body_tags_without_counting_the_head() {
+    let text = "x".repeat(150);
+    let head = format!("<head><title>{text}</title><script src='/app.js'></script></head>");
+    for (content, sparse) in [("Loading", true), (text.as_str(), false)] {
+      let mut input = minimal_input(&format!("{head}<main>{content}</main>"));
+      input.options.only_categories = Some(vec!["seo".to_string()]);
+      assert_eq!(run_audit(&input).needs_browser.empty_spa_shell, sparse);
+    }
+  }
+
+  #[test]
+  fn spa_detection_requires_an_active_external_script() {
+    for markup in [
+      "<script src='  '></script>",
+      "<template><script src='/app.js'></script></template>",
+      "<noscript><script src='/app.js'></script></noscript>",
+      "<script type='application/json' src='/data.json'></script>",
+      "<script nomodule src='/legacy.js'></script>",
+    ] {
+      let out = run_audit(&minimal_input(&format!("<body>{markup}</body>")));
+      assert!(!out.needs_browser.empty_spa_shell, "{markup}");
     }
   }
 
