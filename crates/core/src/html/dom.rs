@@ -114,11 +114,15 @@ impl ElementData {
     if src.is_empty() {
       return None;
     }
+    Some((src, self.script_kind()?))
+  }
+
+  pub(crate) fn script_kind(&self) -> Option<ScriptKind> {
     let ty = self.attr("type");
     if ty.is_some_and(|t| t.trim().eq_ignore_ascii_case("module")) {
-      Some((src, ScriptKind::Module))
+      Some(ScriptKind::Module)
     } else if !self.has_attr("nomodule") && is_classic_script_type(ty) {
-      Some((src, ScriptKind::Classic))
+      Some(ScriptKind::Classic)
     } else {
       None
     }
@@ -739,6 +743,18 @@ impl Document {
     self.nodes.iter().filter_map(move |n| match &n.kind {
       NodeKind::Element(e) if e.tag == tag => Some(n.id),
       _ => None,
+    })
+  }
+
+  /// Includes data blocks. The parser stores one raw text child or just the JSON byte count.
+  pub(crate) fn inline_scripts(&self) -> impl Iterator<Item = (NodeId, &ElementData, &str)> {
+    self.elements_by_tag("script").filter_map(|id| {
+      let el = self.element(id)?;
+      if el.in_template || el.has_attr("src") || self.has_ancestor_tag(id, "noscript") {
+        return None;
+      }
+      let raw = self.children(id).next().and_then(|child| self.nodes[child].as_text()).unwrap_or("");
+      Some((id, el, raw))
     })
   }
 

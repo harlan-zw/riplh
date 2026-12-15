@@ -66,6 +66,16 @@ pub struct ImperativeWebMcpTool {
   pub source: String,
 }
 
+fn minification_savings(code: &str, transfer_bytes: usize) -> Option<(usize, usize, f64)> {
+  if code.len() < 2048 || transfer_bytes < 2048 {
+    return None;
+  }
+  let saved = code.len().saturating_sub(compute_js_token_length(code));
+  let ratio = saved as f64 / code.len() as f64;
+  let bytes = (transfer_bytes as f64 * ratio).round() as usize;
+  (ratio >= 0.10 && bytes >= 2048).then_some((transfer_bytes, bytes, ratio * 100.0))
+}
+
 /// Analyze a single external script ONCE for site-wide asset caching (`analyze_asset`).
 pub fn analyze_single_script(
   url: &str,
@@ -78,18 +88,7 @@ pub fn analyze_single_script(
   source_map_valid: Option<bool>,
   source_map_error: Option<&str>,
 ) -> CachedScriptSummary {
-  let mut unminified = None;
-  if code.len() >= 2048 {
-    let token_len = compute_js_token_length(code);
-    if code.len() > token_len {
-      let wasted_ratio = (code.len() - token_len) as f64 / code.len() as f64;
-      let wasted_bytes = (transfer_bytes as f64 * wasted_ratio).round() as usize;
-      if wasted_ratio >= 0.10 && wasted_bytes >= 2048 {
-        unminified = Some((transfer_bytes, wasted_bytes, wasted_ratio * 100.0));
-      }
-    }
-  }
-
+  let unminified = minification_savings(code, transfer_bytes);
   let legacy_js = detect_legacy_js(url, code, decoded_bytes, transfer_bytes, source_map);
   let source_map_report = analyze_source_map(
     url,
@@ -269,45 +268,27 @@ pub fn analyze_scripts(doc: &Document, input: &AuditInput) -> JsAnalysis {
       .map(|b| (b as f64 / input.html.len() as f64).clamp(0.10, 1.0))
       .unwrap_or(0.33)
   };
-  let mut prepaint_candidates: Vec<String> = Vec::new();
-  // (label, content, decoded_bytes, transfer_bytes, source_map, source_map_url, source_map_valid, source_map_error, is_ext)
-  let mut all_scripts: Vec<(String, String, usize, usize, Option<&str>, Option<&str>, Option<bool>, Option<&str>, bool)> = Vec::new();
-
-  for id in doc.elements_by_tag("script") {
-    let Some(el) = doc.element(id) else { continue };
-    if el.has_attr("src") {
-      continue;
-    }
-    if let Some(t) = el.attr("type").map(|s| s.trim().to_ascii_lowercase())
-      && !t.is_empty()
-        && !matches!(
-          t.as_str(),
-          "module" | "text/javascript" | "application/javascript" | "text/ecmascript"
-        )
-      {
-        continue;
-      }
-    let mut code = String::new();
-    for c in doc.children(id) {
-      if let Some(t) = doc.nodes[c].as_text() {
-        code.push_str(t);
-      }
-    }
-    if code.trim().is_empty() {
-      continue;
-    }
-    if el.in_head && code.len() <= 8_192 {
-      prepaint_candidates.push(code.clone());
-    }
-    let len = code.len();
-    let inline_xfer = (len as f64 * html_ratio).round() as usize;
-    all_scripts.push((format!("inline-script#{}", id), code, len, inline_xfer, None, None, None, None, false));
-  }
-
+  let mut prepaint_candidates = Vec::new();
+  let mut large_inline_sizes = Vec::new();
   #[cfg(feature = "js-ast")]
-  if all_scripts.iter().any(|(_, code, ..)| code.len() <= dom_ready::MAX_SCRIPT_BYTES && code.contains("DOMContentLoaded")) {
-    analysis.dom_ready_handlers = dom_ready_handlers(doc, input);
-  }
+  let mut check_dom_ready = false;
+  let inline = doc.inline_scripts().filter_map(|(id, el, code)| {
+    let kind = el.script_kind()?;
+    if code.trim().is_empty() {
+      return None;
+    }
+    if el.in_head && kind == crate::html::dom::ScriptKind::Classic && code.len() <= 8192 {
+      prepaint_candidates.push(code);
+    }
+    if code.len() >= 8192 {
+      large_inline_sizes.push(code.len());
+    }
+    #[cfg(feature = "js-ast")]
+    {
+      check_dom_ready |= code.len() <= dom_ready::MAX_SCRIPT_BYTES && code.contains("DOMContentLoaded");
+    }
+    Some((std::borrow::Cow::Owned(format!("inline-script#{id}")), code, None))
+  });
 
   let cached_script_urls: std::collections::HashSet<&str> = input
     .cached_assets
@@ -315,31 +296,84 @@ pub fn analyze_scripts(doc: &Document, input: &AuditInput) -> JsAnalysis {
     .filter(|a| a.kind == "script" && a.script_summary.is_some())
     .map(|a| a.url.as_str())
     .collect();
+  analysis.source_maps.reserve(input.scripts.len().saturating_sub(cached_script_urls.len()));
+  let external = input.scripts.iter()
+    .filter(|s| !cached_script_urls.contains(s.url.as_str()))
+    .map(|s| (std::borrow::Cow::Borrowed(s.url.as_str()), s.content.as_str(), Some(s)));
 
-  for s in &input.scripts {
-    if s.render_blocking && s.content.len() <= 8_192 {
-      prepaint_candidates.push(s.content.clone());
+  // 2) Moonshot B + A: Minification, Legacy JS, Source Maps, WebMCP/Paste & AST TBT density
+  let mut ast_budget_bytes = 180_000usize;
+  let mut parsed_kb_total = 0.0f64;
+  let mut weighted_ops_total = 0.0f64;
+  let mut per_script_density = std::collections::HashMap::new();
+
+  for (label, code, external) in inline.chain(external) {
+    let label = label.as_ref();
+    let decoded_bytes = external.map_or(code.len(), |s| s.decoded_len());
+    let transfer_bytes = external.map_or_else(
+      || (code.len() as f64 * html_ratio).round() as usize,
+      |s| s.transfer_bytes.unwrap_or(decoded_bytes),
+    );
+    let source_map = external.and_then(|s| s.source_map.as_deref());
+    if let Some((total, wasted, percent)) = minification_savings(code, transfer_bytes) {
+      analysis.unminified_scripts.push((label.to_string(), total, wasted, percent));
     }
-    if cached_script_urls.contains(s.url.as_str()) {
-      continue;
+
+    // Moonshot B2: legacy-javascript-insight (exact 91-polyfill table + BYTE_THRESHOLD = 5000)
+    if let Some(finding) = detect_legacy_js(label, code, decoded_bytes, transfer_bytes, source_map) {
+      analysis.legacy_js.push(finding);
     }
-    let dec = s.decoded_bytes.unwrap_or(s.content.len()).max(s.content.len());
-    all_scripts.push((
-      s.url.clone(),
-      s.content.clone(),
-      dec,
-      s.transfer_bytes.unwrap_or(dec),
-      s.source_map.as_deref(),
-      s.source_map_url.as_deref(),
-      s.source_map_valid,
-      s.source_map_error.as_deref(),
-      true,
-    ));
+
+    // Moonshot B6/B7: source maps + duplicate external script hashes
+    if let Some(s) = external {
+      let is_fp = !is_third_party(label, page_url);
+      analysis.source_maps.push(analyze_source_map(
+        label,
+        code,
+        decoded_bytes,
+        transfer_bytes,
+        is_fp,
+        source_map,
+        s.source_map_url.as_deref(),
+        s.source_map_valid,
+        s.source_map_error.as_deref(),
+      ));
+      // Static ES imports for `network-dependency-tree-insight`
+      extract_static_es_imports(label, code, &mut analysis.static_imports);
+    }
+
+    // AST inspection (`oxc_parser`): WebMCP, paste blocking, and Moonshot A AST density (180 KB total cap!)
+    let has_webmcp = code.contains("modelContext") && code.contains("registerTool");
+    let has_paste = code.contains("paste") && code.contains("preventDefault");
+    let wants_density = external.is_some() && ast_budget_bytes > 0 && code.len() >= 1024 && code.len() <= 65_536;
+    if has_webmcp || has_paste || wants_density {
+      #[cfg(feature = "js-ast")]
+      {
+        let ops = inspect_with_oxc(label, code, has_webmcp, has_paste, wants_density, &mut analysis);
+        if wants_density && ops > 0.0 && let Some(s) = external {
+          let kb = (code.len() as f64) / 1024.0;
+          ast_budget_bytes = ast_budget_bytes.saturating_sub(code.len());
+          parsed_kb_total += kb;
+          weighted_ops_total += ops;
+          let d = ((ops / kb) / 80.0).clamp(0.6, 1.8);
+          per_script_density.insert(s.url.as_str(), d);
+        }
+      }
+      #[cfg(not(feature = "js-ast"))]
+      if has_webmcp || has_paste {
+        inspect_fallback(label, code, has_webmcp, has_paste, &mut analysis);
+      }
+    }
   }
 
-  // 1) Moonshot C: Bounded symbolic pre-paint JS micro-evaluator (<0.3ms!)
-  let prepaint_refs: Vec<&str> = prepaint_candidates.iter().map(|s| s.as_str()).collect();
-  analysis.prepaint = eval_prepaint_scripts(doc, &prepaint_refs, vw, is_desktop);
+  #[cfg(feature = "js-ast")]
+  if check_dom_ready {
+    analysis.dom_ready_handlers = dom_ready_handlers(doc, input);
+  }
+  prepaint_candidates.extend(input.scripts.iter()
+    .filter(|s| s.render_blocking && s.content.len() <= 8192)
+    .map(|s| s.content.as_str()));
+  analysis.prepaint = eval_prepaint_scripts(doc, &prepaint_candidates, vw, is_desktop);
   if analysis.prepaint.root_added_dark {
     analysis.head_adds_dark = true;
     analysis.has_theme_toggle_script = true;
@@ -352,74 +386,6 @@ pub fn analyze_scripts(doc: &Document, input: &AuditInput) -> JsAnalysis {
   #[cfg(not(feature = "js-ast"))]
   for script in &prepaint_candidates {
     detect_head_theme_script(script, &mut analysis);
-  }
-
-  // 2) Moonshot B + A: Minification, Legacy JS, Source Maps, WebMCP/Paste & AST TBT density
-  let mut ast_budget_bytes = 180_000usize;
-  let mut parsed_kb_total = 0.0f64;
-  let mut weighted_ops_total = 0.0f64;
-  let mut per_script_density: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
-
-  for (label, code, decoded_bytes, transfer_bytes, source_map, source_map_url, source_map_valid, source_map_error, is_ext) in &all_scripts {
-    // Minification check (exact Lighthouse `minification-estimator.js`: external AND inline scripts >= 10% and >= 2048B)
-    if code.len() >= 2048 {
-      let token_len = compute_js_token_length(code);
-      if code.len() > token_len {
-        let wasted_ratio = (code.len() - token_len) as f64 / code.len() as f64;
-        let wasted_bytes = (*transfer_bytes as f64 * wasted_ratio).round() as usize;
-        if wasted_ratio >= 0.10 && wasted_bytes >= 2048 {
-          analysis
-            .unminified_scripts
-            .push((label.clone(), *transfer_bytes, wasted_bytes, wasted_ratio * 100.0));
-        }
-      }
-    }
-
-    // Moonshot B2: legacy-javascript-insight (exact 91-polyfill table + BYTE_THRESHOLD = 5000)
-    if let Some(finding) = detect_legacy_js(label, code, *decoded_bytes, *transfer_bytes, *source_map) {
-      analysis.legacy_js.push(finding);
-    }
-
-    // Moonshot B6/B7: source maps + duplicate external script hashes
-    if *is_ext {
-      let is_fp = !is_third_party(label, page_url);
-      analysis.source_maps.push(analyze_source_map(
-        label,
-        code,
-        *decoded_bytes,
-        *transfer_bytes,
-        is_fp,
-        *source_map,
-        *source_map_url,
-        *source_map_valid,
-        *source_map_error,
-      ));
-      // Static ES imports for `network-dependency-tree-insight`
-      extract_static_es_imports(label, code, &mut analysis.static_imports);
-    }
-
-    // AST inspection (`oxc_parser`): WebMCP, paste blocking, and Moonshot A AST density (180 KB total cap!)
-    let has_webmcp = code.contains("modelContext") && code.contains("registerTool");
-    let has_paste = code.contains("paste") && code.contains("preventDefault");
-    let wants_density = *is_ext && ast_budget_bytes > 0 && code.len() >= 1024 && code.len() <= 65_536;
-    if has_webmcp || has_paste || wants_density {
-      #[cfg(feature = "js-ast")]
-      {
-        let ops = inspect_with_oxc(label, code, has_webmcp, has_paste, wants_density, &mut analysis);
-        if wants_density && ops > 0.0 {
-          let kb = (code.len() as f64) / 1024.0;
-          ast_budget_bytes = ast_budget_bytes.saturating_sub(code.len());
-          parsed_kb_total += kb;
-          weighted_ops_total += ops;
-          let d = ((ops / kb) / 80.0).clamp(0.6, 1.8);
-          per_script_density.insert(label.clone(), d);
-        }
-      }
-      #[cfg(not(feature = "js-ast"))]
-      if has_webmcp || has_paste {
-        inspect_fallback(label, code, has_webmcp, has_paste, &mut analysis);
-      }
-    }
   }
 
   // Fast path: merge pre-analyzed site-wide cached scripts in O(1) without re-running oxc_parser or polyfill scans!
@@ -454,7 +420,7 @@ pub fn analyze_scripts(doc: &Document, input: &AuditInput) -> JsAnalysis {
       parsed_kb_total += cs.parsed_kb;
       weighted_ops_total += cs.ast_ops;
       let d = ((cs.ast_ops / cs.parsed_kb) / 80.0).clamp(0.6, 1.8);
-      per_script_density.insert(asset.url.clone(), d);
+      per_script_density.insert(asset.url.as_str(), d);
     }
   }
 
@@ -467,47 +433,48 @@ pub fn analyze_scripts(doc: &Document, input: &AuditInput) -> JsAnalysis {
   let cpu_mult = if is_desktop { 1.0 } else { 4.0 };
   let mut script_tbt_ms = 0.0f64;
 
-  // Prefer per-resource script breakdown (covers all eager/sync/modulepreload/async scripts)
-  let mut seen_script_urls: std::collections::HashSet<&str> = std::collections::HashSet::new();
-  for r in &input.resources {
-    if r.resource_type != "script" {
-      continue;
+  let external_tbt = |url: &str, bytes: f64| {
+    let density = per_script_density.get(url).copied().unwrap_or(1.0);
+    // Even the highest weight cannot contribute below the long-task threshold.
+    if bytes / 1024.0 * 0.30 * density * cpu_mult <= 50.0 {
+      return 0.0;
     }
-    seen_script_urls.insert(r.url.as_str());
-    let decoded_kb = input
-      .scripts
-      .iter()
-      .find(|s| s.url == r.url)
-      .map(|s| s.content.len() as f64 / 1024.0)
-      .or_else(|| r.decoded_bytes.map(|b| b as f64 / 1024.0))
-      .unwrap_or_else(|| (r.transfer_bytes as f64 * 3.3) / 1024.0);
-    let is_3p = is_third_party(&r.url, page_url);
-    let is_tm = lookup_entity(&r.url).is_some_and(|e| e.is_tag_manager);
-    let w = if is_tm {
+    let weight = if lookup_entity(url).is_some_and(|e| e.is_tag_manager) {
       0.30
-    } else if is_3p {
+    } else if is_third_party(url, page_url) {
       0.20
     } else {
       0.14
     };
-    let density = per_script_density.get(&r.url).copied().unwrap_or(1.0);
-    let task_ms = decoded_kb * w * density * cpu_mult;
+    (bytes / 1024.0 * weight * density * cpu_mult - 50.0).max(0.0)
+  };
+  // Index only resources with script bodies. Mark matches here to avoid a second URL set.
+  let mut scripts = std::collections::HashMap::new();
+  if !input.resources.is_empty() {
+    scripts.reserve(input.scripts.len());
+    for s in &input.scripts {
+      scripts.insert(s.url.as_str(), (s.decoded_len(), false));
+    }
+  }
+  for r in &input.resources {
+    if r.resource_type != "script" {
+      continue;
+    }
+    let body_size = scripts.get_mut(r.url.as_str()).map(|(size, seen)| {
+      *seen = true;
+      *size
+    });
+    // A clipped body is a lower bound on the decoded resource size.
+    let bytes = body_size.max(r.decoded_bytes).map_or(r.transfer_bytes as f64 * 3.3, |n| n as f64);
+    script_tbt_ms += external_tbt(&r.url, bytes);
+  }
+  for size in large_inline_sizes {
+    let task_ms = size as f64 / 1024.0 * 0.12 * global_density * cpu_mult;
     script_tbt_ms += (task_ms - 50.0).max(0.0);
   }
-  // Include large inline JS scripts (>= 8 KB) not in resources
-  for (label, code, decoded_bytes, _, _, _, _, _, is_ext) in &all_scripts {
-    if !*is_ext && code.len() >= 8192 {
-      let decoded_kb = *decoded_bytes as f64 / 1024.0;
-      let task_ms = decoded_kb * 0.12 * global_density * cpu_mult;
-      script_tbt_ms += (task_ms - 50.0).max(0.0);
-    } else if *is_ext && !seen_script_urls.contains(label.as_str()) {
-      let decoded_kb = *decoded_bytes as f64 / 1024.0;
-      let is_3p = is_third_party(label, page_url);
-      let is_tm = lookup_entity(label).is_some_and(|e| e.is_tag_manager);
-      let w = if is_tm { 0.30 } else if is_3p { 0.20 } else { 0.14 };
-      let density = per_script_density.get(label).copied().unwrap_or(1.0);
-      let task_ms = decoded_kb * w * density * cpu_mult;
-      script_tbt_ms += (task_ms - 50.0).max(0.0);
+  for s in &input.scripts {
+    if !matches!(scripts.get(s.url.as_str()), Some((_, true))) && !cached_script_urls.contains(s.url.as_str()) {
+      script_tbt_ms += external_tbt(&s.url, s.decoded_len() as f64);
     }
   }
 
@@ -1000,6 +967,50 @@ fn has_punctuator_before(bytes: &[u8], start_pos: usize) -> bool {
 /// Exact port of Lighthouse `minification-estimator.js` `computeJSTokenLength`
 /// (with regex literal state, template `${...}` brace stack, and unbalanced guard).
 pub fn compute_js_token_length(content: &str) -> usize {
+  scan_js(content, |_| false).unwrap_or(content.len())
+}
+
+fn js_identifier_char(c: char) -> bool {
+  c.is_alphanumeric() || matches!(c, '_' | '$')
+}
+
+fn unload_callback(tail: &str) -> Option<&str> {
+  if let Some(rest) = tail.strip_prefix("addEventListener") {
+    let args = rest.trim_start().strip_prefix('(')?.trim_start();
+    let rest = args.strip_prefix("'unload'").or_else(|| args.strip_prefix("\"unload\""))?;
+    return rest.trim_start().strip_prefix(',').map(str::trim_start);
+  }
+  let rhs = tail.strip_prefix("onunload")?.trim_start().strip_prefix('=')?;
+  (!rhs.starts_with('=')).then(|| rhs.trim_start())
+}
+
+/// Recognize direct window registrations without parsing bundles or matching quoted examples.
+pub(crate) fn has_unload_handler(code: &str) -> bool {
+  if !code.contains("unload") {
+    return false;
+  }
+  scan_js(code, |i| {
+    if !matches!(code.as_bytes()[i], b'a' | b'o') {
+      return false;
+    }
+    let Some(handler) = unload_callback(&code[i..]) else { return false };
+    let prefix = &code[..i];
+    if prefix.ends_with(js_identifier_char) {
+      return false;
+    }
+    if let Some(receiver) = prefix.trim_end().strip_suffix('.') {
+      let name = receiver.trim_end().rsplit(|c| !js_identifier_char(c)).next();
+      if !matches!(name, Some("window" | "self" | "globalThis")) {
+        return false;
+      }
+    }
+    let value = handler.split(|c| !js_identifier_char(c)).next();
+    !matches!(value, Some("null" | "undefined")) && !handler.is_empty() && !handler.starts_with(')')
+  }).is_none()
+}
+
+/// Return the token length, or stop at a matching offset outside comments and literals.
+fn scan_js(content: &str, stop: impl Fn(usize) -> bool) -> Option<usize> {
   let bytes = content.as_bytes();
   let len = bytes.len();
   let mut i = 0usize;
@@ -1112,6 +1123,9 @@ pub fn compute_js_token_length(content: &str) -> usize {
       }
     }
 
+    if stop(i) {
+      return None;
+    }
     if c == b'{' && !template_stack.is_empty() {
       template_stack.push(false);
       total += 1;
@@ -1131,9 +1145,9 @@ pub fn compute_js_token_length(content: &str) -> usize {
 
   // Exact Lighthouse unbalanced guard (prevents truncated bundles from scoring as 90% comment!)
   if in_block_comment || string_open.is_some() {
-    return len;
+    return Some(len);
   }
-  total
+  Some(total)
 }
 
 /// Port of Lighthouse `minification-estimator.js` `computeCSSTokenLength`.

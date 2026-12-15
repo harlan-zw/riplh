@@ -257,13 +257,10 @@ pub(crate) fn run_perf_audits_with_shell(
   let mut other_img_wire: f64 = 0.0;
   let mut pess_fcp_mp_count = 0usize;
 
-  let script_dec_by_url: HashMap<&str, usize> = input
-    .scripts
-    .iter()
-    .map(|s| (s.url.as_str(), s.decoded_bytes.unwrap_or(s.content.len()).max(s.content.len())))
-    .collect();
-
   if !input.resources.is_empty() {
+    let script_dec_by_url: HashMap<&str, usize> = input.scripts.iter()
+      .map(|s| (s.url.as_str(), s.decoded_len()))
+      .collect();
     for r in &input.resources {
       // The simulation uses a minimum request size. The payload audit reports actual bytes.
       let xfer = r.transfer_bytes.max(512);
@@ -306,7 +303,7 @@ pub(crate) fn run_perf_audits_with_shell(
           let dec = script_dec_by_url
             .get(r.url.as_str())
             .copied()
-            .or(r.decoded_bytes)
+            .max(r.decoded_bytes)
             .unwrap_or(((xfer as f64) * 3.3).round() as usize) as f64;
           js_dec_all += dec;
           if eff_blocking {
@@ -698,7 +695,8 @@ pub(crate) fn run_perf_audits_with_shell(
   let cache_audit = audit_cache_insight(input);
 
   // Unminified CSS & JS (exact Lighthouse token-length state machines)
-  let (unmin_css_audit, unmin_js_audit) = audit_minification(&styles.unminified_css, js);
+  let unmin_css_audit = audit_css_minification(&styles.unminified_css);
+  let unmin_js_audit = audit_js_minification(js);
 
   // Image Delivery Insight (24-byte sniffed natural dimensions + AVIF 0.1667 BPP + GIF>100KiB + Taffy size)
   let img_delivery_audit = audit_image_delivery(doc, styles, layout, img_metas, input, is_desktop);
@@ -1084,11 +1082,8 @@ fn audit_unused_css_rules(styles: &StyleEngine, is_empty_spa: bool) -> AuditResu
   res
 }
 
-pub(crate) fn audit_minification(
-  css: &[(String, usize, usize, f64)],
-  js: &JsAnalysis,
-) -> (AuditResult, AuditResult) {
-  let unmin_css_audit = AuditResult::binary(
+pub(crate) fn audit_css_minification(css: &[(String, usize, usize, f64)]) -> AuditResult {
+  AuditResult::binary(
     "unminified-css",
     "Minify CSS",
     "Minify CSS",
@@ -1110,8 +1105,10 @@ pub(crate) fn audit_minification(
           .collect(),
       ))
     },
-  );
+  )
+}
 
+pub(crate) fn audit_js_minification(js: &JsAnalysis) -> AuditResult {
   let total_unmin_js: usize = js.unminified_scripts.iter().map(|(_, _, w, _)| *w).sum();
   let mut unmin_js_audit = AuditResult::binary(
     "unminified-javascript",
@@ -1143,7 +1140,7 @@ pub(crate) fn audit_minification(
     unmin_js_audit.display_value = Some(format!("Est savings of {:.0} KiB", total_unmin_js as f64 / 1024.0));
   }
 
-  (unmin_css_audit, unmin_js_audit)
+  unmin_js_audit
 }
 
 pub(crate) fn audit_legacy_javascript(js: &JsAnalysis) -> AuditResult {
@@ -1630,17 +1627,9 @@ fn audit_bf_cache(doc: &Document, input: &AuditInput) -> AuditResult {
     .body_node
     .and_then(|b| doc.element(b))
     .is_some_and(|e| e.has_attr("onunload"));
-  let has_unload_script = doc.elements_by_tag("script").any(|sid| {
-    doc.element(sid).is_some_and(|e| !e.has_attr("src") && !e.in_template) && {
-      let s = doc.text_content(sid);
-      s.contains("addEventListener('unload'")
-        || s.contains("addEventListener(\"unload\"")
-        || s.contains(".onunload")
-    }
-  }) || input.scripts.iter().any(|s| {
-    s.content.contains("addEventListener('unload'")
-      || s.content.contains("addEventListener(\"unload\"")
-  });
+  let has_unload_script = doc.inline_scripts().any(|(_, el, code)| {
+    el.script_kind().is_some() && crate::js_ast::has_unload_handler(code)
+  }) || input.scripts.iter().any(|s| crate::js_ast::has_unload_handler(&s.content));
   if has_unload_attr || has_unload_script {
     reasons.push(json!({
       "reason": "The page has an unload handler in the main frame, which prevents back/forward cache.",

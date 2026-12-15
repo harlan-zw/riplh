@@ -109,22 +109,11 @@ pub fn detect_js_libraries(doc: &Document, input: &AuditInput) -> LibraryDetecti
         }
   }
 
-  for id in doc.elements_by_tag("script") {
-    let Some(el) = doc.element(id) else { continue };
-    let sid = el.id().unwrap_or("");
-    let is_hydration_tag = sid == "__NUXT_DATA__" || sid == "__NEXT_DATA__";
-    let mut text_len = doc.skipped_script_bytes.get(&id).copied().unwrap_or(0);
-    let mut has_next_f = false;
-    for c in doc.children(id) {
-      if let Some(t) = doc.nodes[c].as_text() {
-        text_len += t.len();
-        if t.contains("__next_f.push") || t.contains("__NUXT__") {
-          has_next_f = true;
-        }
-      }
-    }
-    if is_hydration_tag || has_next_f {
-      hydration_payload_bytes += text_len;
+  for (id, el, code) in doc.inline_scripts() {
+    if matches!(el.id(), Some("__NUXT_DATA__" | "__NEXT_DATA__")) {
+      hydration_payload_bytes += doc.skipped_script_bytes.get(&id).copied().unwrap_or(code.len());
+    } else if el.script_kind().is_some() && (code.contains("__next_f.push") || code.contains("__NUXT__")) {
+      hydration_payload_bytes += code.len();
     }
   }
 
