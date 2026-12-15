@@ -243,6 +243,8 @@ Use the `riplh` crate directly in Rust projects. See [crates/core/README.md](./c
 | --- | --- | --- |
 | `auditHtml(url, html)` | `riplh`, `riplh/wasm` | Synchronously audit raw HTML with default options. |
 | `audit(input)` | `riplh`, `riplh/wasm` | Synchronously audit HTML with headers, assets, CrUX, and `AuditOptions`. |
+| `auditChecks(input)` | `riplh`, `riplh/wasm` | Return category scores, executed checks, warnings and browser signals without building full reports. |
+| `auditChecksAsync(input)` | `riplh`, `riplh/wasm` | Run the compact audit on the Node worker pool. WASM runs synchronously and returns a promise. |
 | `auditUrl(url, options?)` | `riplh`, `riplh/wasm` | Fetch a live URL, probe subresources, and return a `FullAuditOutput`. |
 | `createAuditor(config?)` | `riplh`, `riplh/wasm` | Create a reusable auditor with a `SiteAssetCache`, custom `fetch`, and CrUX resolver. |
 | `extractPageSnapshot(input)` | `riplh`, `riplh/wasm` | Extract a compact zero-HTML `PageSnapshot` and subresource manifest. |

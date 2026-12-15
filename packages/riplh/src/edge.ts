@@ -1,6 +1,7 @@
 import {
   __riplhTakePanicMessage,
   analyzeAssetJson as _analyzeAssetJson,
+  auditChecksJson as _auditChecksJson,
   auditHtml as _auditHtml,
   auditJson as _auditJson,
   extractPageSnapshotJson as _extractPageSnapshotJson,
@@ -26,6 +27,7 @@ function wrap<T extends (...args: any[]) => string>(fn: T): T {
 }
 
 const api = createEngineApi({
+  auditChecksJson: wrap(_auditChecksJson),
   auditJson: wrap(_auditJson),
   auditHtml: wrap(_auditHtml),
   analyzeAssetJson: wrap(_analyzeAssetJson),
@@ -36,6 +38,8 @@ const api = createEngineApi({
 
 export const {
   audit,
+  auditChecks,
+  auditChecksAsync,
   auditHtml,
   auditUrl,
   analyzeAsset,

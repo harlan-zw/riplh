@@ -1,3 +1,4 @@
+import type { AuditChecksOutput } from 'riplh'
 import { SELF } from 'cloudflare:test'
 import { describe, expect, it } from 'vitest'
 import { expectedManifest, manifestInput } from '../../../../packages/riplh/test/fixtures/manifest.js'
@@ -5,6 +6,22 @@ import { expectedManifest, manifestInput } from '../../../../packages/riplh/test
 const HTML = '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Worker Test</title><meta name="description" content="Edge audit test."></head><body><main><h1>Hello Workers</h1></main></body></html>'
 
 describe('riplh package in Cloudflare Workers (workerd)', () => {
+  it('keeps missing and failed checks distinct in the compact Worker response', async () => {
+    const res = await SELF.fetch('http://localhost/checks', {
+      method: 'POST',
+      body: JSON.stringify({
+        url: 'https://example.com/',
+        html: HTML,
+        headers: { 'x-robots-tag': 'noindex' },
+        options: { onlyCategories: ['seo'] },
+      }),
+    })
+    const result = await res.json() as AuditChecksOutput
+    expect(result.checks['document-title']?.[0]).toBe(1)
+    expect(result.checks['is-crawlable']?.[0]).toBe(0)
+    expect(result.checks['color-contrast']).toBeUndefined()
+  })
+
   it('audits HTML via the workerd export condition without manual WASM init', async () => {
     const res = await SELF.fetch('http://localhost/audit-html?url=https://example.com/', {
       method: 'POST',

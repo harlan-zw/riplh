@@ -79,7 +79,53 @@ pub fn run_audit(input: &AuditInput) -> FullAuditOutput {
   run_audit_with_document(input, Document::parse(&input.html))
 }
 
-fn run_audit_with_document(input: &AuditInput, mut doc: Document) -> FullAuditOutput {
+/// Score, display mode, numeric value and unit, in wire order.
+pub type AuditCheck = (Option<f64>, String, Option<f64>, Option<String>);
+
+/// Measurements from the requested audits, without registry placeholders or diagnostic reports.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditChecksOutput {
+  pub schema: u8,
+  pub engine: &'static str,
+  pub categories: BTreeMap<String, Option<f64>>,
+  pub checks: BTreeMap<String, AuditCheck>,
+  pub needs_browser: EscalationSignals,
+  pub warnings: Vec<String>,
+}
+
+/// Run a fresh audit and return only check values, category scores and escalation signals.
+pub fn run_audit_checks(input: &AuditInput) -> AuditChecksOutput {
+  let Evaluated { audit_map, needs_browser, run_warnings, .. } = evaluate(input, Document::parse(&input.html));
+  let categories = lhr::categories_for_audits(input, &audit_map)
+    .into_iter()
+    .map(|(key, c)| (key, c.score))
+    .collect();
+  let checks = audit_map
+    .into_iter()
+    .map(|(id, a)| (id, (a.score, a.score_display_mode, a.numeric_value, a.numeric_unit)))
+    .collect();
+  AuditChecksOutput {
+    schema: 1,
+    engine: env!("CARGO_PKG_VERSION"),
+    categories,
+    checks,
+    needs_browser,
+    warnings: run_warnings,
+  }
+}
+
+struct Evaluated {
+  doc: Document,
+  audit_map: BTreeMap<String, AuditResult>,
+  a11y_outcomes: Vec<audits::a11y::A11yRuleOutcome>,
+  ssr_image_cls: f64,
+  lcp_candidate: Option<&'static str>,
+  needs_browser: EscalationSignals,
+  run_warnings: Vec<String>,
+}
+
+fn evaluate(input: &AuditInput, mut doc: Document) -> Evaluated {
   let js = analyze_scripts(&doc, input);
   if !js.prepaint.mutations.is_empty() {
     doc.apply_mutations(&js.prepaint.mutations);
@@ -199,25 +245,6 @@ fn run_audit_with_document(input: &AuditInput, mut doc: Document) -> FullAuditOu
     }
   }
 
-  // 7. Emit every audit in the Lighthouse registry, including opted-out audits with `score: None`.
-  for &audit_id in ALL_AUDITS {
-    let key = audit_id.as_str();
-    if !audit_map.contains_key(key) {
-      match disposition(audit_id) {
-        AuditDisposition::OptedOut { reason, note } => {
-          audit_map.insert(key.to_string(), opted_out_audit_result(audit_id, reason, note));
-        }
-        AuditDisposition::Implemented { .. } => {
-          // Should only occur if optional category (e.g. include_agentic=false) was explicitly disabled
-          audit_map.insert(
-            key.to_string(),
-            AuditResult::not_applicable(key, key, "Disabled by AuditOptions.", None),
-          );
-        }
-      }
-    }
-  }
-
   // Escalation detection (0-byte auto-router hints)
   let eager_js_bytes: usize = input
     .resources
@@ -248,6 +275,48 @@ fn run_audit_with_document(input: &AuditInput, mut doc: Document) -> FullAuditOu
   #[cfg(feature = "css-cache")]
   run_warnings.extend(styles.cache_warnings.iter().cloned());
 
+  Evaluated {
+    doc,
+    audit_map,
+    a11y_outcomes,
+    ssr_image_cls: layout.ssr_image_cls,
+    lcp_candidate: layout
+      .lcp_hero_node
+      .map(|(_, _, image)| if image { "image" } else { "text" }),
+    needs_browser,
+    run_warnings,
+  }
+}
+
+fn run_audit_with_document(input: &AuditInput, doc: Document) -> FullAuditOutput {
+  let Evaluated {
+    doc,
+    mut audit_map,
+    a11y_outcomes,
+    ssr_image_cls,
+    lcp_candidate,
+    needs_browser,
+    run_warnings,
+  } = evaluate(input, doc);
+  // 7. Emit every audit in the Lighthouse registry, including opted-out audits with `score: None`.
+  for &audit_id in ALL_AUDITS {
+    let key = audit_id.as_str();
+    if !audit_map.contains_key(key) {
+      match disposition(audit_id) {
+        AuditDisposition::OptedOut { reason, note } => {
+          audit_map.insert(key.to_string(), opted_out_audit_result(audit_id, reason, note));
+        }
+        AuditDisposition::Implemented { .. } => {
+          // Should only occur if optional category (e.g. include_agentic=false) was explicitly disabled
+          audit_map.insert(
+            key.to_string(),
+            AuditResult::not_applicable(key, key, "Disabled by AuditOptions.", None),
+          );
+        }
+      }
+    }
+  }
+
   let timestamp = input
     .fetch_time
     .as_deref()
@@ -267,8 +336,8 @@ fn run_audit_with_document(input: &AuditInput, mut doc: Document) -> FullAuditOu
     stylesheets_parsed: doc.inline_styles.len() + input.stylesheets.len(),
     agentic_passed,
     agentic_applicable,
-    ssr_image_cls: layout.ssr_image_cls,
-    lcp_candidate: layout.lcp_hero_node.map(|(_, _, image)| if image { "image" } else { "text" }),
+    ssr_image_cls,
+    lcp_candidate,
   };
 
   FullAuditOutput {

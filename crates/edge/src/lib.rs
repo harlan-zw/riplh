@@ -1,7 +1,7 @@
 use std::cell::Cell;
 
 use riplh::input::AuditInput;
-use riplh::run_audit;
+use riplh::{run_audit, run_audit_checks};
 use riplh::site_cache::{
   AssetAnalyzeInput, FinalizePageInput, PageSnapshotInput, analyze_asset, extract_page_snapshot_owned,
   extract_subresource_manifest, finalize_page_audit_owned,
@@ -31,16 +31,27 @@ fn maybe_trigger_panic_probe(url: &str) {
   }
 }
 
-/// Run full audit from a JSON-serialized `AuditInput`, returning JSON-serialized `FullAuditOutput`.
-#[wasm_bindgen(js_name = "auditJson")]
-pub fn audit_json(input_json: String) -> Result<String, JsValue> {
+fn parse_audit_input(input_json: String) -> Result<AuditInput, JsValue> {
   let input: AuditInput = serde_json::from_str(&input_json)
     .map_err(|e| JsValue::from_str(&format!("Invalid AuditInput JSON: {e}")))?;
   // Let the DOM and layout tree reuse the input allocation in linear memory.
   drop(input_json);
   #[cfg(feature = "panic-probe")]
   maybe_trigger_panic_probe(&input.url);
-  let result = run_audit(&input);
+  Ok(input)
+}
+
+/// Run full audit from a JSON-serialized `AuditInput`, returning JSON-serialized `FullAuditOutput`.
+#[wasm_bindgen(js_name = "auditJson")]
+pub fn audit_json(input_json: String) -> Result<String, JsValue> {
+  let result = run_audit(&parse_audit_input(input_json)?);
+  serde_json::to_string(&result)
+    .map_err(|e| JsValue::from_str(&format!("Serialization error: {e}")))
+}
+
+#[wasm_bindgen(js_name = "auditChecksJson")]
+pub fn audit_checks_json(input_json: String) -> Result<String, JsValue> {
+  let result = run_audit_checks(&parse_audit_input(input_json)?);
   serde_json::to_string(&result)
     .map_err(|e| JsValue::from_str(&format!("Serialization error: {e}")))
 }

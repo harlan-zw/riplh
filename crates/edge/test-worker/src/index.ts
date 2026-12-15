@@ -1,6 +1,7 @@
 import {
   analyzeAsset,
   audit,
+  auditChecksAsync,
   auditHtml,
   extractPageSnapshot,
   extractSubresourceManifest,
@@ -20,6 +21,11 @@ export default {
     if (url.pathname === '/audit' && request.method === 'POST') {
       const body = await request.json() as Parameters<typeof audit>[0]
       return Response.json(audit(body))
+    }
+
+    if (url.pathname === '/checks' && request.method === 'POST') {
+      const body = await request.json() as Parameters<typeof auditChecksAsync>[0]
+      return Response.json(await auditChecksAsync(body))
     }
 
     if (url.pathname === '/manifest' && request.method === 'POST') {

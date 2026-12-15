@@ -13,6 +13,10 @@ export declare function analyzeAssetJson(inputJson: string): string
 
 export declare function analyzeAssetJsonAsync(inputJson: string): Promise<string>
 
+export declare function auditChecksJson(inputJson: string): string
+
+export declare function auditChecksJsonAsync(inputJson: string, html?: string | undefined | null): Promise<string>
+
 export declare function auditHtml(url: string, html: string): string
 
 export declare function auditHtmlAsync(url: string, html: string): Promise<string>

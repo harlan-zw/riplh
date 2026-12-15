@@ -1,5 +1,6 @@
 import type {
   AssetAnalyzeInput,
+  AuditChecksOutput,
   AuditInput,
   AuditLayer,
   AuditOptions,
@@ -300,7 +301,19 @@ function isEmptySpaHint(html: string, manifest: SubresourceManifest): boolean {
   return visible < 150
 }
 
+// Avoid escaping the document on the main thread. Keep JSON semantics for
+// custom serializers and unpaired surrogates, which N-API would replace.
+function separateHtml(input: AuditInput) {
+  if (input && typeof input === 'object' && !('toJSON' in input)) {
+    const field = Object.getOwnPropertyDescriptor(input, 'html')
+    if (field?.enumerable && typeof field.value === 'string' && field.value.isWellFormed?.())
+      return { json: JSON.stringify({ ...input, html: '' }), html: field.value }
+  }
+}
+
 export function createEngineApi(bindings: EngineBindings & {
+  auditChecksJson: (inputJson: string) => string
+  auditChecksJsonAsync?: (inputJson: string, html?: string) => Promise<string>
   extractSubresourceManifestJson: (url: string, html: string) => string
   auditWithHtmlAsync?: (inputJson: string, html: string) => Promise<string>
 }) {
@@ -309,20 +322,30 @@ export function createEngineApi(bindings: EngineBindings & {
   }
 
   async function auditAsync(input: AuditInput): Promise<FullAuditOutput> {
-    // Avoid escaping the document on the main thread. Keep JSON semantics for
-    // custom serializers and unpaired surrogates, which N-API would replace.
-    if (bindings.auditWithHtmlAsync && input && typeof input === 'object' && !('toJSON' in input)) {
-      const field = Object.getOwnPropertyDescriptor(input, 'html')
-      if (field?.enumerable && typeof field.value === 'string' && field.value.isWellFormed?.()) {
-        const raw = await bindings.auditWithHtmlAsync(JSON.stringify({ ...input, html: '' }), field.value)
-        return JSON.parse(raw) as FullAuditOutput
-      }
+    if (bindings.auditWithHtmlAsync) {
+      const parts = separateHtml(input)
+      if (parts)
+        return JSON.parse(await bindings.auditWithHtmlAsync(parts.json, parts.html)) as FullAuditOutput
     }
     const json = JSON.stringify(input)
     const raw = bindings.auditJsonAsync
       ? await bindings.auditJsonAsync(json)
       : bindings.auditJson(json)
     return JSON.parse(raw) as FullAuditOutput
+  }
+
+  function auditChecks(input: AuditInput): AuditChecksOutput {
+    return JSON.parse(bindings.auditChecksJson(JSON.stringify(input))) as AuditChecksOutput
+  }
+
+  async function auditChecksAsync(input: AuditInput): Promise<AuditChecksOutput> {
+    if (!bindings.auditChecksJsonAsync)
+      return auditChecks(input)
+    const parts = separateHtml(input)
+    const raw = parts
+      ? await bindings.auditChecksJsonAsync(parts.json, parts.html)
+      : await bindings.auditChecksJsonAsync(JSON.stringify(input))
+    return JSON.parse(raw) as AuditChecksOutput
   }
 
   function auditHtml(url: string, html: string): FullAuditOutput {
@@ -1588,6 +1611,8 @@ export function createEngineApi(bindings: EngineBindings & {
     return {
       audit,
       auditAsync,
+      auditChecks,
+      auditChecksAsync,
       auditHtml,
       auditHtmlAsync,
       auditUrl,
@@ -1605,6 +1630,8 @@ export function createEngineApi(bindings: EngineBindings & {
   return {
     audit,
     auditAsync,
+    auditChecks,
+    auditChecksAsync,
     auditHtml,
     auditHtmlAsync,
     analyzeAsset,
