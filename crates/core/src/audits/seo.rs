@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use serde_json::{Value, json};
 
 use super::{AuditResult, make_node_item, make_table_details};
+use crate::accname::compute_accessible_name;
 use crate::aria_spec::is_valid_bcp47_lang;
 use crate::css::StyleEngine;
 use crate::html::dom::collapse_whitespace;
@@ -15,7 +16,14 @@ use crate::html::{Document, NodeId};
 use crate::input::AuditInput;
 
 pub fn run_seo_audits(doc: &Document, styles: &StyleEngine, input: &AuditInput) -> Vec<AuditResult> {
-  vec![
+  collect_seo_audits(doc, styles, input, true)
+}
+
+pub(crate) fn collect_seo_audits(
+  doc: &Document, styles: &StyleEngine, input: &AuditInput, include_image_alt: bool,
+) -> Vec<AuditResult> {
+  let mut audits = Vec::with_capacity(10);
+  audits.extend([
     audit_is_crawlable(doc, input),
     audit_document_title(doc),
     audit_meta_description(doc),
@@ -23,10 +31,13 @@ pub fn run_seo_audits(doc: &Document, styles: &StyleEngine, input: &AuditInput) 
     audit_link_text(doc, styles, input),
     audit_crawlable_anchors(doc, input),
     audit_robots_txt(input),
-    audit_image_alt(doc, styles),
-    audit_hreflang(doc, input),
-    audit_canonical(doc, input),
-  ]
+  ]);
+  if include_image_alt {
+    audits.push(audit_image_alt(doc, styles));
+  }
+  audits.push(audit_hreflang(doc, input));
+  audits.push(audit_canonical(doc, input));
+  audits
 }
 
 // ── 1. is-crawlable (weight 93/23) ──
@@ -566,7 +577,8 @@ fn audit_link_text(doc: &Document, styles: &StyleEngine, input: &AuditInput) -> 
     }
   }
 
-  let passed = failing.is_empty();
+  let count = failing.len();
+  let passed = count == 0;
   let mut res = AuditResult::binary(
     "link-text",
     "Links have descriptive text",
@@ -582,12 +594,12 @@ fn audit_link_text(doc: &Document, styles: &StyleEngine, input: &AuditInput) -> 
           {"key": "text", "valueType": "text", "label": "Link Text"},
           {"key": "href", "valueType": "url", "label": "Link Destination"}
         ]),
-        failing.clone(),
+        failing,
       ))
     },
   );
   if !passed {
-    res.display_value = Some(format!("{} links found", failing.len()));
+    res.display_value = Some(format!("{count} links found"));
   }
   res
 }
@@ -831,7 +843,8 @@ fn audit_robots_txt(input: &AuditInput) -> AuditResult {
     }
   }
 
-  let passed = errors.is_empty();
+  let count = errors.len();
+  let passed = count == 0;
   let mut res = AuditResult::binary(
     "robots-txt",
     "robots.txt is valid",
@@ -848,12 +861,12 @@ fn audit_robots_txt(input: &AuditInput) -> AuditResult {
           {"key": "line", "valueType": "code", "label": "Content"},
           {"key": "message", "valueType": "text", "label": "Error"}
         ]),
-        errors.clone(),
+        errors,
       ))
     },
   );
   if !passed {
-    res.display_value = Some(format!("{} errors found", errors.len()));
+    res.display_value = Some(format!("{count} errors found"));
   }
   res
 }
@@ -861,41 +874,38 @@ fn audit_robots_txt(input: &AuditInput) -> AuditResult {
 // ── 8. image-alt (shared between SEO and A11y) ──
 
 pub fn find_missing_image_alt(doc: &Document, styles: &StyleEngine) -> Vec<NodeId> {
-  let mut failing = Vec::new();
+  image_alt_failures(doc, styles).unwrap_or_default()
+}
+
+/// None means there were no visible images to check.
+pub(super) fn image_alt_failures(doc: &Document, styles: &StyleEngine) -> Option<Vec<NodeId>> {
+  let mut failures = None;
   for id in doc.elements_by_tag("img") {
-    let Some(el) = doc.element(id) else { continue };
     if doc.is_dom_hidden(id) || styles.is_hidden(id) {
       continue;
     }
-    let role = el.attr("role").unwrap_or("").trim().to_ascii_lowercase();
-    if role == "presentation" || role == "none" {
+    let failing = failures.get_or_insert_with(Vec::new);
+    let Some(el) = doc.element(id) else { continue };
+    let role = el.attr("role").unwrap_or("").trim();
+    if el.has_attr("alt") || role.eq_ignore_ascii_case("presentation") || role.eq_ignore_ascii_case("none") {
       continue;
     }
-    let has_alt = el.has_attr("alt");
-    let has_aria = el.attr("aria-label").is_some_and(|s| !s.trim().is_empty())
-      || el.attr("aria-labelledby").is_some_and(|s| !s.trim().is_empty())
-      || el.attr("title").is_some_and(|s| !s.trim().is_empty());
-    if !has_alt && !has_aria {
+    if compute_accessible_name(doc, styles, id).is_empty() {
       failing.push(id);
     }
   }
-  failing
+  failures
 }
 
 pub fn audit_image_alt(doc: &Document, styles: &StyleEngine) -> AuditResult {
-  let imgs: Vec<NodeId> = doc
-    .elements_by_tag("img")
-    .filter(|&id| !doc.is_dom_hidden(id) && !styles.is_hidden(id))
-    .collect();
-  if imgs.is_empty() {
+  let Some(failing) = image_alt_failures(doc, styles) else {
     return AuditResult::not_applicable(
       "image-alt",
       "Image elements have `[alt]` attributes",
       "Informative elements should aim for short, descriptive alternate text.",
       None,
     );
-  }
-  let failing = find_missing_image_alt(doc, styles);
+  };
   let passed = failing.is_empty();
   let items: Vec<Value> = failing
     .iter()

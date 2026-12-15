@@ -374,32 +374,17 @@ fn rule_valid_lang(doc: &Document, styles: &StyleEngine) -> A11yRuleOutcome {
 // ── Names & Labels ──
 
 fn rule_image_alt(doc: &Document, styles: &StyleEngine) -> A11yRuleOutcome {
-  let mut applicable = false;
-  let mut failing = Vec::new();
-  for id in doc.elements_by_tag("img") {
-    if !is_visible(doc, styles, id) {
-      continue;
-    }
-    applicable = true;
-    let Some(el) = doc.element(id) else { continue };
-    let role = el.attr("role").unwrap_or("").trim().to_ascii_lowercase();
-    if role == "presentation" || role == "none" {
-      continue;
-    }
-    if !el.has_attr("alt")
-      && compute_accessible_name(doc, styles, id).is_empty()
-    {
-      failing.push((id, "Element does not have an alt attribute".to_string()));
-    }
-  }
+  let failures = super::seo::image_alt_failures(doc, styles);
   A11yRuleOutcome {
     id: "image-alt",
     impact: "critical",
     tags: &["wcag2a", "wcag111"],
     help: "Image elements have `[alt]` attributes",
     description: "Informative elements should aim for short, descriptive alternate text.",
-    applicable,
-    failing_nodes: failing,
+    applicable: failures.is_some(),
+    failing_nodes: failures.unwrap_or_default().into_iter()
+      .map(|id| (id, "Element does not have an alt attribute".to_string()))
+      .collect(),
     incomplete_nodes: Vec::new(),
   }
 }
