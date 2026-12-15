@@ -34,6 +34,42 @@
       },
       "default": "./dist/index.mjs"
     },
+    "./runner": {
+      "workerd": {
+        "types": "./dist/edge-runner.d.mts",
+        "default": "./dist/edge-runner.mjs"
+      },
+      "edge-light": {
+        "types": "./dist/edge-runner.d.mts",
+        "default": "./dist/edge-runner.mjs"
+      },
+      "types": "./dist/node-runner.d.mts",
+      "default": "./dist/node-runner.mjs"
+    },
+    "./pipeline": {
+      "workerd": {
+        "types": "./dist/edge-pipeline.d.mts",
+        "default": "./dist/edge-pipeline.mjs"
+      },
+      "edge-light": {
+        "types": "./dist/edge-pipeline.d.mts",
+        "default": "./dist/edge-pipeline.mjs"
+      },
+      "types": "./dist/node-pipeline.d.mts",
+      "default": "./dist/node-pipeline.mjs"
+    },
+    "./cache": {
+      "types": "./dist/cache.d.mts",
+      "default": "./dist/cache.mjs"
+    },
+    "./wasm/runner": {
+      "types": "./dist/wasm-runner.d.mts",
+      "default": "./dist/wasm-runner.mjs"
+    },
+    "./wasm/pipeline": {
+      "types": "./dist/wasm-pipeline.d.mts",
+      "default": "./dist/wasm-pipeline.mjs"
+    },
     "./browser": {
       "types": "./dist/browser.d.mts",
       "default": "./dist/browser.mjs"

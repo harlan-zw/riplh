@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::audits::perf::simulated_throttling;
 use crate::audits::{AuditEntry, AuditResult};
 use crate::input::AuditInput;
 use crate::lh_schema::{
@@ -281,12 +282,16 @@ fn build_lhr_meta(input: &AuditInput, elapsed_ms: f64) -> (String, String, Value
       "oxc_parser": "0.56"
     }
   });
-  let config_settings = json!({
+  let mut config_settings = json!({
     "formFactor": input.options.form_factor,
     "throttlingMethod": if is_snapshot { "provided" } else { "simulate" },
     "channel": "riplh",
     "locale": "en-US",
   });
+  if !is_snapshot {
+    let is_desktop = input.options.form_factor.eq_ignore_ascii_case("desktop");
+    config_settings["throttling"] = json!(simulated_throttling(is_desktop));
+  }
   let category_groups = json!({
     "metrics": { "title": "Metrics" },
     "insights": { "title": "Insights" },

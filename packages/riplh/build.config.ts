@@ -12,6 +12,13 @@ const rolldownWasm = {
 
 export default defineBuildConfig({
   entries: [
+    { type: 'bundle', input: './src/cache.ts', rolldown },
+    { type: 'bundle', input: './src/node-runner.ts', rolldown },
+    { type: 'bundle', input: './src/node-pipeline.ts', rolldown },
+    { type: 'bundle', input: './src/edge-runner.ts', rolldown: rolldownWasm },
+    { type: 'bundle', input: './src/edge-pipeline.ts', rolldown: rolldownWasm },
+    { type: 'bundle', input: './src/wasm-runner.ts', rolldown: rolldownWasm },
+    { type: 'bundle', input: './src/wasm-pipeline.ts', rolldown: rolldownWasm },
     { type: 'bundle', input: './src/index.ts', rolldown },
     { type: 'bundle', input: './src/edge.ts', rolldown: rolldownWasm },
     { type: 'bundle', input: './src/wasm.ts', rolldown: rolldownWasm },

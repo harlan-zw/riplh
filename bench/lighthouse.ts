@@ -3,7 +3,7 @@ import type {
   AuditOptions,
   BrowserLayerAdapter,
   FullAuditOutput,
-} from '../packages/riplh/src/types.ts'
+} from 'riplh'
 import type {
   LighthouseBaseline,
   LighthouseBaselineMetrics,
@@ -15,7 +15,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import process from 'node:process'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import {
   buildLighthouseReport,
@@ -25,7 +25,6 @@ import {
 } from './lighthouse-stats.ts'
 
 const currentDir = dirname(fileURLToPath(import.meta.url))
-const distDir = resolve(currentDir, '../packages/riplh/dist')
 const defaultBaselinePath = resolve(currentDir, 'baselines/lighthouse-13-150p.json')
 
 const AUDIT_OPTS: AuditOptions = {
@@ -178,25 +177,6 @@ function extractMetricsFromLhr(lhr: FullAuditOutput['lhr'] | undefined): Lightho
   }
 }
 
-async function loadRiplhDist() {
-  const indexPath = resolve(distDir, 'index.mjs')
-  const browserPath = resolve(distDir, 'browser.mjs')
-  const browserNodePath = resolve(distDir, 'browser-node.mjs')
-  for (const p of [indexPath, browserPath, browserNodePath]) {
-    if (!existsSync(p)) {
-      throw new Error(
-        `Missing built riplh artifact at ${p}.\nRun \`pnpm build\` (or \`pnpm build:ts\`) before running bench:lighthouse.`,
-      )
-    }
-  }
-  const [core, browser, browserNode] = await Promise.all([
-    import(pathToFileURL(indexPath).href) as Promise<typeof import('../packages/riplh/src/index.ts')>,
-    import(pathToFileURL(browserPath).href) as Promise<typeof import('../packages/riplh/src/browser.ts')>,
-    import(pathToFileURL(browserNodePath).href) as Promise<typeof import('../packages/riplh/src/browser-node.ts')>,
-  ])
-  return { core, browser, browserNode }
-}
-
 function loadBaseline(path: string): LighthouseBaseline {
   if (!existsSync(path))
     throw new Error(`Baseline file not found: ${path}`)
@@ -324,7 +304,12 @@ async function main() {
     return
   }
 
-  const { core, browser, browserNode } = await loadRiplhDist()
+  const [browser, browserNode, { createMemoryCache }, { createAuditor }] = await Promise.all([
+    import('riplh/browser'),
+    import('riplh/browser/node'),
+    import('riplh/cache'),
+    import('riplh/runner'),
+  ])
 
   let baseline: LighthouseBaseline | null = null
   let targetPages: LighthouseBaselinePage[]
@@ -380,7 +365,7 @@ async function main() {
   const tAll = performance.now()
 
   async function auditOne(
-    auditor: ReturnType<typeof core.createAuditor>,
+    auditor: ReturnType<typeof createAuditor>,
     row: LighthouseBaselinePage,
   ): Promise<LighthousePageResult> {
     const t0 = performance.now()
@@ -434,8 +419,8 @@ async function main() {
     while (siteIdx < sites.length) {
       const idx = siteIdx++
       const [_site, siteRows] = sites[idx]!
-      const cache = core.createMemoryCache()
-      const auditor = core.createAuditor({
+      const cache = createMemoryCache()
+      const auditor = createAuditor({
         cache,
         browser: browserLayer,
         layer: opts.layer,

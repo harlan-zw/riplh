@@ -4,7 +4,7 @@ import { createServer } from 'node:http'
 import { isDeepStrictEqual } from 'node:util'
 import { launch } from 'chrome-launcher'
 import lighthouse from 'lighthouse'
-import { createAuditor } from 'riplh'
+import { createAuditor } from 'riplh/runner'
 import { comparableAudits, createTwoSliceFixture, expectedAudits, fixtureAuditIds, fixtureVersions, slices } from '../../workers/api/test/fixtures/two-slice.ts'
 import { chromeVersion, lighthouseVersion } from './versions.mjs'
 

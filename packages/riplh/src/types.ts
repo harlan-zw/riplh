@@ -228,7 +228,7 @@ export interface LighthouseResult {
   finalUrl: string
   finalDisplayedUrl: string
   fetchTime: string
-  gatherMode: string
+  gatherMode: 'navigation' | 'snapshot'
   userAgent: string
   environment: Record<string, unknown>
   configSettings: Record<string, unknown>

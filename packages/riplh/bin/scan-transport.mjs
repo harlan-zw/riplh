@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer'
-import { createAuditor, isHtmlContentType } from 'riplh'
+import { isHtmlContentType } from 'riplh/cache'
+import { createAuditor } from 'riplh/runner'
 import { httpUrl } from './scan-discovery.mjs'
 import { createRobotsPolicy, ROBOTS_USER_AGENT } from './scan-robots.mjs'
 

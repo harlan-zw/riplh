@@ -88,7 +88,8 @@ pnpm add riplh
 Audit raw HTML in memory with zero network calls, or reuse a shared auditor across URLs:
 
 ```ts
-import { auditHtml, createAuditor } from 'riplh'
+import { auditHtml } from 'riplh'
+import { createAuditor } from 'riplh/runner'
 
 // 1. Audit raw HTML in memory (zero network)
 const report = auditHtml(
@@ -121,9 +122,9 @@ cat page.html | riplh --origin https://example.com/ --json
 Pick a layer per auditor or per URL (`static`, `auto`, `escalate`, or `browser`). Browser code lives in separate subpaths (`riplh/browser` for WebSocket CDP and Workers, `riplh/browser/node` for local Chrome), so static builds include none of it:
 
 ```ts
-import { createAuditor } from 'riplh'
 import { createBrowserLayer } from 'riplh/browser'
 import { launchBrowser } from 'riplh/browser/node'
+import { createAuditor } from 'riplh/runner'
 
 const auditor = createAuditor({
   browser: createBrowserLayer(await launchBrowser()), // or createBrowserLayer(env.BROWSER) in Workers
@@ -192,7 +193,7 @@ NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--max-semi-space-size=8" riplh scan
 For queue-based crawlers that discard HTML right after fetching, extract a compact `PageSnapshot`, analyze each shared subresource once per site, and merge them without keeping raw HTML:
 
 ```ts
-import { analyzeAsset, extractPageSnapshot, finalizePageAudit } from 'riplh'
+import { analyzeAsset, extractPageSnapshot, finalizePageAudit } from 'riplh/pipeline'
 
 // Stage 1: while HTML is in RAM (pass warmStylesheets for CSS contrast and layout)
 const snapshot = extractPageSnapshot({ url: 'https://example.com/', html })
@@ -215,6 +216,7 @@ const finalReport = finalizePageAudit({
 ```
 
 Call `extractSubresourceManifest({ url, html, finalUrl })` when you only need subresource URLs (`stylesheetUrls`, `scriptUrls`, `imageUrls`, `preloadUrls`) before auditing.
+Use `riplh/wasm/runner` and `riplh/wasm/pipeline` to share that instance.
 
 ### Cloudflare Workers and WebAssembly
 
@@ -239,21 +241,26 @@ Use the `riplh` crate directly in Rust projects. See [crates/core/README.md](./c
 
 ## API Reference
 
+For supplied HTML, import from `riplh`. For live URLs, move `createAuditor` and `auditUrl` to `riplh/runner`.
+The auditor exposes `auditUrl`, `cache` and `close`. Import snapshot and asset functions from `riplh/pipeline`.
+Import cache helpers from `riplh/cache` to avoid loading the audit engine.
+
 | Export | Entry | Purpose |
 | --- | --- | --- |
 | `auditHtml(url, html)` | `riplh`, `riplh/wasm` | Synchronously audit raw HTML with default options. |
 | `audit(input)` | `riplh`, `riplh/wasm` | Synchronously audit HTML with headers, assets, CrUX, and `AuditOptions`. |
-| `auditChecks(input)` | `riplh`, `riplh/wasm` | Return category scores, executed checks, warnings and browser signals without building full reports. |
-| `auditChecksAsync(input)` | `riplh`, `riplh/wasm` | Run the compact audit on the Node worker pool. WASM runs synchronously and returns a promise. |
-| `auditUrl(url, options?)` | `riplh`, `riplh/wasm` | Fetch a live URL, probe subresources, and return a `FullAuditOutput`. |
-| `createAuditor(config?)` | `riplh`, `riplh/wasm` | Create a reusable auditor with a `SiteAssetCache`, custom `fetch`, and CrUX resolver. |
-| `extractPageSnapshot(input)` | `riplh`, `riplh/wasm` | Extract a compact zero-HTML `PageSnapshot` and subresource manifest. |
-| `extractSubresourceManifest(input)` | `riplh`, `riplh/wasm` | Discover unique stylesheet, script, image, and preload URLs from HTML. |
-| `analyzeAsset(input)` | `riplh`, `riplh/wasm` | Analyze one stylesheet, script, or image into a reusable `CachedAssetSummary`. |
-| `finalizePageAudit(input)` | `riplh`, `riplh/wasm` | Merge a `PageSnapshot` with cached assets, site files, and optional CrUX data. |
-| `auditAsync`, `auditHtmlAsync`, `analyzeAssetAsync`, `extractPageSnapshotAsync`, `extractSubresourceManifestAsync`, `finalizePageAuditAsync` | `riplh` (Node) | Async libuv-threadpool variants of the synchronous Rust calls. |
-| `registerStylesheet`, `registerStylesheetAsync`, `hasStylesheet`, `clearStylesheetCache` | `riplh` (Node) | Manage the native Rust parsed-stylesheet cache by content hash. |
-| `createMemoryCache()`, `isHtmlContentType(header)`, `readCachePolicy(headers)` | `riplh`, `riplh/wasm` | In-memory asset cache and HTTP response helpers for custom crawlers. |
+| `audit(input, { output: 'checks' })` | `riplh`, `riplh/wasm` | Return category scores, executed checks, warnings and browser signals without building full reports. |
+| `auditAsync(input, { output: 'checks' })` | `riplh`, `riplh/wasm` | Run the compact audit on the Node worker pool. WASM runs synchronously and returns a promise. |
+| `auditUrl(url, options?)` | `riplh/runner`, `riplh/wasm/runner` | Fetch a live URL, probe subresources, and return a `FullAuditOutput`. |
+| `createAuditor(config?)` | `riplh/runner`, `riplh/wasm/runner` | Create a reusable auditor with a `SiteAssetCache`, custom `fetch`, and CrUX resolver. |
+| `extractPageSnapshot(input)` | `riplh/pipeline`, `riplh/wasm/pipeline` | Extract a compact zero-HTML `PageSnapshot` and subresource manifest. |
+| `extractSubresourceManifest(input)` | `riplh/pipeline`, `riplh/wasm/pipeline` | Discover unique stylesheet, script, image, and preload URLs from HTML. |
+| `analyzeAsset(input)` | `riplh/pipeline`, `riplh/wasm/pipeline` | Analyze one stylesheet, script, or image into a reusable `CachedAssetSummary`. |
+| `finalizePageAudit(input)` | `riplh/pipeline`, `riplh/wasm/pipeline` | Merge a `PageSnapshot` with cached assets, site files, and optional CrUX data. |
+| `auditAsync`, `auditHtmlAsync` | `riplh`, `riplh/wasm` | Node uses the worker pool. WASM runs synchronously and returns a promise. |
+| `analyzeAssetAsync`, `extractPageSnapshotAsync`, `extractSubresourceManifestAsync`, `finalizePageAuditAsync` | `riplh/pipeline` (Node) | Async libuv-threadpool variants of the synchronous Rust calls. |
+| `registerStylesheet`, `registerStylesheetAsync`, `hasStylesheet`, `clearStylesheetCache` | `riplh/pipeline` (Node) | Manage the native Rust parsed-stylesheet cache by content hash. |
+| `createMemoryCache()`, `isHtmlContentType(header)`, `readCachePolicy(headers, nowMs)` | `riplh/cache` | In-memory asset cache and HTTP response helpers for custom crawlers. |
 | `createBrowserLayer(target, options?)`, `computeJsFingerprint(...)`, `extractBundleProfile(...)`, `computeBundleDiffScore(...)`, `matchBundleVerdict(...)` | `riplh/browser` | Treeshakable Layer 2 CDP adapter (`env.BROWSER`, `{ wsUrl }`, or custom transport) and JS-fingerprint deduping. |
 | `launchBrowser(options?)`, `findChromeExecutable()` | `riplh/browser/node` | Discover and launch local `chrome-headless-shell` or Chrome for Layer 2 in Node.js. |
 | `default`, `initSync` | `riplh/wasm` | Initialize the standalone WebAssembly module outside `workerd`. |

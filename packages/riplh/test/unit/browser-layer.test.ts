@@ -1,8 +1,9 @@
 import type { CdpSessionTransport } from '../../src/types.js'
 import { runInNewContext } from 'node:vm'
+import { createMemoryCache } from 'riplh/cache'
+import { createAuditor } from 'riplh/runner'
 import { describe, expect, it, vi } from 'vitest'
 import { computeBundleDiffScore, computeJsFingerprint, createBrowserLayer, createWebSocketCdpTransport, extractBundleProfile, matchBundleVerdict } from '../../src/browser.js'
-import { createAuditor, createMemoryCache } from '../../src/index.js'
 
 interface MockPageSpec {
   html: string

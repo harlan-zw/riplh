@@ -1,7 +1,6 @@
+import type { AuditBindings } from './audit.js'
+import type { PipelineBindings } from './pipeline.js'
 import type {
-  AssetAnalyzeInput,
-  AuditChecksOutput,
-  AuditInput,
   AuditLayer,
   AuditOptions,
   AuditorOptions,
@@ -9,30 +8,26 @@ import type {
   BundleBrowserVerdict,
   BundleScriptProfile,
   CachedAssetSummary,
-  CachedHttpResponse,
   CachedStylesheetEntry,
   CruxFieldData,
-  EngineBindings,
   FetchedResource,
-  FinalizePageInput,
   FullAuditOutput,
-  PageSnapshot,
-  PageSnapshotInput,
   ResourceTimingInput,
-  SiteAssetCache,
   StylesheetInput,
   SubresourceManifest,
 } from './types.js'
+import { createAudits } from './audit.js'
 import { readCachePolicy } from './cache-policy.js'
 import { bytesToBase64, cachedResponse, utf8Length } from './http-response.js'
-import { pathMatches, scriptPaths, withScriptPaths } from './script-paths.js'
+import { createMemoryCache, hasPageSpecificPaint, isHtmlContentType, paintPageUrl, rememberOriginVerdict, sameScriptBranch } from './memory-cache.js'
+import { createPipeline } from './pipeline.js'
+import { withScriptPaths } from './script-paths.js'
 
 const MOBILE_UA = 'Mozilla/5.0 (Linux; Android 11; moto g power (2022)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36'
 const stylesheetCacheHeaders = ['cache-control', 'date', 'age', 'expires', 'etag', 'last-modified', 'vary', 'pragma', 'content-type', 'content-encoding']
 const MAX_TEXT_SUBRESOURCE_BYTES = 1_048_576
 const MAX_SITE_FILE_BYTES = 65_536
 const MAX_IMAGE_PROBE_BYTES = 8_192
-const MAX_ORIGIN_VERDICTS = 24
 const DEFAULT_DOM_RATIO_THRESHOLD = 5.0
 const DEFAULT_SCRIPT_DIFF_THRESHOLD = 0.35
 const BASE_BROWSER_RUNS = 4
@@ -96,90 +91,6 @@ function estimateTransferBytes(
     return Math.max(256, Math.round(decodedBytes * ratio))
   }
   return decodedBytes
-}
-
-/**
- * Returns true when an HTTP `Content-Type` header represents an HTML document.
- * Rejects non-HTML MIME types such as `.docx` (`application/vnd.openxmlformats-officedocument...`),
- * `.pdf`, JSON, XML feeds, and binary downloads.
- */
-export function isHtmlContentType(contentType: string | null | undefined): boolean {
-  if (!contentType)
-    return true
-  const mime = contentType.split(';', 1)[0]?.trim().toLowerCase() ?? ''
-  return mime === '' || mime === 'text/html' || mime === 'application/xhtml+xml'
-}
-
-function paintPageUrl(verdict: BundleBrowserVerdict): string | undefined {
-  return verdict.paint?.kind === 'text' ? verdict.paint.pageUrl : undefined
-}
-
-function hasPageSpecificPaint(list: BundleBrowserVerdict[], fingerprint: string): boolean {
-  return list.some(v => v.jsFingerprint === fingerprint && paintPageUrl(v))
-}
-
-function sameScriptBranch(url: string, profile: BundleScriptProfile | undefined, verdict: BundleBrowserVerdict): boolean {
-  const current = profile?.pathChecks
-  const previous = verdict.profile?.pathChecks
-  if ((!current && !previous) || url === verdict.sourceUrl)
-    return true
-  const a = new URL(url).pathname
-  const b = new URL(verdict.sourceUrl).pathname
-  if (a === b)
-    return true
-  for (const checks of [current, previous]) {
-    if (checks?.some(check => pathMatches(a, check) !== pathMatches(b, check)))
-      return false
-  }
-  return true
-}
-
-function rememberOriginVerdict(list: BundleBrowserVerdict[], verdict: BundleBrowserVerdict): void {
-  const pageUrl = paintPageUrl(verdict)
-  // Keep both fast and slow observations for a bundle that needs per-page timing.
-  const pageOnly = pageUrl || hasPageSpecificPaint(list, verdict.jsFingerprint)
-  const existingIdx = list.findIndex(v =>
-    v.jsFingerprint === verdict.jsFingerprint
-    && sameScriptBranch(verdict.sourceUrl, verdict.profile, v)
-    && v.paint?.kind === verdict.paint?.kind
-    && (v.sourceUrl === verdict.sourceUrl || (v.sharedTbtMs !== null && verdict.sharedTbtMs !== null))
-    && (!pageOnly || (v.sourceUrl === verdict.sourceUrl && paintPageUrl(v) === pageUrl))
-    && Math.max(v.elementCount, verdict.elementCount) / Math.max(1, Math.min(v.elementCount, verdict.elementCount)) <= 1.5,
-  )
-  if (existingIdx >= 0)
-    list.splice(existingIdx, 1)
-  else if (list.length >= MAX_ORIGIN_VERDICTS)
-    list.shift()
-  list.push(verdict)
-}
-
-export function createMemoryCache(): SiteAssetCache {
-  const assets = new Map<string, CachedAssetSummary>()
-  const sheets = new Map<string, CachedStylesheetEntry>()
-  const siteFiles = new Map<string, FetchedResource>()
-  const httpResponses = new Map<string, CachedHttpResponse>()
-  const bundleVerdicts = new Map<string, BundleBrowserVerdict>()
-  const originVerdicts = new Map<string, BundleBrowserVerdict[]>()
-  return {
-    getAsset: url => assets.get(url),
-    setAsset: (url, summary) => { assets.set(url, summary) },
-    getStylesheet: url => sheets.get(url),
-    setStylesheet: (url, entry) => { sheets.set(url, entry) },
-    deleteStylesheet: (url) => { sheets.delete(url) },
-    getSiteFile: (origin, path) => siteFiles.get(`${origin}${path}`),
-    setSiteFile: (origin, path, resource) => { siteFiles.set(`${origin}${path}`, resource) },
-    getHttpResponse: url => httpResponses.get(url),
-    setHttpResponse: (url, response) => { httpResponses.set(url, response) },
-    listHttpResponseUrls: () => httpResponses.keys(),
-    getBundleVerdict: key => bundleVerdicts.get(key),
-    setBundleVerdict: (key, verdict) => { bundleVerdicts.set(key, verdict) },
-    getOriginVerdicts: originKey => originVerdicts.get(originKey),
-    addOriginVerdict: (originKey, verdict) => {
-      const list = originVerdicts.get(originKey) ?? []
-      rememberOriginVerdict(list, verdict)
-      originVerdicts.set(originKey, list)
-    },
-  }
 }
 
 function createAbortError(signal?: AbortSignal): unknown {
@@ -301,139 +212,9 @@ function isEmptySpaHint(html: string, manifest: SubresourceManifest): boolean {
   return visible < 150
 }
 
-// Avoid escaping the document on the main thread. Keep JSON semantics for
-// custom serializers and unpaired surrogates, which N-API would replace.
-function separateHtml(input: AuditInput) {
-  if (input && typeof input === 'object' && !('toJSON' in input)) {
-    const field = Object.getOwnPropertyDescriptor(input, 'html')
-    if (field?.enumerable && typeof field.value === 'string' && field.value.isWellFormed?.())
-      return { json: JSON.stringify({ ...input, html: '' }), html: field.value }
-  }
-}
-
-export function createEngineApi(bindings: EngineBindings & {
-  auditChecksJson: (inputJson: string) => string
-  auditChecksJsonAsync?: (inputJson: string, html?: string) => Promise<string>
-  extractSubresourceManifestJson: (url: string, html: string) => string
-  auditWithHtmlAsync?: (inputJson: string, html: string) => Promise<string>
-}) {
-  function audit(input: AuditInput): FullAuditOutput {
-    return JSON.parse(bindings.auditJson(JSON.stringify(input))) as FullAuditOutput
-  }
-
-  async function auditAsync(input: AuditInput): Promise<FullAuditOutput> {
-    if (bindings.auditWithHtmlAsync) {
-      const parts = separateHtml(input)
-      if (parts)
-        return JSON.parse(await bindings.auditWithHtmlAsync(parts.json, parts.html)) as FullAuditOutput
-    }
-    const json = JSON.stringify(input)
-    const raw = bindings.auditJsonAsync
-      ? await bindings.auditJsonAsync(json)
-      : bindings.auditJson(json)
-    return JSON.parse(raw) as FullAuditOutput
-  }
-
-  function auditChecks(input: AuditInput): AuditChecksOutput {
-    return JSON.parse(bindings.auditChecksJson(JSON.stringify(input))) as AuditChecksOutput
-  }
-
-  async function auditChecksAsync(input: AuditInput): Promise<AuditChecksOutput> {
-    if (!bindings.auditChecksJsonAsync)
-      return auditChecks(input)
-    const parts = separateHtml(input)
-    const raw = parts
-      ? await bindings.auditChecksJsonAsync(parts.json, parts.html)
-      : await bindings.auditChecksJsonAsync(JSON.stringify(input))
-    return JSON.parse(raw) as AuditChecksOutput
-  }
-
-  function auditHtml(url: string, html: string): FullAuditOutput {
-    return JSON.parse(bindings.auditHtml(url, html)) as FullAuditOutput
-  }
-
-  async function auditHtmlAsync(url: string, html: string): Promise<FullAuditOutput> {
-    const raw = bindings.auditHtmlAsync
-      ? await bindings.auditHtmlAsync(url, html)
-      : bindings.auditHtml(url, html)
-    return JSON.parse(raw) as FullAuditOutput
-  }
-
-  function readAssetSummary(input: AssetAnalyzeInput, raw: string): CachedAssetSummary {
-    const summary = JSON.parse(raw) as CachedAssetSummary
-    if (input.kind === 'script' && input.content) {
-      const paths = scriptPaths(input.content)
-      if (paths)
-        summary.pathChecks = paths
-    }
-    return summary
-  }
-
-  function analyzeAsset(input: AssetAnalyzeInput): CachedAssetSummary {
-    return readAssetSummary(input, bindings.analyzeAssetJson(JSON.stringify(input)))
-  }
-
-  async function analyzeAssetAsync(input: AssetAnalyzeInput): Promise<CachedAssetSummary> {
-    const json = JSON.stringify(input)
-    const raw = bindings.analyzeAssetJsonAsync
-      ? await bindings.analyzeAssetJsonAsync(json)
-      : bindings.analyzeAssetJson(json)
-    return readAssetSummary(input, raw)
-  }
-
-  function extractPageSnapshot(input: PageSnapshotInput): PageSnapshot {
-    return JSON.parse(bindings.extractPageSnapshotJson(JSON.stringify(input))) as PageSnapshot
-  }
-
-  async function extractPageSnapshotAsync(input: PageSnapshotInput): Promise<PageSnapshot> {
-    const json = JSON.stringify(input)
-    const raw = bindings.extractPageSnapshotJsonAsync
-      ? await bindings.extractPageSnapshotJsonAsync(json)
-      : bindings.extractPageSnapshotJson(json)
-    return JSON.parse(raw) as PageSnapshot
-  }
-
-  function extractSubresourceManifest({ url, html, finalUrl }: Pick<PageSnapshotInput, 'url' | 'html' | 'finalUrl'>): SubresourceManifest {
-    return JSON.parse(bindings.extractSubresourceManifestJson(finalUrl ?? url, html)) as SubresourceManifest
-  }
-
-  async function extractSubresourceManifestAsync({ url, html, finalUrl }: Pick<PageSnapshotInput, 'url' | 'html' | 'finalUrl'>): Promise<SubresourceManifest> {
-    const target = finalUrl ?? url
-    const raw = bindings.extractSubresourceManifestJsonAsync
-      ? await bindings.extractSubresourceManifestJsonAsync(target, html)
-      : bindings.extractSubresourceManifestJson(target, html)
-    return JSON.parse(raw) as SubresourceManifest
-  }
-
-  function finalizePageAudit(input: FinalizePageInput): FullAuditOutput {
-    return JSON.parse(bindings.finalizePageAuditJson(JSON.stringify(input))) as FullAuditOutput
-  }
-
-  async function finalizePageAuditAsync(input: FinalizePageInput): Promise<FullAuditOutput> {
-    const json = JSON.stringify(input)
-    const raw = bindings.finalizePageAuditJsonAsync
-      ? await bindings.finalizePageAuditJsonAsync(json)
-      : bindings.finalizePageAuditJson(json)
-    return JSON.parse(raw) as FullAuditOutput
-  }
-
-  function registerStylesheet(content: string): string | undefined {
-    return bindings.registerStylesheet?.(content)
-  }
-
-  async function registerStylesheetAsync(content: string): Promise<string | undefined> {
-    if (bindings.registerStylesheetAsync)
-      return bindings.registerStylesheetAsync(content)
-    return bindings.registerStylesheet?.(content)
-  }
-
-  function hasStylesheet(contentHash: string): boolean {
-    return bindings.hasStylesheet?.(contentHash) ?? false
-  }
-
-  function clearStylesheetCache(): void {
-    bindings.clearStylesheetCache?.()
-  }
+export function createEngineApi(bindings: AuditBindings & PipelineBindings) {
+  const { audit, auditAsync } = createAudits(bindings)
+  const { analyzeAsset, analyzeAssetAsync, extractSubresourceManifest, extractSubresourceManifestAsync, registerStylesheetAsync } = createPipeline(bindings)
 
   function createAuditor(config: AuditorOptions = {}) {
     const fetcher = config.fetch ?? globalThis.fetch
@@ -1608,44 +1389,10 @@ export function createEngineApi(bindings: EngineBindings & {
       return out
     }
 
-    return {
-      audit,
-      auditAsync,
-      auditChecks,
-      auditChecksAsync,
-      auditHtml,
-      auditHtmlAsync,
-      auditUrl,
-      analyzeAsset,
-      analyzeAssetAsync,
-      extractPageSnapshot,
-      extractPageSnapshotAsync,
-      finalizePageAudit,
-      finalizePageAuditAsync,
-      cache,
-      close,
-    }
+    return { auditUrl, cache, close }
   }
 
   return {
-    audit,
-    auditAsync,
-    auditChecks,
-    auditChecksAsync,
-    auditHtml,
-    auditHtmlAsync,
-    analyzeAsset,
-    analyzeAssetAsync,
-    extractPageSnapshot,
-    extractPageSnapshotAsync,
-    extractSubresourceManifest,
-    extractSubresourceManifestAsync,
-    finalizePageAudit,
-    finalizePageAuditAsync,
-    registerStylesheet,
-    registerStylesheetAsync,
-    hasStylesheet,
-    clearStylesheetCache,
     createAuditor,
     auditUrl: (url: string, opts?: AuditorOptions & AuditUrlOptions) =>
       createAuditor(opts).auditUrl(url, opts),

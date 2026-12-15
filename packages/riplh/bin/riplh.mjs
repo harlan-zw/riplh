@@ -53,7 +53,7 @@ async function main() {
     return
   }
   if (targetUrl) {
-    const { createAuditor } = await import('riplh')
+    const { createAuditor } = await import('riplh/runner')
     let browser
     if (layer !== 'static') {
       const [{ createBrowserLayer }, { launchBrowser }] = await Promise.all([

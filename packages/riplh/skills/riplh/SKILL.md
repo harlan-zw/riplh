@@ -11,7 +11,8 @@ The package wraps a Rust auditor: NAPI in Node.js 22+, bundled WASM in Cloudflar
 ## Setup
 
 ```ts
-import { auditHtml, createAuditor } from 'riplh'
+import { auditHtml } from 'riplh'
+import { createAuditor } from 'riplh/runner'
 
 // Synchronous in-memory HTML audit (zero network)
 const report = auditHtml(
@@ -24,7 +25,7 @@ const auditor = createAuditor()
 const live = await auditor.auditUrl('https://example.com/')
 ```
 
-- `auditHtml`, `audit`, `analyzeAsset`, `extractPageSnapshot`, `extractSubresourceManifest`, and `finalizePageAudit` are synchronous (the Node entry also exports `*Async` libuv-threadpool variants and `registerStylesheet`, `registerStylesheetAsync`, `hasStylesheet`, and `clearStylesheetCache`).
+- Node runs async audits on its worker pool. WASM runs them synchronously and returns a promise.
 - `auditUrl` and `auditor.auditUrl` are async. They fetch HTML, `/robots.txt`, `/llms.txt`, stylesheets, scripts, and image header ranges (`bytes=0-65535`, first 4 KB sniffed).
 - If a Node bundler fails on native bindings, mark `riplh` external (for example, `serverExternalPackages` in Next.js).
 
@@ -39,9 +40,9 @@ Control which layer runs on `createAuditor({ browser, layer })` or per call on `
 - `browser`: always runs Layer 2 thin Chrome gap-fill + Layer 1 with shared HTTP/asset caching.
 
 ```ts
-import { createAuditor } from 'riplh'
 import { createBrowserLayer } from 'riplh/browser'
 import { launchBrowser } from 'riplh/browser/node'
+import { createAuditor } from 'riplh/runner'
 
 const auditor = createAuditor({
   browser: createBrowserLayer(await launchBrowser()), // or createBrowserLayer(env.BROWSER) in Workers
@@ -77,7 +78,7 @@ const report = audit({
 Use this in queue-based crawlers (such as Cloudflare Workers + D1/R2) that discard raw HTML after fetching:
 
 ```ts
-import { analyzeAsset, extractPageSnapshot, finalizePageAudit } from 'riplh'
+import { analyzeAsset, extractPageSnapshot, finalizePageAudit } from 'riplh/pipeline'
 
 // 1. While HTML is in RAM (pass warmStylesheets for CSS contrast and layout)
 const snapshot = extractPageSnapshot({
@@ -104,6 +105,7 @@ const finalReport = finalizePageAudit({
 ```
 
 Call `extractSubresourceManifest({ url, html, finalUrl })` when you only need subresource URLs before auditing.
+Use `riplh/wasm/runner` and `riplh/wasm/pipeline` to share that instance.
 
 ### Headless CLI
 
@@ -136,7 +138,11 @@ Read [references/compatibility.md](references/compatibility.md) for the exact Li
 
 ## API summary
 
-- `riplh` and `riplh/wasm`: `auditHtml`, `audit`, `auditUrl`, `createAuditor`, `extractPageSnapshot`, `extractSubresourceManifest`, `analyzeAsset`, `finalizePageAudit`, `createMemoryCache`, `isHtmlContentType`, `readCachePolicy` (`riplh/wasm` adds `default`, `initSync`; Node `riplh` adds `*Async` variants and `registerStylesheet`, `registerStylesheetAsync`, `hasStylesheet`, `clearStylesheetCache`).
+- Import `audit`, `auditAsync`, `auditHtml` and `auditHtmlAsync` from `riplh`. For compact results, call `audit(input, { output: 'checks' })`.
+- Import `auditUrl` and `createAuditor` from `riplh/runner`. The auditor exposes `auditUrl`, `cache` and `close`.
+- Import `extractPageSnapshot`, `extractSubresourceManifest`, `analyzeAsset` and `finalizePageAudit` from `riplh/pipeline`. Node also provides async variants and stylesheet caching.
+- Import `createMemoryCache`, `isHtmlContentType` and `readCachePolicy` from `riplh/cache`.
+- For standalone WASM, initialize `riplh/wasm` once. Use `riplh/wasm/runner` and `riplh/wasm/pipeline` with that instance.
 - `riplh/browser`: `createBrowserLayer`, `computeJsFingerprint`, `extractBundleProfile`, `computeBundleDiffScore`, `matchBundleVerdict`, `applyBundleVerdict`, `connectBrowserTarget`, `createWebSocketCdpTransport`, `logNormalScore`, `recomputeCategoryScores`, `runBrowserGapAudit`.
 - `riplh/browser/node`: `launchBrowser`, `findChromeExecutable`.
 

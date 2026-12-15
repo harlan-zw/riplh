@@ -893,6 +893,23 @@ mod tests {
   }
 
   #[test]
+  fn navigation_reports_the_simulated_network_and_cpu_to_lighthouse() {
+    for (form_factor, rtt_ms, throughput_kbps, cpu_multiplier) in [
+      ("mobile", 150.0, 1638.4, 4.0),
+      ("desktop", 40.0, 10240.0, 1.0),
+    ] {
+      let mut input = minimal_input("<title>Test</title>");
+      input.options.form_factor = form_factor.to_string();
+      let settings = run_audit(&input).lhr.config_settings;
+      assert_eq!(settings["throttlingMethod"], "simulate");
+      let throttling = &settings["throttling"];
+      assert_eq!(throttling["rttMs"], rtt_ms);
+      assert_eq!(throttling["throughputKbps"], throughput_kbps);
+      assert_eq!(throttling["cpuSlowdownMultiplier"], cpu_multiplier);
+    }
+  }
+
+  #[test]
   fn spa_detection_counts_visible_characters_and_shares_the_css_decision() {
     for (body, sparse) in [
       ("界".repeat(149), true),

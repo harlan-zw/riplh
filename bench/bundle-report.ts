@@ -21,6 +21,13 @@ const TRACKED_ARTIFACTS = [
   { id: 'dist-index', label: 'Node entry', path: 'dist/index.mjs' },
   { id: 'dist-edge', label: 'Workers entry', path: 'dist/edge.mjs' },
   { id: 'dist-wasm', label: 'Manual WASM entry', path: 'dist/wasm.mjs' },
+  { id: 'dist-cache', label: 'Cache helpers', path: 'dist/cache.mjs' },
+  { id: 'dist-node-runner', label: 'Node runner', path: 'dist/node-runner.mjs' },
+  { id: 'dist-node-pipeline', label: 'Node pipeline', path: 'dist/node-pipeline.mjs' },
+  { id: 'dist-edge-runner', label: 'Workers runner', path: 'dist/edge-runner.mjs' },
+  { id: 'dist-edge-pipeline', label: 'Workers pipeline', path: 'dist/edge-pipeline.mjs' },
+  { id: 'dist-wasm-runner', label: 'Manual WASM runner', path: 'dist/wasm-runner.mjs' },
+  { id: 'dist-wasm-pipeline', label: 'Manual WASM pipeline', path: 'dist/wasm-pipeline.mjs' },
   { id: 'dist-browser', label: 'Browser entry', path: 'dist/browser.mjs' },
   { id: 'dist-browser-node', label: 'Node browser entry', path: 'dist/browser-node.mjs' },
 ] as const

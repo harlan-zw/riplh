@@ -1,7 +1,7 @@
 import type { AuditInput, BrowserLayerAdapter, BundleBrowserVerdict, FullAuditOutput } from '../../src/types.js'
+import { createMemoryCache, readCachePolicy } from 'riplh/cache'
 import { describe, expect, it } from 'vitest'
-import { readCachePolicy } from '../../src/cache-policy.js'
-import { createEngineApi, createMemoryCache } from '../../src/runner.js'
+import { createEngineApi } from '../../src/runner.js'
 
 function captureAudits(stylesheetUrls: string[]) {
   const inputs: AuditInput[] = []

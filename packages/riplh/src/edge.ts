@@ -1,50 +1,12 @@
-import {
-  __riplhTakePanicMessage,
-  analyzeAssetJson as _analyzeAssetJson,
-  auditChecksJson as _auditChecksJson,
-  auditHtml as _auditHtml,
-  auditJson as _auditJson,
-  extractPageSnapshotJson as _extractPageSnapshotJson,
-  extractSubresourceManifestJson as _extractSubresourceManifestJson,
-  finalizePageAuditJson as _finalizePageAuditJson,
-} from '../wasm-bundler/riplh_edge.js'
-import { createEngineApi, createMemoryCache, isHtmlContentType } from './runner.js'
-import { wasmPanicError } from './wasm-panic.js'
+import { __riplhTakePanicMessage, auditChecksJson, auditJson, auditHtml as rawHtml } from '../wasm-bundler/riplh_edge.js'
+import { createAudits } from './audit.js'
+import { wasmAudits } from './wasm-bindings.js'
 
-export { createMemoryCache, isHtmlContentType }
-export { readCachePolicy } from './cache-policy.js'
 export type * from './types.js'
 
-function wrap<T extends (...args: any[]) => string>(fn: T): T {
-  return ((...args: Parameters<T>) => {
-    try {
-      return fn(...args)
-    }
-    catch (error) {
-      throw wasmPanicError(error, __riplhTakePanicMessage)
-    }
-  }) as T
-}
-
-const api = createEngineApi({
-  auditChecksJson: wrap(_auditChecksJson),
-  auditJson: wrap(_auditJson),
-  auditHtml: wrap(_auditHtml),
-  analyzeAssetJson: wrap(_analyzeAssetJson),
-  extractPageSnapshotJson: wrap(_extractPageSnapshotJson),
-  extractSubresourceManifestJson: wrap(_extractSubresourceManifestJson),
-  finalizePageAuditJson: wrap(_finalizePageAuditJson),
-})
-
-export const {
-  audit,
-  auditChecks,
-  auditChecksAsync,
-  auditHtml,
-  auditUrl,
-  analyzeAsset,
-  extractPageSnapshot,
-  extractSubresourceManifest,
-  finalizePageAudit,
-  createAuditor,
-} = api
+export const { audit, auditAsync, auditHtml, auditHtmlAsync } = createAudits(wasmAudits({
+  __riplhTakePanicMessage,
+  auditChecksJson,
+  auditHtml: rawHtml,
+  auditJson,
+}))
