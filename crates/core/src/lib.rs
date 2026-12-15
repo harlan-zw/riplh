@@ -714,6 +714,77 @@ mod tests {
     assert!(out.lhr.audits["total-blocking-time"].numeric_value.unwrap_or(0.0) > 150.0);
   }
 
+  #[test]
+  fn script_audits_detect_inline_unload_handlers() {
+    for (html, score) in [
+      ("<script>window.addEventListener( 'unload', cleanup)</script>", 0.0),
+      ("<script type=module>addEventListener('unload', cleanup)</script>", 0.0),
+      ("<script>window.onunload = cleanup</script>", 0.0),
+      ("<script>window.onunload = null</script>", 1.0),
+      ("<script>frame.addEventListener('unload', cleanup)</script>", 1.0),
+      ("<script>const sample = /window.onunload = cleanup/</script>", 1.0),
+      ("<script>window.addEventListener('beforeunload', cleanup)</script>", 1.0),
+      ("<script>/* window.addEventListener('unload', cleanup) */</script>", 1.0),
+      ("<script>const example = \"window.onunload = cleanup\"</script>", 1.0),
+      ("<script type=text/plain>window.onunload = cleanup</script>", 1.0),
+      ("<script src='/a.js'>window.onunload = cleanup</script>", 1.0),
+      ("<template><script>window.onunload = cleanup</script></template>", 1.0),
+    ] {
+      assert_eq!(run_audit(&minimal_input(html)).lhr.audits["bf-cache"].score, Some(score), "{html}");
+    }
+    let mut page = minimal_input("<script src='/app.js'></script>");
+    page.scripts.push(serde_json::from_value(serde_json::json!({
+      "url":"https://example.com/app.js", "content":"/* 📦 */ self.addEventListener(\"unload\", cleanup)"
+    })).unwrap());
+    assert_eq!(run_audit(&page).lhr.audits["bf-cache"].score, Some(0.0));
+  }
+
+  #[test]
+  fn script_audits_only_use_synchronous_head_scripts_for_prepaint() {
+    let code = "document.documentElement.classList.add('dark')";
+    for (markup, dark) in [
+      (format!("<script>{code}</script>"), true),
+      (format!("<script type=application/ecmascript>{code}</script>"), true),
+      (format!("<script type=module>{code}</script>"), false),
+      (format!("<script nomodule>{code}</script>"), false),
+      (format!("<template><script>{code}</script></template>"), false),
+      (format!("<noscript><script>{code}</script></noscript>"), false),
+    ] {
+      let page = minimal_input(&format!("<html><head>{markup}</head></html>"));
+      let js = analyze_scripts(&Document::parse(&page.html), &page);
+      assert_eq!(js.head_adds_dark, dark, "{markup}");
+    }
+  }
+
+  #[test]
+  fn script_audits_ignore_inert_hydration_payloads() {
+    let html = r#"<script id="__NEXT_DATA__" type="application/json">[1]</script>
+      <template><script id="__NEXT_DATA__" type="application/json">[2]</script></template>
+      <script nomodule>window.__NUXT__ = {}</script>
+      <script type="text/plain">self.__next_f.push(123)</script>
+      <noscript><script>window.__NUXT__ = {}</script></noscript>"#;
+    let js = analyze_scripts(&Document::parse(html), &minimal_input(html));
+    assert_eq!(js.detected_libs.hydration_payload_bytes, 3);
+  }
+
+  #[test]
+  fn script_audits_use_decoded_sizes_with_partial_bodies() {
+    let url = "https://example.com/app.js";
+    let mut page = minimal_input("");
+    page.resources.push(serde_json::from_value(serde_json::json!({
+      "url":url, "resourceType":"script", "transferBytes":10000, "decodedBytes":500000
+    })).unwrap());
+    let expected = run_audit(&page).needs_browser.predicted_tbt_ms;
+    assert!(expected > 150.0);
+    page.scripts.push(serde_json::from_value(serde_json::json!({"url":url,"content":"init()"})).unwrap());
+    assert_eq!(run_audit(&page).needs_browser.predicted_tbt_ms, expected);
+    page.resources[0].decoded_bytes = None;
+    page.scripts[0].decoded_bytes = Some(500000);
+    assert_eq!(run_audit(&page).needs_browser.predicted_tbt_ms, expected);
+    page.resources.clear();
+    assert_eq!(run_audit(&page).needs_browser.predicted_tbt_ms, expected);
+  }
+
   fn minimal_input(html: &str) -> AuditInput {
     AuditInput {
       url: "https://example.com/".to_string(),

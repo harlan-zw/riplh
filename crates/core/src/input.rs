@@ -128,6 +128,12 @@ pub struct ScriptInput {
   pub render_blocking: bool,
 }
 
+impl ScriptInput {
+  pub(crate) fn decoded_len(&self) -> usize {
+    self.decoded_bytes.unwrap_or_default().max(self.content.len())
+  }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResourceTimingInput {

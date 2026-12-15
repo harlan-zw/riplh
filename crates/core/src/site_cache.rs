@@ -680,9 +680,12 @@ fn apply_cached_assets(
   let want_bp = input.options.wants_category("best-practices");
   let mut js = crate::js_ast::JsAnalysis::default();
   let mut css = Vec::new();
+  let mut has_scripts = false;
+  let mut has_stylesheets = false;
   let mut resources = Vec::with_capacity(if want_perf { assets.len() } else { 0 });
   for a in assets {
     if a.kind == "script" && let Some(cs) = a.script_summary {
+      has_scripts = true;
       if want_perf {
         if let Some((xfer, wasted, pct)) = cs.unminified {
           js.unminified_scripts.push((a.url.clone(), xfer, wasted, pct));
@@ -695,8 +698,11 @@ fn apply_cached_assets(
       }
     }
     if want_perf {
-      if let Some((xfer, wasted, pct)) = a.css_summary.and_then(|s| s.unminified) {
-        css.push((a.url.clone(), xfer, wasted, pct));
+      if a.kind == "stylesheet" && let Some(summary) = a.css_summary {
+        has_stylesheets = true;
+        if let Some((xfer, wasted, pct)) = summary.unminified {
+          css.push((a.url.clone(), xfer, wasted, pct));
+        }
       }
       resources.push(ResourceTimingInput {
         url: a.url,
@@ -721,7 +727,8 @@ fn apply_cached_assets(
     }
   }
 
-  if want_bp {
+  // A timing-only update carries no evidence about script or stylesheet content.
+  if want_bp && has_scripts {
     let audit = best_practices::audit_valid_source_maps(&js);
     audits.insert(audit.id.clone(), AuditEntry::Typed(audit));
   }
@@ -729,17 +736,22 @@ fn apply_cached_assets(
     input.resources = resources;
     let wire = input.html_wire_bytes(html_bytes);
     let total = wire + input.resources.iter().map(|r| r.transfer_bytes).sum::<usize>();
-    let (minify_css, minify_js) = perf::audit_minification(&css, &js);
     for audit in [
       perf::audit_cache_insight_pub(input),
       perf::audit_total_byte_weight(total),
       perf::audit_resource_summary(input, wire),
       perf::audit_third_parties(input),
       perf::audit_modern_http(input),
-      perf::audit_legacy_javascript(&js),
-      minify_css,
-      minify_js,
     ] {
+      audits.insert(audit.id.clone(), AuditEntry::Typed(audit));
+    }
+    if has_scripts {
+      for audit in [perf::audit_legacy_javascript(&js), perf::audit_js_minification(&js)] {
+        audits.insert(audit.id.clone(), AuditEntry::Typed(audit));
+      }
+    }
+    if has_stylesheets {
+      let audit = perf::audit_css_minification(&css);
       audits.insert(audit.id.clone(), AuditEntry::Typed(audit));
     }
   }
@@ -854,6 +866,31 @@ mod tests {
     for key in ["third-parties-insight", "total-byte-weight", "resource-summary"] {
       assert_eq!(audits[key], json!(direct.lhr.audits[key]), "{key}");
     }
+  }
+
+  #[test]
+  fn script_audits_survive_resource_updates_without_content_summaries() {
+    let page = json!({"url":"https://example.com/", "html":"",
+      "warmStylesheets":[{"href":"https://example.com/app.css","transferBytes":40000,
+        "content":format!("body {{ {}color: red; }}", " ".repeat(4096))}],
+      "cachedAssets":[
+      {"url":"https://example.com/app.js","kind":"script","transferBytes":40000,
+       "scriptSummary":{"unminified":[40000,10000,25.0]}}
+    ]});
+    let snap = snapshot(page);
+    let out = finalize(json!({"snapshot":snap, "cachedAssets":[
+      {"url":"https://example.com/img.png","kind":"image","transferBytes":123},
+      {"url":"https://example.com/app.js","kind":"script","transferBytes":40000}
+    ]}));
+    let mut keys = vec!["unminified-javascript"];
+    if cfg!(feature = "css") {
+      keys.push("unminified-css");
+    }
+    for key in keys {
+      assert_eq!(snap["audits"][key]["score"], 0.0, "{key}");
+      assert_eq!(out["lhr"]["audits"][key], snap["audits"][key], "{key}");
+    }
+    assert_eq!(out["lhr"]["audits"]["total-byte-weight"]["numericValue"], 40123.0);
   }
 
   #[test]
