@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::ops::ControlFlow;
+use std::sync::OnceLock;
 
 use super::entities::{decode_html_attribute_entities, decode_html_entities};
 use super::url::ParsedUrl;
@@ -270,10 +271,17 @@ impl OpenElement {
   }
 }
 
+// Only the owned document gets indexes, after its last scripted edit.
+#[derive(Debug, Clone)]
+struct AuditIndex {
+  visibility: Vec<Visibility>,
+  nth_of_type: OnceLock<Vec<usize>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Document {
   pub nodes: Vec<Node>,
-  audit_visibility: Vec<Visibility>,
+  audit: Option<AuditIndex>,
   pub doctype: Option<DoctypeInfo>,
   pub html_node: Option<NodeId>,
   pub head_node: Option<NodeId>,
@@ -322,7 +330,7 @@ impl Document {
     }
     let mut doc = Self {
       nodes: Vec::with_capacity(capacity),
-      audit_visibility: Vec::new(),
+      audit: None,
       doctype: None,
       html_node: None,
       head_node: None,
@@ -860,8 +868,7 @@ impl Document {
     false
   }
 
-  /// Build only for the owned audit document, after the last scripted edit.
-  pub(crate) fn prepare_audit_visibility(&mut self) {
+  pub(crate) fn prepare_for_audit(&mut self) {
     let mut visibility = vec![Visibility::Visible; self.nodes.len()];
     // Parents precede their children, including nodes grafted by prepaint scripts.
     for node in &self.nodes {
@@ -884,12 +891,12 @@ impl Document {
         }
       }
     }
-    self.audit_visibility = visibility;
+    self.audit = Some(AuditIndex { visibility, nth_of_type: OnceLock::new() });
   }
 
   fn visibility(&self, node_id: NodeId) -> Visibility {
-    if let Some(&visibility) = self.audit_visibility.get(node_id) {
-      return visibility;
+    if let Some(audit) = &self.audit {
+      return audit.visibility[node_id];
     }
     // Standalone documents are mutable and have no audit index.
     if self.is_in_closed_details(node_id) {
@@ -913,36 +920,78 @@ impl Document {
     self.visibility(node_id) == Visibility::Hidden
   }
 
-  /// Generate a compact CSS selector path like Lighthouse/axe (`html > body > main > a.cta`).
+  // Zero means this is the only element of its type under its parent.
+  fn index_sibling_positions(&self) -> Vec<usize> {
+    let mut positions = vec![0; self.nodes.len()];
+    let mut first_by_tag = HashMap::new();
+    for parent in &self.nodes {
+      if parent.first_child == parent.last_child {
+        continue;
+      }
+      first_by_tag.clear();
+      for child in self.children(parent.id) {
+        let Some(el) = self.element(child) else { continue };
+        let (first, count) = first_by_tag.entry(el.tag.as_str()).or_insert((child, 0));
+        *count += 1;
+        if *count > 1 {
+          positions[*first] = 1;
+          positions[child] = *count;
+        }
+      }
+    }
+    positions
+  }
+
+  fn sibling_position(&self, id: NodeId, tag: &str) -> usize {
+    let Some(parent) = self.nodes[id].parent else { return 0 };
+    if let Some(positions) = self.audit.as_ref().and_then(|a| a.nth_of_type.get()) {
+      return positions[id];
+    }
+    let mut nth = 0;
+    let mut found = false;
+    for (i, sib) in self.children(parent).enumerate() {
+      // Small lists are cheaper to scan. Wide lists can have thousands of findings.
+      if i == 32 && let Some(audit) = &self.audit {
+        return audit.nth_of_type.get_or_init(|| self.index_sibling_positions())[id];
+      }
+      if self.element(sib).is_some_and(|el| el.tag == tag) {
+        if found {
+          return 1;
+        }
+        nth += 1;
+        if sib == id {
+          if nth > 1 {
+            return nth;
+          }
+          found = true;
+        }
+      }
+    }
+    0
+  }
+
+  /// Generate a compact CSS selector path like Lighthouse/axe.
   pub fn selector_for(&self, node_id: NodeId) -> String {
     let mut parts = Vec::new();
     let mut cur = Some(node_id);
     while let Some(id) = cur {
       if let Some(el) = self.element(id) {
-        if let Some(id_attr) = el.id() {
-          parts.push(format!("{}#{}", el.tag, id_attr));
+        if let Some(value) = el.id()
+          && self.id_map.get(value).is_some_and(|ids| ids.as_slice() == [id])
+          && !value.chars().any(char::is_control) {
+          let simple = value.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+          parts.push(if simple {
+            format!("{}#{}", el.tag, value)
+          } else {
+            let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+            format!(r#"{}[id="{}"]"#, el.tag, escaped)
+          });
           break;
         }
         let mut seg = el.tag.clone();
-        let mut nth = 1usize;
-        let mut same_tag_count = 1usize;
-        if let Some(parent_id) = self.nodes[id].parent {
-          let mut seen_self = false;
-          for sib in self.children(parent_id) {
-            if sib == id {
-              seen_self = true;
-              continue;
-            }
-            if let Some(sel) = self.element(sib)
-              && sel.tag == el.tag {
-                same_tag_count += 1;
-                if !seen_self {
-                  nth += 1;
-                }
-              }
-          }
-        }
-        if same_tag_count > 1 {
+        let nth = self.sibling_position(id, &el.tag);
+        if nth > 0 {
           seg.push_str(&format!(":nth-of-type({})", nth));
         }
         parts.push(seg);
@@ -1002,6 +1051,25 @@ impl Document {
     out.into_iter()
   }
 
+  fn set_attribute(&mut self, nid: NodeId, name: &str, value: &str) {
+    let NodeKind::Element(el) = &mut self.nodes[nid].kind else { return };
+    if name.eq_ignore_ascii_case("id") && !el.in_template && el.id() != Some(value) {
+      if let Some(old) = el.id()
+        && let Some(ids) = self.id_map.get_mut(old) {
+          ids.retain(|&id| id != nid);
+          if ids.is_empty() {
+            self.id_map.remove(old);
+          }
+        }
+      if !value.is_empty() {
+        // A label reference resolves to the first matching element.
+        let ids = self.id_map.entry(value.to_string()).or_default();
+        ids.insert(ids.partition_point(|&id| id < nid), nid);
+      }
+    }
+    el.set_attr(name, value.to_string());
+  }
+
   /// Apply bounded pre-paint JS DOM mutations (Moonshot C) before CSS/layout/SEO/A11y.
   pub fn apply_mutations(&mut self, mutations: &[crate::js_eval::DomMutation]) {
     use crate::js_eval::{DomMutation, DomTarget, InsertPosition};
@@ -1055,10 +1123,9 @@ impl Document {
             }
         }
         DomMutation::SetAttr(target, k, v) => {
-          if let Some(nid) = resolve(self, target)
-            && let NodeKind::Element(el) = &mut self.nodes[nid].kind {
-              el.set_attr(k, v.clone());
-            }
+          if let Some(nid) = resolve(self, target) {
+            self.set_attribute(nid, k, v);
+          }
         }
         DomMutation::InsertHtml { target, position, html } => {
           let Some(tid) = resolve(self, target) else { continue };

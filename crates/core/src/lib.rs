@@ -105,8 +105,8 @@ fn run_audit_with_document(input: &AuditInput, mut doc: Document) -> FullAuditOu
   let agentic_category = want_cat("agentic-browsing");
   let want_agentic = input.options.include_agentic && agentic_category;
   let css_needed = input.options.include_css && (want_a11y || want_perf || want_bp || agentic_category);
-  if css_needed || want_a11y || want_agentic || want_perf {
-    doc.prepare_audit_visibility();
+  if css_needed || want_a11y || want_agentic || want_perf || want_seo {
+    doc.prepare_for_audit();
   }
 
   let synthetic_root_class = if js.head_adds_dark {
@@ -166,7 +166,8 @@ fn run_audit_with_document(input: &AuditInput, mut doc: Document) -> FullAuditOu
 
   // 1. SEO (10/10)
   if want_seo {
-    for a in audits::seo::run_seo_audits(&doc, &styles, input) {
+    // Accessibility supplies the shared image-alt report when both categories run.
+    for a in audits::seo::collect_seo_audits(&doc, &styles, input, !want_a11y) {
       audit_map.insert(a.id.clone(), a);
     }
   }
@@ -831,6 +832,73 @@ mod tests {
     let rule = out.axe.violations.iter().find(|v| v.id == "aria-hidden-focus").unwrap();
     let targets: Vec<_> = rule.nodes.iter().flat_map(|n| &n.target).collect();
     assert_eq!(targets, ["div#rendered"]);
+  }
+
+  #[test]
+  fn image_alt_resolves_references_in_seo_and_accessibility() {
+    let html = r#"<body>
+      <span id="empty"></span><span hidden id="label">Logo</span>
+      <img id="broken" aria-labelledby="absent">
+      <img id="blank" aria-labelledby="empty">
+      <img aria-labelledby="absent label"><img aria-labelledby="absent" title="Logo">
+      <img alt=""><img role="presentation"><img hidden>
+    </body>"#;
+    for category in [None, Some("seo"), Some("accessibility")] {
+      let mut input = minimal_input(html);
+      input.options.only_categories = category.map(|name| vec![name.to_string()]);
+      let out = run_audit(&input);
+      let audit = &out.lhr.audits["image-alt"];
+      assert_eq!(audit.score, Some(0.0), "{category:?}");
+      let items = audit.details.as_ref().unwrap()["items"].as_array().unwrap();
+      let targets: Vec<_> = items.iter().map(|item| item["node"]["selector"].as_str().unwrap()).collect();
+      assert_eq!(targets, ["img#broken", "img#blank"], "{category:?}");
+    }
+  }
+
+  #[test]
+  fn image_alt_follows_scripted_id_changes_in_document_order() {
+    use crate::js_eval::{DomMutation, DomTarget};
+    let mut doc = Document::parse(r#"<body>
+      <span id="old">Logo</span><span id="new"></span>
+      <img aria-labelledby="old"><img aria-labelledby="new">
+    </body>"#);
+    let styles = css::StyleEngine::empty(doc.nodes.len());
+    let images: Vec<_> = doc.elements_by_tag("img").collect();
+    let first = DomTarget::ChildOf { parent: Box::new(DomTarget::Body), index: 0 };
+    doc.apply_mutations(&[DomMutation::SetAttr(first.clone(), "ID".into(), "new".into())]);
+    assert_eq!(audits::seo::find_missing_image_alt(&doc, &styles), [images[0]]);
+    let label = doc.elements_by_tag("span").next().unwrap();
+    assert_eq!(doc.selector_for(label), "body > span:nth-of-type(1)");
+    doc.apply_mutations(&[DomMutation::SetAttr(first, "id".into(), "".into())]);
+    assert_eq!(audits::seo::find_missing_image_alt(&doc, &styles), images);
+  }
+
+  #[test]
+  fn image_alt_reports_distinct_targets_for_repeated_and_special_ids() {
+    let input = minimal_input(r#"<body><div id="gallery">
+      <img id="dup">text<span></span><img alt=""><img id="dup">
+      <img id="3:foo.bar"><img id="normal"><img id='a"b\c'>
+    </div></body>"#);
+    let out = run_audit(&input);
+    let images = out.axe.violations.iter().find(|v| v.id == "image-alt").unwrap();
+    let targets: Vec<_> = images.nodes.iter().flat_map(|n| &n.target).collect();
+    assert_eq!(targets, [
+      "div#gallery > img:nth-of-type(1)", "div#gallery > img:nth-of-type(3)",
+      r#"img[id="3:foo.bar"]"#, "img#normal", r#"img[id="a\"b\\c"]"#,
+    ]);
+  }
+
+  #[test]
+  fn image_alt_preserves_seo_rows_and_accessibility_limit() {
+    let mut input = minimal_input(&format!("<body>{}</body>", "<img><span></span>".repeat(120)));
+    for (category, count) in [(None, 50), (Some("seo"), 120)] {
+      input.options.only_categories = category.map(|name| vec![name.to_string()]);
+      let out = run_audit(&input);
+      let details = out.lhr.audits["image-alt"].details.as_ref().unwrap();
+      let items = details["items"].as_array().unwrap();
+      assert_eq!(items.len(), count);
+      assert_eq!(items[count - 1]["node"]["selector"], format!("body > img:nth-of-type({count})"));
+    }
   }
 
   #[test]

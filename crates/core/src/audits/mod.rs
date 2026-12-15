@@ -136,9 +136,10 @@ pub fn make_node_item(doc: &Document, node_id: NodeId, explanation: Option<&str>
 }
 
 pub fn make_table_details(headings: Value, items: Vec<Value>) -> Value {
-  serde_json::json!({
-    "type": "table",
-    "headings": headings,
-    "items": items,
-  })
+  // Move the rows into the report. json! would serialize the entire table again.
+  Value::Object(serde_json::Map::from_iter([
+    ("type".into(), Value::from("table")),
+    ("headings".into(), headings),
+    ("items".into(), Value::Array(items)),
+  ]))
 }
