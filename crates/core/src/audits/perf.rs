@@ -83,17 +83,7 @@ pub(crate) fn run_perf_audits_with_shell(
   let cpu_mult = if is_desktop { 1.0 } else { 4.0 };
   let layout_mult = if is_desktop { 0.5 } else { 2.0 };
 
-  // Estimate wire HTML bytes accurately (calibrated Brotli ~15% when chunked Content-Length absent)
-  let html_wire_bytes = input.html_transfer_bytes.unwrap_or_else(|| {
-    let ce = input.header("content-encoding").unwrap_or("").to_ascii_lowercase();
-    if ce.contains("br") {
-      ((input.html.len() as f64) * 0.15).round() as usize
-    } else if ce.contains("gzip") {
-      ((input.html.len() as f64) * 0.22).round() as usize
-    } else {
-      input.html.len()
-    }
-  });
+  let html_wire_bytes = input.html_wire_bytes(input.html.len());
 
   let base_parsed = ParsedUrl::parse(input.effective_url());
   let base_origin = base_parsed
@@ -275,8 +265,9 @@ pub(crate) fn run_perf_audits_with_shell(
 
   if !input.resources.is_empty() {
     for r in &input.resources {
+      // The simulation uses a minimum request size. The payload audit reports actual bytes.
       let xfer = r.transfer_bytes.max(512);
-      total_bytes += xfer;
+      total_bytes += r.transfer_bytes;
       let origin = ParsedUrl::parse(&r.url)
         .map(|u| u.origin())
         .unwrap_or_else(|| base_origin.clone());
@@ -707,61 +698,7 @@ pub(crate) fn run_perf_audits_with_shell(
   let cache_audit = audit_cache_insight(input);
 
   // Unminified CSS & JS (exact Lighthouse token-length state machines)
-  let unmin_css_audit = AuditResult::binary(
-    "unminified-css",
-    "Minify CSS",
-    "Minify CSS",
-    "Minifying CSS files can reduce network payload sizes.",
-    styles.unminified_css.is_empty(),
-    None,
-    if styles.unminified_css.is_empty() {
-      None
-    } else {
-      Some(make_table_details(
-        json!([
-          {"key": "url", "valueType": "url", "label": "URL"},
-          {"key": "totalBytes", "valueType": "bytes", "label": "Transfer Size"},
-          {"key": "wastedBytes", "valueType": "bytes", "label": "Est Savings"}
-        ]),
-        styles
-          .unminified_css
-          .iter()
-          .map(|(u, tot, wasted, pct)| json!({"url": u, "totalBytes": tot, "wastedBytes": wasted, "wastedPercent": pct}))
-          .collect(),
-      ))
-    },
-  );
-
-  let total_unmin_js: usize = js.unminified_scripts.iter().map(|(_, _, w, _)| *w).sum();
-  let mut unmin_js_audit = AuditResult::binary(
-    "unminified-javascript",
-    "Minify JavaScript",
-    "Minify JavaScript",
-    "Minifying JavaScript files can reduce payload sizes and script parse time.",
-    js.unminified_scripts.is_empty(),
-    None,
-    if js.unminified_scripts.is_empty() {
-      None
-    } else {
-      Some(make_table_details(
-        json!([
-          {"key": "url", "valueType": "url", "label": "URL"},
-          {"key": "totalBytes", "valueType": "bytes", "label": "Transfer Size"},
-          {"key": "wastedBytes", "valueType": "bytes", "label": "Est Savings"}
-        ]),
-        js.unminified_scripts
-          .iter()
-          .map(|(u, tot, wasted, pct)| json!({"url": u, "totalBytes": tot, "wastedBytes": wasted, "wastedPercent": pct}))
-          .collect(),
-      ))
-    },
-  );
-  unmin_js_audit.score_display_mode = "metricSavings".to_string();
-  if !js.unminified_scripts.is_empty() {
-    unmin_js_audit.numeric_value = Some(total_unmin_js as f64);
-    unmin_js_audit.numeric_unit = Some("byte".to_string());
-    unmin_js_audit.display_value = Some(format!("Est savings of {:.0} KiB", total_unmin_js as f64 / 1024.0));
-  }
+  let (unmin_css_audit, unmin_js_audit) = audit_minification(&styles.unminified_css, js);
 
   // Image Delivery Insight (24-byte sniffed natural dimensions + AVIF 0.1667 BPP + GIF>100KiB + Taffy size)
   let img_delivery_audit = audit_image_delivery(doc, styles, layout, img_metas, input, is_desktop);
@@ -949,25 +886,7 @@ pub(crate) fn run_perf_audits_with_shell(
     details: None,
   };
 
-  // Exact LH 13.5 `total-byte-weight.js`: p10 = 2667 KiB (2,731,008 B), median = 4000 KiB (4,096,000 B), metricSavings
-  let mut tbw_raw = log_normal_score(total_bytes as f64, 2667.0 * 1024.0, 4000.0 * 1024.0);
-  if tbw_raw > 0.9 {
-    tbw_raw += 0.05 * (tbw_raw - 0.9);
-  }
-  let tbw_raw = (tbw_raw * 100.0).floor() / 100.0;
-  let tbw_score = if tbw_raw >= 0.9 { 1.0 } else { 0.5 };
-  let total_weight_audit = AuditResult {
-    id: "total-byte-weight".to_string(),
-    title: "Avoids enormous network payloads".to_string(),
-    description: "Large network payloads cost users real money and correlate with long load times.".to_string(),
-    score: Some(tbw_score),
-    score_display_mode: "metricSavings".to_string(),
-    numeric_value: Some(total_bytes as f64),
-    numeric_unit: Some("byte".to_string()),
-    display_value: Some(format!("Total SSR payload was {:.0} KiB", total_bytes as f64 / 1024.0)),
-    explanation: None,
-    details: None,
-  };
+  let total_weight_audit = audit_total_byte_weight(total_bytes);
 
   let lcp_discovery_audit = match html_hero_node {
     None => AuditResult::not_applicable(
@@ -1165,7 +1084,69 @@ fn audit_unused_css_rules(styles: &StyleEngine, is_empty_spa: bool) -> AuditResu
   res
 }
 
-fn audit_legacy_javascript(js: &JsAnalysis) -> AuditResult {
+pub(crate) fn audit_minification(
+  css: &[(String, usize, usize, f64)],
+  js: &JsAnalysis,
+) -> (AuditResult, AuditResult) {
+  let unmin_css_audit = AuditResult::binary(
+    "unminified-css",
+    "Minify CSS",
+    "Minify CSS",
+    "Minifying CSS files can reduce network payload sizes.",
+    css.is_empty(),
+    None,
+    if css.is_empty() {
+      None
+    } else {
+      Some(make_table_details(
+        json!([
+          {"key": "url", "valueType": "url", "label": "URL"},
+          {"key": "totalBytes", "valueType": "bytes", "label": "Transfer Size"},
+          {"key": "wastedBytes", "valueType": "bytes", "label": "Est Savings"}
+        ]),
+        css
+          .iter()
+          .map(|(u, tot, wasted, pct)| json!({"url": u, "totalBytes": tot, "wastedBytes": wasted, "wastedPercent": pct}))
+          .collect(),
+      ))
+    },
+  );
+
+  let total_unmin_js: usize = js.unminified_scripts.iter().map(|(_, _, w, _)| *w).sum();
+  let mut unmin_js_audit = AuditResult::binary(
+    "unminified-javascript",
+    "Minify JavaScript",
+    "Minify JavaScript",
+    "Minifying JavaScript files can reduce payload sizes and script parse time.",
+    js.unminified_scripts.is_empty(),
+    None,
+    if js.unminified_scripts.is_empty() {
+      None
+    } else {
+      Some(make_table_details(
+        json!([
+          {"key": "url", "valueType": "url", "label": "URL"},
+          {"key": "totalBytes", "valueType": "bytes", "label": "Transfer Size"},
+          {"key": "wastedBytes", "valueType": "bytes", "label": "Est Savings"}
+        ]),
+        js.unminified_scripts
+          .iter()
+          .map(|(u, tot, wasted, pct)| json!({"url": u, "totalBytes": tot, "wastedBytes": wasted, "wastedPercent": pct}))
+          .collect(),
+      ))
+    },
+  );
+  unmin_js_audit.score_display_mode = "metricSavings".to_string();
+  if !js.unminified_scripts.is_empty() {
+    unmin_js_audit.numeric_value = Some(total_unmin_js as f64);
+    unmin_js_audit.numeric_unit = Some("byte".to_string());
+    unmin_js_audit.display_value = Some(format!("Est savings of {:.0} KiB", total_unmin_js as f64 / 1024.0));
+  }
+
+  (unmin_css_audit, unmin_js_audit)
+}
+
+pub(crate) fn audit_legacy_javascript(js: &JsAnalysis) -> AuditResult {
   let total_wasted: usize = js.legacy_js.iter().map(|f| f.wasted_bytes).sum();
   let passed = js.legacy_js.is_empty();
   let mut res = AuditResult::binary(
@@ -1294,7 +1275,7 @@ fn audit_duplicated_javascript(js: &JsAnalysis) -> AuditResult {
   res
 }
 
-fn audit_modern_http(input: &AuditInput) -> AuditResult {
+pub(crate) fn audit_modern_http(input: &AuditInput) -> AuditResult {
   let mut legacy: Vec<Value> = Vec::new();
   let mut saw_protocol = false;
   if let Some(p) = input.http_protocol.as_deref() {
@@ -1441,7 +1422,29 @@ fn audit_network_dependency_tree(
   res
 }
 
-fn audit_third_parties(input: &AuditInput) -> AuditResult {
+pub(crate) fn audit_total_byte_weight(total_bytes: usize) -> AuditResult {
+  // Exact LH 13.5 `total-byte-weight.js`: p10 = 2667 KiB (2,731,008 B), median = 4000 KiB (4,096,000 B), metricSavings
+  let mut tbw_raw = log_normal_score(total_bytes as f64, 2667.0 * 1024.0, 4000.0 * 1024.0);
+  if tbw_raw > 0.9 {
+    tbw_raw += 0.05 * (tbw_raw - 0.9);
+  }
+  let tbw_raw = (tbw_raw * 100.0).floor() / 100.0;
+  let tbw_score = if tbw_raw >= 0.9 { 1.0 } else { 0.5 };
+  AuditResult {
+    id: "total-byte-weight".to_string(),
+    title: "Avoids enormous network payloads".to_string(),
+    description: "Large network payloads cost users real money and correlate with long load times.".to_string(),
+    score: Some(tbw_score),
+    score_display_mode: "metricSavings".to_string(),
+    numeric_value: Some(total_bytes as f64),
+    numeric_unit: Some("byte".to_string()),
+    display_value: Some(format!("Total SSR payload was {:.0} KiB", total_bytes as f64 / 1024.0)),
+    explanation: None,
+    details: None,
+  }
+}
+
+pub(crate) fn audit_third_parties(input: &AuditInput) -> AuditResult {
   let page_url = input.effective_url();
   let mut by_entity: HashMap<String, (String, usize, usize)> = HashMap::new(); // name -> (category, bytes, count)
 
@@ -1701,7 +1704,7 @@ fn audit_redirects(redirect_chain: &[String], rtt: f64) -> AuditResult {
   res
 }
 
-fn audit_resource_summary(input: &AuditInput, html_wire_bytes: usize) -> AuditResult {
+pub(crate) fn audit_resource_summary(input: &AuditInput, html_wire_bytes: usize) -> AuditResult {
   let page_url = input.effective_url();
   let mut counts: HashMap<&'static str, (usize, usize)> = HashMap::new(); // type -> (count, bytes)
   counts.insert("document", (1, html_wire_bytes));

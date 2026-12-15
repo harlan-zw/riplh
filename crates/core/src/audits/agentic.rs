@@ -28,7 +28,7 @@ pub fn run_agentic_audits(
   vec![
     audit_agent_accessibility_tree(doc, a11y_rules),
     audit_llms_txt(input),
-    audit_ard_schema(doc, input),
+    audit_ard_schema(input, has_catalog_link(doc)),
     audit_webmcp_form_coverage(doc),
     audit_webmcp_schema_validity(doc, styles, js),
     audit_webmcp_registered_tools(doc, js),
@@ -114,7 +114,7 @@ fn audit_agent_accessibility_tree(doc: &Document, a11y_rules: &[A11yRuleOutcome]
 
 // ── 2. llms-txt (exact Lighthouse 13.5.0 parity) ──
 
-fn audit_llms_txt(input: &AuditInput) -> AuditResult {
+pub(crate) fn audit_llms_txt(input: &AuditInput) -> AuditResult {
   let Some(llms) = &input.llms_txt else {
     return AuditResult::not_applicable(
       "llms-txt",
@@ -231,13 +231,11 @@ fn contains_markdown_link(s: &str) -> bool {
 
 // ── 3. ard-schema (exact Lighthouse 13.5.0 ARD 1.0 ConformanceTester) ──
 
-fn audit_ard_schema(doc: &Document, input: &AuditInput) -> AuditResult {
-  let has_html_link = doc.elements_by_tag("link").any(|id| {
-    doc.element(id).is_some_and(|e| {
-      e.attr("rel")
-        .is_some_and(|r| r.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("ai-catalog")))
-    })
-  });
+fn has_catalog_link(doc: &Document) -> bool {
+  doc.elements_by_tag("link").any(|id| doc.element(id).is_some_and(|e| e.has_link_rel("ai-catalog")))
+}
+
+pub(crate) fn audit_ard_schema(input: &AuditInput, has_html_link: bool) -> AuditResult {
   let has_http_link = input
     .header("link")
     .is_some_and(|h| h.to_ascii_lowercase().contains("ai-catalog"));

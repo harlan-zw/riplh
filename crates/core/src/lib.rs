@@ -92,12 +92,7 @@ fn run_audit_with_document(input: &AuditInput, mut doc: Document) -> FullAuditOu
   let is_desktop = input.options.form_factor.eq_ignore_ascii_case("desktop");
   let (vw, vh) = if is_desktop { (1350.0f32, 940.0f32) } else { (412.0f32, 823.0f32) };
 
-  let want_cat = |name: &str| -> bool {
-    match &input.options.only_categories {
-      None => true,
-      Some(list) => list.iter().any(|c| c.eq_ignore_ascii_case(name)),
-    }
-  };
+  let want_cat = |name| input.options.wants_category(name);
   let want_seo = want_cat("seo");
   let want_a11y = want_cat("accessibility");
   let want_bp = want_cat("best-practices");
@@ -117,16 +112,7 @@ fn run_audit_with_document(input: &AuditInput, mut doc: Document) -> FullAuditOu
     None
   };
 
-  let html_wire_bytes = input.html_transfer_bytes.unwrap_or_else(|| {
-    let ce = input.header("content-encoding").unwrap_or("").to_ascii_lowercase();
-    if ce.contains("br") {
-      ((input.html.len() as f64) * 0.15).round() as usize
-    } else if ce.contains("gzip") {
-      ((input.html.len() as f64) * 0.22).round() as usize
-    } else {
-      input.html.len()
-    }
-  });
+  let html_wire_bytes = input.html_wire_bytes(input.html.len());
   let html_compression_ratio = if input.html.is_empty() {
     1.0
   } else {
@@ -200,20 +186,8 @@ fn run_audit_with_document(input: &AuditInput, mut doc: Document) -> FullAuditOu
   }
 
   // 5. Agentic Browsing (Lighthouse 13.5: 6/7 implemented + oxc WebMCP AST)
-  let mut agentic_passed = 0usize;
-  let mut agentic_applicable = 0usize;
   if want_agentic {
     for a in audits::agentic::run_agentic_audits(&doc, &styles, input, &a11y_outcomes, &js) {
-      if !matches!(
-        a.score_display_mode.as_str(),
-        "notApplicable" | "informative" | "manual" | "error"
-      )
-        && let Some(s) = a.score {
-          agentic_applicable += 1;
-          if s >= 0.9 {
-            agentic_passed += 1;
-          }
-        }
       audit_map.insert(a.id.clone(), a);
     }
   }
@@ -285,6 +259,7 @@ fn run_audit_with_document(input: &AuditInput, mut doc: Document) -> FullAuditOu
   };
   let lhr = build_lhr(input, audit_map, timestamp, 0.0, run_warnings);
 
+  let (agentic_passed, agentic_applicable) = lhr.agentic_counts();
   let stats = AuditStats {
     html_bytes: input.html.len(),
     element_count: doc.element_count,

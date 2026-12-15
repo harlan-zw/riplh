@@ -3,8 +3,8 @@ use std::cell::Cell;
 use riplh::input::AuditInput;
 use riplh::run_audit;
 use riplh::site_cache::{
-  AssetAnalyzeInput, FinalizePageInput, PageSnapshotInput, analyze_asset, extract_page_snapshot,
-  extract_subresource_manifest, finalize_page_audit,
+  AssetAnalyzeInput, FinalizePageInput, PageSnapshotInput, analyze_asset, extract_page_snapshot_owned,
+  extract_subresource_manifest, finalize_page_audit_owned,
 };
 use wasm_bindgen::prelude::*;
 
@@ -70,7 +70,7 @@ pub fn extract_page_snapshot_json(input_json: String) -> Result<String, JsValue>
   let input: PageSnapshotInput = serde_json::from_str(&input_json)
     .map_err(|e| JsValue::from_str(&format!("Invalid PageSnapshotInput JSON: {e}")))?;
   drop(input_json);
-  let result = extract_page_snapshot(&input);
+  let result = extract_page_snapshot_owned(input);
   serde_json::to_string(&result)
     .map_err(|e| JsValue::from_str(&format!("Serialization error: {e}")))
 }
@@ -81,7 +81,7 @@ pub fn finalize_page_audit_json(input_json: String) -> Result<String, JsValue> {
   let input: FinalizePageInput = serde_json::from_str(&input_json)
     .map_err(|e| JsValue::from_str(&format!("Invalid FinalizePageInput JSON: {e}")))?;
   drop(input_json);
-  let result = finalize_page_audit(&input);
+  let result = finalize_page_audit_owned(input);
   serde_json::to_string(&result)
     .map_err(|e| JsValue::from_str(&format!("Serialization error: {e}")))
 }

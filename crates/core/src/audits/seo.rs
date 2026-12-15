@@ -106,12 +106,15 @@ fn audit_is_crawlable(doc: &Document, input: &AuditInput) -> AuditResult {
     }
   }
 
-  // 3) robots.txt check for page path
+  audit_robots_access(input)
+}
+
+pub(crate) fn audit_robots_access(input: &AuditInput) -> AuditResult {
   if let Some(robots) = &input.robots_txt
     && robots.status == Some(200)
       && let Some(body) = &robots.content
         && let Some(parsed) = ParsedUrl::parse(input.effective_url()) {
-          let mut target = parsed.path.clone();
+          let mut target = parsed.path;
           if let Some(q) = &parsed.query {
             target.push('?');
             target.push_str(q);
@@ -732,7 +735,7 @@ fn audit_crawlable_anchors(doc: &Document, input: &AuditInput) -> AuditResult {
 
 // ── 7. robots-txt ──
 
-fn audit_robots_txt(input: &AuditInput) -> AuditResult {
+pub(crate) fn audit_robots_txt(input: &AuditInput) -> AuditResult {
   let Some(robots) = &input.robots_txt else {
     return AuditResult::not_applicable(
       "robots-txt",

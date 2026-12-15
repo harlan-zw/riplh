@@ -642,7 +642,7 @@ fn audit_image_size_responsive(
   )
 }
 
-fn audit_valid_source_maps(js: &JsAnalysis) -> AuditResult {
+pub(crate) fn audit_valid_source_maps(js: &JsAnalysis) -> AuditResult {
   let mut failing = false;
   let mut items: Vec<Value> = Vec::new();
   for sm in &js.source_maps {

@@ -4,8 +4,8 @@ use std::time::Instant;
 use riplh::input::AuditInput;
 use riplh::run_audit;
 use riplh::site_cache::{
-  AssetAnalyzeInput, FinalizePageInput, PageSnapshotInput, analyze_asset, extract_page_snapshot,
-  finalize_page_audit,
+  AssetAnalyzeInput, FinalizePageInput, PageSnapshotInput, analyze_asset, extract_page_snapshot_owned,
+  finalize_page_audit_owned,
 };
 use serde::Deserialize;
 
@@ -28,11 +28,11 @@ fn main() {
     }
     Some("--extract-snapshot") => {
       let input: PageSnapshotInput = read_stdin_json();
-      write_stdout_json(&extract_page_snapshot(&input));
+      write_stdout_json(&extract_page_snapshot_owned(input));
     }
     Some("--finalize-snapshot") => {
       let input: FinalizePageInput = read_stdin_json();
-      write_stdout_json(&finalize_page_audit(&input));
+      write_stdout_json(&finalize_page_audit_owned(input));
     }
     _ => {
       let input: AuditInput = read_stdin_json();
@@ -64,8 +64,8 @@ fn run_batch() {
         serde_json::to_string(&output)
       }
       Ok(BatchRequest::AnalyzeAsset(input)) => serde_json::to_string(&analyze_asset(&input)),
-      Ok(BatchRequest::ExtractSnapshot(input)) => serde_json::to_string(&extract_page_snapshot(&input)),
-      Ok(BatchRequest::FinalizeSnapshot(input)) => serde_json::to_string(&finalize_page_audit(&input)),
+      Ok(BatchRequest::ExtractSnapshot(input)) => serde_json::to_string(&extract_page_snapshot_owned(input)),
+      Ok(BatchRequest::FinalizeSnapshot(input)) => serde_json::to_string(&finalize_page_audit_owned(input)),
       Err(e) => Ok(serde_json::json!({ "error": format!("Invalid batch JSON: {e}") }).to_string()),
     };
     match resp {
