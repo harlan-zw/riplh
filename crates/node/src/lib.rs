@@ -9,8 +9,8 @@ use riplh::css::{clear_stylesheet_cache as core_clear_stylesheet_cache, has_styl
 use riplh::input::AuditInput;
 use riplh::run_audit;
 use riplh::site_cache::{
-  AssetAnalyzeInput, FinalizePageInput, PageSnapshotInput, analyze_asset, extract_page_snapshot,
-  extract_subresource_manifest, finalize_page_audit,
+  AssetAnalyzeInput, FinalizePageInput, PageSnapshotInput, analyze_asset, extract_page_snapshot_owned,
+  extract_subresource_manifest, finalize_page_audit_owned,
 };
 
 fn catch_panic<F: FnOnce() -> Result<T> + std::panic::UnwindSafe, T>(f: F) -> Result<T> {
@@ -77,7 +77,7 @@ fn extract_page_snapshot_json_impl(input_json: String) -> Result<String> {
     let input: PageSnapshotInput = serde_json::from_str(&input_json)
       .map_err(|e| napi::Error::new(napi::Status::InvalidArg, format!("Invalid PageSnapshotInput JSON: {e}")))?;
     drop(input_json);
-    let result = extract_page_snapshot(&input);
+    let result = extract_page_snapshot_owned(input);
     serde_json::to_string(&result)
       .map_err(|e| napi::Error::new(napi::Status::GenericFailure, format!("Serialization error: {e}")))
   })
@@ -88,7 +88,7 @@ fn finalize_page_audit_json_impl(input_json: String) -> Result<String> {
     let input: FinalizePageInput = serde_json::from_str(&input_json)
       .map_err(|e| napi::Error::new(napi::Status::InvalidArg, format!("Invalid FinalizePageInput JSON: {e}")))?;
     drop(input_json);
-    let result = finalize_page_audit(&input);
+    let result = finalize_page_audit_owned(input);
     serde_json::to_string(&result)
       .map_err(|e| napi::Error::new(napi::Status::GenericFailure, format!("Serialization error: {e}")))
   })

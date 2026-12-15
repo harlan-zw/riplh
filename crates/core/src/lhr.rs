@@ -127,17 +127,34 @@ pub fn build_lhr<A: ScoreableAudit>(
   }
 }
 
+impl<A: ScoreableAudit> LighthouseResult<A> {
+  pub(crate) fn agentic_counts(&self) -> (usize, usize) {
+    let mut passed = 0;
+    let mut applicable = 0;
+    if let Some(category) = self.categories.get("agentic-browsing") {
+      for reference in &category.audit_refs {
+        // The category also references CLS. Only count the agentic checks in stats.
+        if reference.id == "cumulative-layout-shift" {
+          continue;
+        }
+        if let Some(audit) = self.audits.get(&reference.id)
+          && !matches!(audit.audit_score_display_mode(), "notApplicable" | "informative" | "manual" | "error")
+          && let Some(score) = audit.audit_score() {
+            applicable += 1;
+            passed += usize::from(score >= 0.9);
+          }
+      }
+    }
+    (passed, applicable)
+  }
+}
+
 fn build_categories(
   input: &AuditInput,
   audits: &BTreeMap<&str, (Option<f64>, &str)>,
 ) -> BTreeMap<String, CategoryResult> {
   let mut categories = BTreeMap::new();
-  let want_cat = |name: &str| -> bool {
-    match &input.options.only_categories {
-      None => true,
-      Some(list) => list.iter().any(|c| c.eq_ignore_ascii_case(name)),
-    }
-  };
+  let want_cat = |name| input.options.wants_category(name);
 
   if want_cat("seo") {
     let refs = to_refs(SEO_REFS);

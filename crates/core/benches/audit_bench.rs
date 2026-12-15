@@ -4,7 +4,7 @@ use std::time::Instant;
 use riplh::input::{AuditInput, AuditOptions, ScriptInput, StylesheetInput};
 use riplh::site_cache::{
   AssetAnalyzeInput, FinalizePageInput, PageSnapshotInput, StoredPageSnapshot, analyze_asset,
-  extract_page_snapshot, finalize_page_audit,
+  extract_page_snapshot_owned, finalize_page_audit_owned,
 };
 
 fn build_css(rule_count: usize) -> String {
@@ -272,7 +272,7 @@ fn main() {
     for (url, html) in &slice_pages {
       let mut headers = HashMap::new();
       headers.insert("content-type".to_string(), "text/html; charset=utf-8".to_string());
-      let snap = extract_page_snapshot(&PageSnapshotInput {
+      let snap = extract_page_snapshot_owned(PageSnapshotInput {
         url: url.clone(),
         html: html.clone(),
         final_url: Some(url.clone()),
@@ -291,7 +291,7 @@ fn main() {
       });
       let wire = serde_json::to_string(&snap).expect("serialize snapshot");
       let stored: StoredPageSnapshot = serde_json::from_str(&wire).expect("deserialize snapshot");
-      let out = finalize_page_audit(&FinalizePageInput {
+      let out = finalize_page_audit_owned(FinalizePageInput {
         snapshot: stored,
         cached_assets: vec![css_summary.clone(), js_summary.clone()],
         robots_txt: None,

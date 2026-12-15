@@ -12,11 +12,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::audits::{AuditEntry, AuditResult, make_table_details};
+use crate::audits::{AuditEntry, AuditResult, agentic, best_practices, perf, seo};
 use crate::audits::legacy_js::LegacyJsFinding;
-use crate::audits::perf::{crux_cls_audit, crux_fcp_audit, crux_inp_audit, crux_lcp_audit, log_normal_score};
+use crate::audits::perf::{crux_cls_audit, crux_fcp_audit, crux_inp_audit, crux_lcp_audit};
 use crate::axe::AxeResults;
 use crate::html::Document;
 use crate::html::url::{ParsedUrl, resolve_stylesheet_url};
@@ -26,7 +26,7 @@ use crate::js_ast::{ImperativeWebMcpTool, analyze_single_script, compute_css_tok
 use crate::lhr::{LighthouseResult, build_lhr};
 use crate::registry::{RegistryCoverage, coverage_summary};
 use crate::sourcemaps::SourceMapReport;
-use crate::third_party::lookup_entity;
+use crate::third_party::is_third_party;
 use crate::{AuditStats, EscalationSignals, run_audit_with_document};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -490,47 +490,52 @@ fn collect_subresource_manifest(doc: &Document, page_url: &str) -> SubresourceMa
 /// Phase 1 (`pro:crawl-slice`): run full in-memory HTML/DOM/CSS/Taffy pass while `ev.html` is in RAM,
 /// return a compact `PageSnapshot`, and let the caller immediately discard raw HTML (ADR-0120 C10).
 pub fn extract_page_snapshot(input: &PageSnapshotInput) -> PageSnapshot {
+  extract_page_snapshot_owned(input.clone())
+}
+
+/// Consume the request to reuse its HTML, stylesheets and cached assets.
+pub fn extract_page_snapshot_owned(input: PageSnapshotInput) -> PageSnapshot {
   let doc = Document::parse(&input.html);
   let page_url = input.final_url.as_deref().unwrap_or(&input.url);
   let manifest = collect_subresource_manifest(&doc, page_url);
 
   let audit_input = AuditInput {
-    url: input.url.clone(),
-    html: input.html.clone(),
-    final_url: input.final_url.clone(),
+    url: input.url,
+    html: input.html,
+    final_url: input.final_url,
     status_code: input.status_code,
-    headers: input.headers.clone(),
-    redirect_chain: input.redirect_chain.clone(),
+    headers: input.headers,
+    redirect_chain: input.redirect_chain,
     robots_txt: None,
     llms_txt: None,
     ard_catalog: None,
-    stylesheets: input.warm_stylesheets.clone(),
+    stylesheets: input.warm_stylesheets,
     scripts: Vec::new(),
     resources: Vec::new(),
-    cached_assets: input.cached_assets.clone(),
+    cached_assets: input.cached_assets,
     ttfb_ms: input.ttfb_ms,
     server_response_ms: input.server_response_ms,
     html_transfer_bytes: input.html_transfer_bytes,
-    fetch_time: input.fetch_time.clone(),
-    http_protocol: input.http_protocol.clone(),
-    crux: input.crux.clone(),
-    options: input.options.clone(),
+    fetch_time: input.fetch_time,
+    http_protocol: input.http_protocol,
+    crux: input.crux,
+    options: input.options,
   };
 
   let out = run_audit_with_document(&audit_input, doc);
 
   PageSnapshot {
-    url: input.url.clone(),
-    final_url: input.final_url.clone(),
-    status_code: input.status_code,
-    headers: input.headers.clone(),
-    redirect_chain: input.redirect_chain.clone(),
-    ttfb_ms: input.ttfb_ms,
-    server_response_ms: input.server_response_ms,
-    html_transfer_bytes: input.html_transfer_bytes,
-    fetch_time: input.fetch_time.clone(),
-    http_protocol: input.http_protocol.clone(),
-    options: input.options.clone(),
+    url: audit_input.url,
+    final_url: audit_input.final_url,
+    status_code: audit_input.status_code,
+    headers: audit_input.headers,
+    redirect_chain: audit_input.redirect_chain,
+    ttfb_ms: audit_input.ttfb_ms,
+    server_response_ms: audit_input.server_response_ms,
+    html_transfer_bytes: audit_input.html_transfer_bytes,
+    fetch_time: audit_input.fetch_time,
+    http_protocol: audit_input.http_protocol,
+    options: audit_input.options,
     stats: out.stats,
     needs_browser: out.needs_browser,
     run_warnings: out.lhr.run_warnings,
@@ -559,70 +564,51 @@ pub struct FinalizePageInput {
 /// Phase 2 (`pro:enrich-slice` / `analyze-slice`): zero-HTML, zero-network final merge combining
 /// `StoredPageSnapshot` + site-wide cached subresource summaries + site-level `robots.txt`/`llms.txt`/`ard`.
 pub fn finalize_page_audit(input: &FinalizePageInput) -> FinalizedAuditOutput {
-  let snap = &input.snapshot;
-  let mut audits: BTreeMap<String, AuditEntry> = snap
-    .audits
-    .iter()
-    .map(|(k, v)| (k.clone(), AuditEntry::Raw(v.clone())))
+  finalize_page_audit_owned(input.clone())
+}
+
+/// Consume the stored report so unchanged audit rows pass through without a deep copy.
+pub fn finalize_page_audit_owned(input: FinalizePageInput) -> FinalizedAuditOutput {
+  let snap = input.snapshot;
+  let mut audits: BTreeMap<String, AuditEntry> = snap.audits.into_iter()
+    .map(|(key, value)| (key, AuditEntry::Raw(value)))
     .collect();
 
-  // Build lightweight shell AuditInput (no HTML body) so site-level & resource-level helpers run cleanly
-  let resources: Vec<ResourceTimingInput> = input
-    .cached_assets
-    .iter()
-    .map(|a| ResourceTimingInput {
-      url: a.url.clone(),
-      resource_type: a.kind.clone(),
-      transfer_bytes: a.transfer_bytes,
-      decoded_bytes: a.decoded_bytes,
-      render_blocking: a.kind == "stylesheet",
-      is_preload: false,
-      is_modulepreload: false,
-      is_async_or_defer: a.kind == "script",
-      is_hero_candidate: false,
-      fetch_priority: None,
-      duration_ms: None,
-      status_code: a.status_code,
-      cache_control: a.cache_control.clone(),
-      expires: a.expires.clone(),
-      pragma: a.pragma.clone(),
-      content_type: a.content_type.clone(),
-      header_bytes_b64: None,
-      protocol: a.protocol.clone(),
-    })
-    .collect();
-
-  let shell_input = AuditInput {
-    url: snap.url.clone(),
+  let mut shell_input = AuditInput {
+    url: snap.url,
     html: String::new(),
-    final_url: snap.final_url.clone(),
+    final_url: snap.final_url,
     status_code: snap.status_code,
-    headers: snap.headers.clone(),
-    redirect_chain: snap.redirect_chain.clone(),
-    robots_txt: input.robots_txt.clone(),
-    llms_txt: input.llms_txt.clone(),
-    ard_catalog: input.ard_catalog.clone(),
+    headers: snap.headers,
+    redirect_chain: snap.redirect_chain,
+    robots_txt: input.robots_txt,
+    llms_txt: input.llms_txt,
+    ard_catalog: input.ard_catalog,
     stylesheets: Vec::new(),
     scripts: Vec::new(),
-    resources,
-    cached_assets: input.cached_assets.clone(),
+    resources: Vec::new(),
+    cached_assets: Vec::new(),
     ttfb_ms: snap.ttfb_ms,
     server_response_ms: snap.server_response_ms,
     html_transfer_bytes: snap.html_transfer_bytes,
-    fetch_time: snap.fetch_time.clone(),
-    http_protocol: snap.http_protocol.clone(),
-    crux: input.crux.clone(),
-    options: snap.options.clone(),
+    fetch_time: snap.fetch_time,
+    http_protocol: snap.http_protocol,
+    crux: input.crux,
+    options: snap.options,
   };
 
+  let want_perf = shell_input.options.wants_category("performance");
+  let want_bp = shell_input.options.wants_category("best-practices");
+  let want_agentic = shell_input.options.include_agentic && shell_input.options.wants_category("agentic-browsing");
+
   // Stored snapshots may contain an older result for this URL-only audit.
-  if let Some(result) = audits.get_mut("redirects-http") {
-    *result = AuditEntry::Typed(crate::audits::best_practices::audit_redirects_http(&shell_input));
+  if want_bp && let Some(result) = audits.get_mut("redirects-http") {
+    *result = AuditEntry::Typed(best_practices::audit_redirects_http(&shell_input));
   }
 
   // Optional real-user CrUX field metrics supplied at Phase 2 finalize
-  if let Some(c) = &input.crux {
-    let is_desktop = snap.options.form_factor.eq_ignore_ascii_case("desktop");
+  if want_perf && let Some(c) = &shell_input.crux {
+    let is_desktop = shell_input.options.form_factor.eq_ignore_ascii_case("desktop");
     if let Some(fcp) = c.fcp_ms {
       audits.insert("first-contentful-paint".to_string(), AuditEntry::Typed(crux_fcp_audit(fcp, is_desktop)));
     }
@@ -637,186 +623,125 @@ pub fn finalize_page_audit(input: &FinalizePageInput) -> FinalizedAuditOutput {
     }
   }
 
-  // 1) Site-level audits (`robots-txt`, `llms-txt`, `ard-schema`)
-  let empty_doc = crate::html::Document::parse("");
-  let empty_styles = crate::css::StyleEngine::empty(empty_doc.nodes.len());
-  if input.robots_txt.is_some() {
-    for a in crate::audits::seo::run_seo_audits(&empty_doc, &empty_styles, &shell_input) {
-      if a.id == "robots-txt" {
-        audits.insert(a.id.clone(), AuditEntry::Typed(a));
+  if shell_input.options.wants_category("seo") && shell_input.robots_txt.is_some() {
+    audits.insert("robots-txt".into(), AuditEntry::Typed(seo::audit_robots_txt(&shell_input)));
+    // A meta tag or HTTP header takes precedence over the site file.
+    if let Some(access) = audits.get_mut("is-crawlable")
+      && access.score() == Some(1.0) {
+        *access = AuditEntry::Typed(seo::audit_robots_access(&shell_input));
       }
+  }
+  if want_agentic {
+    if shell_input.llms_txt.is_some() {
+      audits.insert("llms-txt".into(), AuditEntry::Typed(agentic::audit_llms_txt(&shell_input)));
+    }
+    // Phase 1 has no catalog file. A scored result means the page advertised one.
+    let advertised = audits.get("ard-schema").is_some_and(|a| a.score().is_some());
+    if shell_input.ard_catalog.is_some() || (!advertised && shell_input.robots_txt.is_some()) {
+      let catalog = agentic::audit_ard_schema(&shell_input, advertised);
+      audits.insert(catalog.id.clone(), AuditEntry::Typed(catalog));
     }
   }
-  if input.llms_txt.is_some() || input.ard_catalog.is_some() {
-    let empty_js = crate::js_ast::JsAnalysis::default();
-    for a in crate::audits::agentic::run_agentic_audits(&empty_doc, &empty_styles, &shell_input, &[], &empty_js) {
-      if a.id == "llms-txt" || a.id == "ard-schema" {
-        audits.insert(a.id.clone(), AuditEntry::Typed(a));
-      }
-    }
+
+  if (want_perf || want_bp) && !input.cached_assets.is_empty() {
+    let html_bytes = snap.stats.get("htmlBytes").and_then(Value::as_u64).unwrap_or_default() as usize;
+    apply_cached_assets(&mut audits, &mut shell_input, input.cached_assets, html_bytes);
   }
 
-  // 2) Asset-backed audits from `cached_assets` (only overwrite when cached assets are provided)
-  if !input.cached_assets.is_empty() {
-    // `cache-insight`
-    audits.insert(
-      "cache-insight".to_string(),
-      AuditEntry::Typed(crate::audits::perf::audit_cache_insight_pub(&shell_input)),
-    );
-
-    // `total-byte-weight`
-    let html_bytes_stat = snap
-      .stats
-      .get("htmlBytes")
-      .and_then(|v| v.as_u64())
-      .unwrap_or(0) as usize;
-    let html_wire = snap.html_transfer_bytes.unwrap_or(html_bytes_stat);
-    let total_bytes: usize = html_wire + input.cached_assets.iter().map(|a| a.transfer_bytes).sum::<usize>();
-    let mut tbw_raw = log_normal_score(total_bytes as f64, 2667.0 * 1024.0, 4000.0 * 1024.0);
-    if tbw_raw > 0.9 {
-      tbw_raw += 0.05 * (tbw_raw - 0.9);
-    }
-    let tbw_raw = (tbw_raw * 100.0).floor() / 100.0;
-    audits.insert(
-      "total-byte-weight".to_string(),
-      AuditEntry::Typed(AuditResult {
-        id: "total-byte-weight".to_string(),
-        title: "Avoids enormous network payloads".to_string(),
-        description: "Large network payloads cost users real money and correlate with long load times.".to_string(),
-        score: Some(if tbw_raw >= 0.9 { 1.0 } else { 0.5 }),
-        score_display_mode: "metricSavings".to_string(),
-        numeric_value: Some(total_bytes as f64),
-        numeric_unit: Some("byte".to_string()),
-        display_value: Some(format!("Total SSR payload was {:.0} KiB", total_bytes as f64 / 1024.0)),
-        explanation: None,
-        details: None,
-      }),
-    );
-
-    // `unminified-javascript`, `legacy-javascript-insight`, `valid-source-maps`, `unminified-css`, `third-parties-insight`
-    let mut unmin_js_items = Vec::new();
-    let mut legacy_items = Vec::new();
-    let mut sm_failing = false;
-    let mut sm_items = Vec::new();
-    let mut unmin_css_items = Vec::new();
-    let mut tp_bytes: HashMap<&'static str, usize> = HashMap::new();
-    let page_url = shell_input.effective_url();
-
-    for a in &input.cached_assets {
-      if let Some(ent) = lookup_entity(&a.url) {
-        *tp_bytes.entry(ent.name).or_insert(0) += a.transfer_bytes;
-      }
-      if let Some(cs) = &a.script_summary {
-        if let Some((xfer, wasted, pct)) = cs.unminified {
-          unmin_js_items.push(json!({"url": a.url, "totalBytes": xfer, "wastedBytes": wasted, "wastedPercent": pct.round()}));
-        }
-        if let Some(leg) = &cs.legacy_js {
-          legacy_items.push(json!({"url": leg.url, "wastedBytes": leg.wasted_bytes, "signals": leg.signals.join(", ")}));
-        }
-        if let Some(sm) = &cs.source_map {
-          let is_fp = !crate::third_party::is_third_party(&a.url, page_url);
-          if is_fp && sm.decoded_bytes >= 512_000 && (!sm.has_source_map || sm.parse_error.is_some()) {
-            sm_failing = true;
-            sm_items.push(json!({"scriptUrl": sm.url, "error": sm.parse_error.clone().unwrap_or_else(|| "Large first-party JavaScript (>= 500 KiB) is missing a valid source map".to_string())}));
-          }
-        }
-      }
-      if let Some(css) = &a.css_summary
-        && let Some((xfer, wasted, pct)) = css.unminified {
-          unmin_css_items.push(json!({"url": a.url, "totalBytes": xfer, "wastedBytes": wasted, "wastedPercent": pct.round()}));
-        }
-    }
-
-    audits.insert(
-      "unminified-javascript".to_string(),
-      AuditEntry::Typed(AuditResult::binary(
-        "unminified-javascript",
-        "Minify JavaScript",
-        "Minify JavaScript",
-        "Minifying JavaScript files can reduce payload sizes and script parse time.",
-        unmin_js_items.is_empty(),
-        None,
-        if unmin_js_items.is_empty() {
-          None
-        } else {
-          Some(make_table_details(
-            json!([{"key": "url", "valueType": "url", "label": "URL"}, {"key": "wastedBytes", "valueType": "bytes", "label": "Est Savings"}]),
-            unmin_js_items,
-          ))
-        },
-      )),
-    );
-    audits.insert(
-      "unminified-css".to_string(),
-      AuditEntry::Typed(AuditResult::binary(
-        "unminified-css",
-        "Minify CSS",
-        "Minify CSS",
-        "Minifying CSS files can reduce network payload sizes.",
-        unmin_css_items.is_empty(),
-        None,
-        if unmin_css_items.is_empty() {
-          None
-        } else {
-          Some(make_table_details(
-            json!([{"key": "url", "valueType": "url", "label": "URL"}, {"key": "wastedBytes", "valueType": "bytes", "label": "Est Savings"}]),
-            unmin_css_items,
-          ))
-        },
-      )),
-    );
-    audits.insert(
-      "legacy-javascript-insight".to_string(),
-      AuditEntry::Typed(AuditResult::binary(
-        "legacy-javascript-insight",
-        "Legacy JavaScript",
-        "Avoid serving legacy JavaScript to modern browsers",
-        "Polyfills and transforms enable legacy browsers to use new JavaScript features, but add unnecessary bytes for modern browsers.",
-        legacy_items.is_empty(),
-        None,
-        if legacy_items.is_empty() {
-          None
-        } else {
-          Some(make_table_details(
-            json!([{"key": "url", "valueType": "url", "label": "URL"}, {"key": "wastedBytes", "valueType": "bytes", "label": "Wasted Bytes"}]),
-            legacy_items,
-          ))
-        },
-      )),
-    );
-    audits.insert(
-      "valid-source-maps".to_string(),
-      AuditEntry::Typed(AuditResult::binary(
-        "valid-source-maps",
-        "Valid source maps",
-        "Missing or invalid source maps for large first-party JavaScript",
-        "Large first-party JavaScript bundles (>= 500 KiB) should ship valid source maps.",
-        !sm_failing,
-        None,
-        if sm_items.is_empty() {
-          None
-        } else {
-          Some(make_table_details(
-            json!([{"key": "scriptUrl", "valueType": "url", "label": "Script URL"}, {"key": "error", "valueType": "text", "label": "Error"}]),
-            sm_items,
-          ))
-        },
-      )),
-    );
-  }
-
-  let timestamp = snap
+  let timestamp = shell_input
     .fetch_time
     .as_deref()
     .unwrap_or("2026-12-03T00:00:00.000Z");
-  let lhr = build_lhr(&shell_input, audits, timestamp, 0.0, snap.run_warnings.clone());
+  let lhr = build_lhr(&shell_input, audits, timestamp, 0.0, snap.run_warnings);
+
+  let mut stats = snap.stats;
+  if want_agentic && let Some(fields) = stats.as_object_mut() {
+    let (passed, applicable) = lhr.agentic_counts();
+    fields.insert("agenticPassed".into(), passed.into());
+    fields.insert("agenticApplicable".into(), applicable.into());
+  }
 
   FinalizedAuditOutput {
     lhr,
-    axe: snap.axe.clone(),
-    stats: snap.stats.clone(),
-    needs_browser: snap.needs_browser.clone(),
+    axe: snap.axe,
+    stats,
+    needs_browser: snap.needs_browser,
     coverage: coverage_summary(),
+  }
+}
+
+fn apply_cached_assets(
+  audits: &mut BTreeMap<String, AuditEntry>,
+  input: &mut AuditInput,
+  assets: Vec<CachedAssetSummary>,
+  html_bytes: usize,
+) {
+  let want_perf = input.options.wants_category("performance");
+  let want_bp = input.options.wants_category("best-practices");
+  let mut js = crate::js_ast::JsAnalysis::default();
+  let mut css = Vec::new();
+  let mut resources = Vec::with_capacity(if want_perf { assets.len() } else { 0 });
+  for a in assets {
+    if a.kind == "script" && let Some(cs) = a.script_summary {
+      if want_perf {
+        if let Some((xfer, wasted, pct)) = cs.unminified {
+          js.unminified_scripts.push((a.url.clone(), xfer, wasted, pct));
+        }
+        js.legacy_js.extend(cs.legacy_js);
+      }
+      if want_bp && let Some(mut sm) = cs.source_map {
+        sm.is_first_party = !is_third_party(&a.url, input.effective_url());
+        js.source_maps.push(sm);
+      }
+    }
+    if want_perf {
+      if let Some((xfer, wasted, pct)) = a.css_summary.and_then(|s| s.unminified) {
+        css.push((a.url.clone(), xfer, wasted, pct));
+      }
+      resources.push(ResourceTimingInput {
+        url: a.url,
+        transfer_bytes: a.transfer_bytes,
+        decoded_bytes: a.decoded_bytes,
+        render_blocking: a.kind == "stylesheet",
+        is_preload: false,
+        is_modulepreload: false,
+        is_async_or_defer: a.kind == "script",
+        resource_type: a.kind,
+        is_hero_candidate: false,
+        fetch_priority: None,
+        duration_ms: None,
+        status_code: a.status_code,
+        cache_control: a.cache_control,
+        expires: a.expires,
+        pragma: a.pragma,
+        content_type: a.content_type,
+        header_bytes_b64: None,
+        protocol: a.protocol,
+      });
+    }
+  }
+
+  if want_bp {
+    let audit = best_practices::audit_valid_source_maps(&js);
+    audits.insert(audit.id.clone(), AuditEntry::Typed(audit));
+  }
+  if want_perf {
+    input.resources = resources;
+    let wire = input.html_wire_bytes(html_bytes);
+    let total = wire + input.resources.iter().map(|r| r.transfer_bytes).sum::<usize>();
+    let (minify_css, minify_js) = perf::audit_minification(&css, &js);
+    for audit in [
+      perf::audit_cache_insight_pub(input),
+      perf::audit_total_byte_weight(total),
+      perf::audit_resource_summary(input, wire),
+      perf::audit_third_parties(input),
+      perf::audit_modern_http(input),
+      perf::audit_legacy_javascript(&js),
+      minify_css,
+      minify_js,
+    ] {
+      audits.insert(audit.id.clone(), AuditEntry::Typed(audit));
+    }
   }
 }
 
@@ -851,7 +776,123 @@ fn extract_quoted_url(s: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-  use super::extract_subresource_manifest;
+  use super::{extract_page_snapshot, extract_subresource_manifest, finalize_page_audit};
+  use serde_json::{Value, json};
+
+  fn snapshot(page: Value) -> Value {
+    serde_json::to_value(extract_page_snapshot(&serde_json::from_value(page).unwrap())).unwrap()
+  }
+
+  fn finalize(input: Value) -> Value {
+    serde_json::to_value(finalize_page_audit(&serde_json::from_value(input).unwrap())).unwrap()
+  }
+
+  #[test]
+  fn late_robots_rules_use_the_final_url_and_preserve_page_directives() {
+    let robots = json!({"status":200,"content":"User-agent: *\nDisallow: /private?draft=1$"});
+    for (html, path, score) in [
+      ("", "/private?draft=1", 0.0),
+      ("", "/private?draft=2", 1.0),
+      ("<meta name=robots content=noindex>", "/public", 0.0),
+      ("<meta name=robots content=noindex>", "/private?draft=1", 0.0),
+    ] {
+      let page = json!({
+        "url":"https://example.com/start", "finalUrl":format!("https://example.com{path}"),
+        "html":html, "robotsTxt":robots,
+      });
+      let out = finalize(json!({"snapshot":snapshot(page.clone()), "robotsTxt":robots}));
+      let direct = crate::run_audit(&serde_json::from_value(page).unwrap());
+      assert_eq!(out["lhr"]["audits"]["is-crawlable"]["score"], score);
+      assert_eq!(out["lhr"]["audits"]["is-crawlable"], json!(direct.lhr.audits["is-crawlable"]));
+      assert_eq!(out["lhr"]["categories"]["seo"]["score"], json!(direct.lhr.categories["seo"].score));
+    }
+  }
+
+  #[test]
+  fn site_files_only_replace_their_own_results() {
+    let page = json!({"url":"https://example.com", "html":"<link rel=ai-catalog href='/catalog.json'>"});
+    let llms = json!({"status":200, "content":"# Home\n\n- [Docs](https://example.com/docs)"});
+    let snap = snapshot(page.clone());
+    let out = finalize(json!({"snapshot":snap, "llmsTxt":llms}));
+    assert_eq!(out["lhr"]["audits"]["ard-schema"], snap["audits"]["ard-schema"]);
+    let mut updated = snap;
+    updated["audits"]["llms-txt"] = out["lhr"]["audits"]["llms-txt"].clone();
+    let missing = finalize(json!({"snapshot":updated, "ardCatalog":{"status":404}}));
+    assert_eq!(missing["lhr"]["audits"]["llms-txt"], updated["audits"]["llms-txt"]);
+    assert_eq!(missing["lhr"]["audits"]["ard-schema"]["score"], 0.0);
+  }
+
+  #[test]
+  fn late_discovery_updates_the_catalog_score_and_agentic_counts() {
+    let robots = json!({"status":200, "content":"AgentMap: https://example.com/catalog.json"});
+    let llms = json!({"status":200, "content":"# Home\n\n- [Docs](https://example.com/docs)"});
+    let page = json!({"url":"https://example.com/", "html":"", "robotsTxt":robots, "llmsTxt":llms});
+    let out = finalize(json!({"snapshot":snapshot(page.clone()), "robotsTxt":robots, "llmsTxt":llms}));
+    let direct = crate::run_audit(&serde_json::from_value(page).unwrap());
+    assert_eq!(out["lhr"]["audits"]["ard-schema"]["score"], 0.0);
+    assert_eq!(out["stats"]["agenticPassed"], direct.stats.agentic_passed);
+    assert_eq!(out["stats"]["agenticApplicable"], direct.stats.agentic_applicable);
+  }
+
+  #[test]
+  fn cached_resources_match_direct_transfer_and_third_party_reports() {
+    let page = json!({
+      "url":"https://example.com/", "html":"x".repeat(1000), "headers":{"Content-Encoding":"gzip"},
+      "resources":[
+        {"url":"https://example.com/logo.svg", "resourceType":"image", "transferBytes":123},
+        {"url":"https://static.example.org/b.js", "resourceType":"script", "transferBytes":2200}
+      ],
+    });
+    let out = finalize(json!({"snapshot":snapshot(page.clone()), "cachedAssets":[
+      {"url":"https://example.com/logo.svg", "kind":"image", "transferBytes":123},
+      {"url":"https://static.example.org/b.js", "kind":"script", "transferBytes":2200}
+    ]}));
+    let direct = crate::run_audit(&serde_json::from_value(page).unwrap());
+    let audits = &out["lhr"]["audits"];
+    assert_eq!(audits["total-byte-weight"]["numericValue"], 2543.0);
+    assert_eq!(audits["resource-summary"]["details"]["items"][0]["requestCount"], 3);
+    for key in ["third-parties-insight", "total-byte-weight", "resource-summary"] {
+      assert_eq!(audits[key], json!(direct.lhr.audits[key]), "{key}");
+    }
+  }
+
+  #[test]
+  fn late_script_findings_match_direct_audits() {
+    let url = "https://example.com/site.js";
+    let asset = json!({
+      "url":url, "kind":"script", "transferBytes":40000, "protocol":"http/1.1",
+      "scriptSummary":{
+        "unminified":[40000,10000,25.0],
+        "legacyJs":{"url":url,"wastedBytes":25000,"signals":["polyfill"]},
+        "sourceMap":{"url":url,"decodedBytes":80000,"transferBytes":40000,
+          "isFirstParty":true,"hasSourceMap":true,"missingSourcesContent":1,"fileBytes":{}}
+      }
+    });
+    let page = json!({"url":"https://example.com/", "html":""});
+    let out = finalize(json!({"snapshot":snapshot(page.clone()), "cachedAssets":[asset]}));
+    let mut direct: crate::input::AuditInput = serde_json::from_value(page).unwrap();
+    direct.cached_assets.push(serde_json::from_value(asset).unwrap());
+    direct.resources.push(serde_json::from_value(json!({
+      "url":url, "resourceType":"script", "transferBytes":40000, "protocol":"http/1.1"
+    })).unwrap());
+    let expected = crate::run_audit(&direct);
+    for key in ["unminified-javascript", "legacy-javascript-insight", "valid-source-maps", "modern-http-insight"] {
+      assert_eq!(out["lhr"]["audits"][key], json!(expected.lhr.audits[key]), "{key}");
+    }
+  }
+
+  #[test]
+  fn late_files_respect_disabled_categories() {
+    let snap = snapshot(json!({"url":"https://example.com/", "html":"",
+      "options":{"onlyCategories":["accessibility"]}}));
+    let out = finalize(json!({"snapshot":snap, "robotsTxt":{"status":200,"content":"User-agent: *\nDisallow: /"},
+      "llmsTxt":{"status":500}, "ardCatalog":{"status":200,"content":"{}"},
+      "cachedAssets":[{"url":"https://example.com/a.png","kind":"image","transferBytes":1024}]
+    }));
+    for key in ["robots-txt", "is-crawlable", "llms-txt", "ard-schema", "resource-summary", "total-byte-weight", "valid-source-maps"] {
+      assert_eq!(out["lhr"]["audits"][key], snap["audits"][key], "{key}");
+    }
+  }
 
   #[test]
   fn separates_external_startup_handlers_from_lazy_and_inert_markup() {

@@ -196,6 +196,12 @@ pub struct AuditOptions {
   pub only_categories: Option<Vec<String>>,
 }
 
+impl AuditOptions {
+  pub(crate) fn wants_category(&self, name: &str) -> bool {
+    self.only_categories.as_ref().is_none_or(|list| list.iter().any(|c| c.eq_ignore_ascii_case(name)))
+  }
+}
+
 impl Default for AuditOptions {
   fn default() -> Self {
     Self {
@@ -261,5 +267,19 @@ impl AuditInput {
 
   pub fn effective_url(&self) -> &str {
     self.final_url.as_deref().unwrap_or(&self.url)
+  }
+
+  /// A stored snapshot keeps the decoded size after dropping the HTML.
+  pub(crate) fn html_wire_bytes(&self, decoded_bytes: usize) -> usize {
+    self.html_transfer_bytes.unwrap_or_else(|| {
+      let encoding = self.header("content-encoding").unwrap_or("").to_ascii_lowercase();
+      if encoding.contains("br") {
+        (decoded_bytes as f64 * 0.15).round() as usize
+      } else if encoding.contains("gzip") {
+        (decoded_bytes as f64 * 0.22).round() as usize
+      } else {
+        decoded_bytes
+      }
+    })
   }
 }
