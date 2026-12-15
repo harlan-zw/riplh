@@ -311,6 +311,25 @@ export interface BrowserProvenance {
   cpuThrottleRate?: number
 }
 
+export type AuditCheck = [
+  score: number | null,
+  scoreDisplayMode: string,
+  numericValue: number | null,
+  numericUnit: string | null,
+]
+
+/** Static measurements without Lighthouse or axe report metadata. */
+export interface AuditChecksOutput {
+  schema: 1
+  /** riplh version that produced these measurements. */
+  engine: string
+  categories: Partial<Record<string, number | null>>
+  /** Only executed audits are present. A null score is distinct from a missing check. */
+  checks: Partial<Record<string, AuditCheck>>
+  needsBrowser: EscalationSignals
+  warnings: string[]
+}
+
 export interface FullAuditOutput {
   lhr: LighthouseResult
   axe: AxeResults

@@ -28,6 +28,12 @@ let report = run_audit(&input);
 assert!(report.lhr.categories.get("seo").and_then(|c| c.score).unwrap_or(0.0) > 0.0);
 ```
 
+### Compact audit results
+
+Use `riplh::run_audit_checks(&input)` to collect category scores, warnings, browser signals and executed checks.
+Each check contains the score, display mode, numeric value and unit.
+An absent check did not run. A present check can have no score.
+
 ### Two-phase site-wide crawl API
 
 For crawlers that discard HTML after extraction and reuse analyzed subresources across pages, use the helpers in `riplh::site_cache`:

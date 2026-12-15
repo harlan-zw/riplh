@@ -7,6 +7,8 @@ import {
   registerStylesheetAsync as _registerStylesheetAsync,
   analyzeAssetJson,
   analyzeAssetJsonAsync,
+  auditChecksJson,
+  auditChecksJsonAsync,
   auditJson,
   auditJsonAsync,
   auditWithHtmlAsync,
@@ -24,6 +26,8 @@ export { readCachePolicy } from './cache-policy.js'
 export type * from './types.js'
 
 const api = createEngineApi({
+  auditChecksJson,
+  auditChecksJsonAsync,
   auditJson,
   auditHtml: _auditHtml,
   analyzeAssetJson,
@@ -46,6 +50,8 @@ const api = createEngineApi({
 export const {
   audit,
   auditAsync,
+  auditChecks,
+  auditChecksAsync,
   auditHtml,
   auditHtmlAsync,
   auditUrl,

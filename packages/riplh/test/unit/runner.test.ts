@@ -6,6 +6,7 @@ import { createEngineApi, createMemoryCache } from '../../src/runner.js'
 function captureAudits(stylesheetUrls: string[]) {
   const inputs: AuditInput[] = []
   const api = createEngineApi({
+    auditChecksJson: () => { throw new Error('Expected full audit') },
     auditJson(json) {
       inputs.push(JSON.parse(json) as AuditInput)
       return JSON.stringify({ lhr: { timing: {} } })
@@ -261,6 +262,7 @@ describe('origin verdict pool cap and browser budget recovery', () => {
   it('decrements origin browser budget when a Layer 2 run fails before producing a verdict', async () => {
     const origin = 'https://budget-recover.test'
     const api = createEngineApi({
+      auditChecksJson: () => { throw new Error('Expected full audit') },
       auditJson: () => JSON.stringify({
         lhr: { timing: {}, audits: {}, categories: {}, finalUrl: `${origin}/p2` },
         stats: { elementCount: 100 },

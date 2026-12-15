@@ -98,13 +98,7 @@ pub fn build_lhr<A: ScoreableAudit>(
   elapsed_ms: f64,
   run_warnings: Vec<String>,
 ) -> LighthouseResult<A> {
-  // Extract (score, mode) into a tiny non-generic map so the 11 KB LHR metadata/category builder
-  // is NEVER monomorphized twice for `AuditResult` vs `AuditEntry` in WASM!
-  let scores: BTreeMap<&str, (Option<f64>, &str)> = audits
-    .iter()
-    .map(|(k, v)| (k.as_str(), (v.audit_score(), v.audit_score_display_mode())))
-    .collect();
-  let categories = build_categories(input, &scores);
+  let categories = categories_for_audits(input, &audits);
   let (final_url, gather_mode, environment, config_settings, category_groups, timing, i18n) =
     build_lhr_meta(input, elapsed_ms);
   LighthouseResult {
@@ -147,6 +141,18 @@ impl<A: ScoreableAudit> LighthouseResult<A> {
     }
     (passed, applicable)
   }
+}
+
+pub(crate) fn categories_for_audits<A: ScoreableAudit>(
+  input: &AuditInput,
+  audits: &BTreeMap<String, A>,
+) -> BTreeMap<String, CategoryResult> {
+  // Keep the category builder non-generic so WASM shares it across report formats.
+  let scores = audits
+    .iter()
+    .map(|(k, v)| (k.as_str(), (v.audit_score(), v.audit_score_display_mode())))
+    .collect();
+  build_categories(input, &scores)
 }
 
 fn build_categories(

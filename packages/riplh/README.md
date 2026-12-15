@@ -34,6 +34,28 @@ const page1 = await auditor.auditUrl('https://example.com/')
 const page2 = await auditor.auditUrl('https://example.com/about')
 ```
 
+## Compact audit results
+
+Use `auditChecks` or `auditChecksAsync` when you only need measurements. Both accept the same input as `audit`.
+
+```ts
+import { auditChecksAsync } from 'riplh'
+
+const result = await auditChecksAsync({
+  url: 'https://example.com/',
+  html: '<title>Pricing</title>',
+  options: { onlyCategories: ['seo'] },
+})
+const title = result.checks['document-title']
+if (title)
+  console.log(title[0]) // 1
+```
+
+Each check contains `[score, scoreDisplayMode, numericValue, numericUnit]`. Missing values use `null`.
+An absent check did not run. An executed check can have a null score, for example when it does not apply.
+Use `audit` for node details, explanations and axe reports.
+Node runs the async variant on its worker pool. WASM runs synchronously and returns a promise.
+
 ## Two-layer browser auditing
 
 Layer 2 is opt-in and treeshakable. Combine `riplh/browser` (`env.BROWSER` in Workers or `{ wsUrl }`) with `riplh/browser/node` (`launchBrowser()` locally), and choose a `layer` (`static`, `auto`, `escalate`, or `browser`):
