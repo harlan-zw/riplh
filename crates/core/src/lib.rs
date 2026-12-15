@@ -125,6 +125,15 @@ struct Evaluated {
   run_warnings: Vec<String>,
 }
 
+// CSS, layout, image selection and the Lighthouse report use the same device.
+fn simulated_viewport(is_desktop: bool) -> (u16, u16, f64) {
+  if is_desktop {
+    (1350, 940, 1.0)
+  } else {
+    (412, 823, 1.75)
+  }
+}
+
 fn evaluate(input: &AuditInput, mut doc: Document) -> Evaluated {
   let js = analyze_scripts(&doc, input);
   if !js.prepaint.mutations.is_empty() {
@@ -136,7 +145,7 @@ fn evaluate(input: &AuditInput, mut doc: Document) -> Evaluated {
   }
 
   let is_desktop = input.options.form_factor.eq_ignore_ascii_case("desktop");
-  let (vw, vh) = if is_desktop { (1350.0f32, 940.0f32) } else { (412.0f32, 823.0f32) };
+  let (vw, vh, dpr) = simulated_viewport(is_desktop);
 
   let want_cat = |name| input.options.wants_category(name);
   let want_seo = want_cat("seo");
@@ -181,7 +190,6 @@ fn evaluate(input: &AuditInput, mut doc: Document) -> Evaluated {
   );
 
   // Sniff 24-byte image headers from any provided `headerBytesB64` resources
-  let dpr = if is_desktop { 1.0 } else { 1.75 };
   let img_metas = collect_sniffed_images(&doc, input, vw as f64, js.head_adds_dark, dpr);
 
   // Run Taffy 2D layout + 2-pass Image-Shift CLS
@@ -189,8 +197,8 @@ fn evaluate(input: &AuditInput, mut doc: Document) -> Evaluated {
     &doc,
     &styles,
     &img_metas,
-    vw,
-    vh,
+    vw.into(),
+    vh.into(),
     input.options.include_layout && css_needed,
   );
 
@@ -890,6 +898,50 @@ mod tests {
         only_categories: None,
       },
     }
+  }
+
+  #[test]
+  fn reports_the_effective_device_and_requested_categories() {
+    for (factor, width, height, dpr) in [("mobile", 412, 823, 1.75), ("desktop", 1350, 940, 1.0)] {
+      let mut input = minimal_input("<title>Title</title>");
+      input.options.form_factor = factor.to_string();
+      input.options.only_categories = Some(vec!["seo".to_string()]);
+      let report = run_audit(&input).lhr;
+      let settings = &report.config_settings;
+      assert_eq!(settings["onlyCategories"], serde_json::json!(["seo"]));
+      assert_eq!(settings["formFactor"], factor);
+      let screen = &settings["screenEmulation"];
+      assert_eq!(screen["width"], width);
+      assert_eq!(screen["height"], height);
+      assert_eq!(screen["deviceScaleFactor"], dpr);
+      assert_eq!(screen["mobile"], factor == "mobile");
+      assert_eq!(
+        report.user_agent,
+        format!("riplh/{}", env!("CARGO_PKG_VERSION"))
+      );
+      assert_eq!(report.environment["hostUserAgent"], report.user_agent);
+    }
+  }
+
+  #[test]
+  fn snapshot_reports_no_network_or_cpu_slowdown() {
+    let mut input = minimal_input("<title>Title</title>");
+    input.options.gather_mode = "snapshot".to_string();
+    let report = run_audit(&input).lhr;
+    assert_eq!(report.gather_mode, "snapshot");
+    let settings = &report.config_settings;
+    assert_eq!(settings["throttlingMethod"], "provided");
+    assert_eq!(
+      settings["throttling"],
+      serde_json::json!({
+        "rttMs": 0,
+        "throughputKbps": 0,
+        "cpuSlowdownMultiplier": 1,
+        "requestLatencyMs": 0,
+        "downloadThroughputKbps": 0,
+        "uploadThroughputKbps": 0,
+      })
+    );
   }
 
   #[test]

@@ -3,6 +3,7 @@ import type { PipelineBindings } from './pipeline.js'
 import type {
   AuditLayer,
   AuditOptions,
+  Auditor,
   AuditorOptions,
   AuditUrlOptions,
   BundleBrowserVerdict,
@@ -216,7 +217,7 @@ export function createEngineApi(bindings: AuditBindings & PipelineBindings) {
   const { audit, auditAsync } = createAudits(bindings)
   const { analyzeAsset, analyzeAssetAsync, extractSubresourceManifest, extractSubresourceManifestAsync, registerStylesheetAsync } = createPipeline(bindings)
 
-  function createAuditor(config: AuditorOptions = {}) {
+  function createAuditor(config: AuditorOptions = {}): Auditor {
     const fetcher = config.fetch ?? globalThis.fetch
     const cache = config.cache ?? createMemoryCache()
     const timeoutMs = config.timeoutMs ?? 10_000

@@ -47,7 +47,7 @@ pub fn empty_axe_results(url: &str, timestamp: &str) -> AxeResults {
   AxeResults {
     test_engine: AxeTestEngine {
       name: "lighthouse-ssr-axe".to_string(),
-      version: "0.1.0".to_string(),
+      version: env!("CARGO_PKG_VERSION").to_string(),
     },
     url: url.to_string(),
     timestamp: timestamp.to_string(),
@@ -147,7 +147,7 @@ pub fn build_axe_results(
   AxeResults {
     test_engine: AxeTestEngine {
       name: "lighthouse-ssr-axe".to_string(),
-      version: "0.1.0".to_string(),
+      version: env!("CARGO_PKG_VERSION").to_string(),
     },
     url: url.to_string(),
     timestamp: timestamp.to_string(),

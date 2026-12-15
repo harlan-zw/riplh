@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 import { availableParallelism } from 'node:os'
 import process from 'node:process'
+import { parseArgs } from 'node:util'
 
 process.env.UV_THREADPOOL_SIZE ??= String(Math.min(24, Math.max(4, availableParallelism())))
 
 const USAGE = `Usage:
   riplh <url> [--desktop] [--browser] [--layer <static|auto|escalate|browser>] [--json]
-  cat page.html | riplh --origin <url> [--json]
+  cat page.html | riplh --origin <url> [--desktop] [--json]
   riplh scan --help
 `
 
@@ -18,21 +19,12 @@ if (!scan && (args.includes('-h') || args.includes('--help'))) {
   process.exit(0)
 }
 
-const jsonOut = args.includes('--json')
-const desktop = args.includes('--desktop')
-const useBrowserFlag = args.includes('--browser')
-const originIdx = args.indexOf('--origin')
-const origin = originIdx !== -1 ? args[originIdx + 1] : undefined
-const layerIdx = args.indexOf('--layer')
-const layerArg = layerIdx !== -1 ? args[layerIdx + 1] : undefined
-if (layerArg && !VALID_LAYERS.has(layerArg)) {
-  process.stderr.write(`Invalid --layer "${layerArg}". Expected static, auto, escalate, or browser.\n`)
-  process.exit(2)
+function usageError(message) {
+  process.stderr.write(`riplh: ${message}\n${USAGE}`)
+  process.exitCode = 2
 }
-const layer = layerArg || (useBrowserFlag ? 'auto' : 'static')
-const targetUrl = args.find(a => !a.startsWith('-') && a !== origin && a !== layerArg)
 
-function printSummary(res) {
+function printSummary(res, jsonOut) {
   if (jsonOut) {
     process.stdout.write(`${JSON.stringify(res, null, 2)}\n`)
     return
@@ -52,6 +44,32 @@ async function main() {
     process.exitCode = await runScan(args.slice(1))
     return
   }
+  let parsed
+  try {
+    parsed = parseArgs({
+      args,
+      allowPositionals: true,
+      options: {
+        browser: { type: 'boolean' },
+        desktop: { type: 'boolean' },
+        json: { type: 'boolean' },
+        layer: { type: 'string' },
+        origin: { type: 'string' },
+      },
+    })
+  }
+  catch (error) {
+    return usageError(error.message)
+  }
+  const { browser: useBrowser, desktop, json, origin } = parsed.values
+  const layer = parsed.values.layer ?? (useBrowser ? 'auto' : 'static')
+  const [targetUrl] = parsed.positionals
+  if (!VALID_LAYERS.has(layer))
+    return usageError('Expected --layer to be static, auto, escalate or browser.')
+  if (parsed.positionals.length > 1)
+    return usageError('Pass one URL or use riplh scan for multiple URLs.')
+  if (!targetUrl && (useBrowser || layer !== 'static'))
+    return usageError('Pass a URL to use --browser or a non-static --layer.')
   if (targetUrl) {
     const { createAuditor } = await import('riplh/runner')
     let browser
@@ -69,20 +87,20 @@ async function main() {
     })
     try {
       const res = await auditor.auditUrl(targetUrl)
-      printSummary(res)
+      printSummary(res, json)
     }
     finally {
       await auditor.close()
     }
   }
   else if (!process.stdin.isTTY) {
-    const [{ readFileSync }, { auditHtml }] = await Promise.all([
-      import('node:fs'),
-      import('riplh'),
-    ])
-    const html = readFileSync(0, 'utf8')
-    const res = auditHtml(origin || 'https://example.com/', html)
-    printSummary(res)
+    const { audit, auditHtml } = await import('riplh')
+    let html = ''
+    for await (const chunk of process.stdin.setEncoding('utf8'))
+      html += chunk
+    const url = origin || 'https://example.com/'
+    const res = desktop ? audit({ url, html, options: { formFactor: 'desktop' } }) : auditHtml(url, html)
+    printSummary(res, json)
   }
   else {
     process.stderr.write(USAGE)
@@ -90,4 +108,7 @@ async function main() {
   }
 }
 
-main()
+main().catch((error) => {
+  process.stderr.write(`riplh: ${error instanceof Error ? error.message : String(error)}\n`)
+  process.exitCode = 1
+})

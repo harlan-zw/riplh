@@ -105,7 +105,6 @@ const finalReport = finalizePageAudit({
 ```
 
 Call `extractSubresourceManifest({ url, html, finalUrl })` when you only need subresource URLs before auditing.
-Use `riplh/wasm/runner` and `riplh/wasm/pipeline` to share that instance.
 
 ### Headless CLI
 
@@ -130,7 +129,7 @@ cat pages.txt | riplh scan --urls - --same-origin-assets > scan.jsonl
 - **`auditUrl` throws on non-HTML responses** (`Skipping non-HTML response (...)`). Guard with `isHtmlContentType(header)` or catch per URL.
 - **Pass `warmStylesheets` during `extractPageSnapshot`.** `finalizePageAudit` merges cached script, image, and header summaries only; CSS cascade rules require raw HTML and stylesheet text together.
 - **Default `auditUrl` subresource caps:** `maxStylesheets: 8`, `maxScripts: 12`, `maxImages: 12`, `timeoutMs: 10000`. Override them in `createAuditor(...)` for asset-heavy pages.
-- **Initialize `riplh/wasm` outside `workerd` and `edge-light`.** Cloudflare Workers import `riplh` directly with no init step. In browsers or standalone WASM runtimes, import from `riplh/wasm` and call `await default()` (or `initSync()`) before auditing.
+- **Initialize `riplh/wasm` outside `workerd` and `edge-light`.** Cloudflare Workers import `riplh` directly with no init step. For standalone WASM, use `import init from 'riplh/wasm'`. Call `await init()` or `initSync({ module: bytes })` before auditing.
 
 ## Compatibility and runtimes
 

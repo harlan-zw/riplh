@@ -1,4 +1,5 @@
 import type { RequestListener } from 'node:http'
+import { Buffer } from 'node:buffer'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -29,14 +30,15 @@ async function serve(handler: RequestListener) {
   return `http://127.0.0.1:${address.port}`
 }
 
-function spawnCli(args: string[], input = '') {
+function spawnCli(args: string[], input: string | null = '') {
   const child = spawn(process.execPath, [bin, ...args], { stdio: 'pipe' })
   const closed = once(child, 'close')
   onTestFinished(() => {
     if (child.exitCode === null)
       child.kill()
   })
-  child.stdin.end(input)
+  if (input !== null)
+    child.stdin.end(input)
   return { child, closed }
 }
 
@@ -206,6 +208,35 @@ describe('built site scan CLI', () => {
     const invalid = await output(spawnCli(['scan', '--urls', '-', '--sitemap', `${origin}/index.xml`]))
     expect(invalid).toMatchObject({ exitCode: 2, stdout: '', stderr: expect.stringContaining('Specify either') })
   }, 10_000)
+
+  it('reports the selected device when reading HTML from stdin', async () => {
+    const result = await output(spawnCli(['--origin=https://example.test/', '--desktop', '--json'], html))
+    expect(result.exitCode).toBe(0)
+    expect(JSON.parse(result.stdout).lhr).toMatchObject({
+      finalUrl: 'https://example.test/',
+      configSettings: { formFactor: 'desktop' },
+    })
+  })
+
+  it.each(['--layer', '--origin', '--deskop', '--browser'])('rejects invalid stdin option %s before auditing', async (flag) => {
+    const result = await output(spawnCli([flag], html))
+    expect(result).toMatchObject({ exitCode: 2, stdout: '', stderr: expect.stringContaining(flag) })
+  })
+
+  it('waits for the rest of a slow HTML pipe and preserves split UTF-8 characters', async () => {
+    const cli = spawnCli(['--origin', 'https://example.test/', '--json'], null)
+    const pending = output(cli)
+    const input = Buffer.from('<!doctype html><img src="猫.png">')
+    const split = input.indexOf('猫') + 1
+    cli.child.stdin.write(input.subarray(0, split))
+    await delay(100)
+    cli.child.stdin.end(input.subarray(split))
+
+    const result = await pending
+    expect(result).toMatchObject({ exitCode: 0, stderr: '' })
+    const { lhr } = JSON.parse(result.stdout)
+    expect(lhr.audits['image-alt'].details.items[0].node.snippet).toBe('<img src="猫.png">')
+  })
 
   it.each(['urls', 'sitemap'])('starts the next %s page before a slow sibling finishes and preserves output order', async (mode) => {
     const third = Promise.withResolvers<void>()

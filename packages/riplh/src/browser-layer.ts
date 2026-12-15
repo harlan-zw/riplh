@@ -1118,21 +1118,27 @@ export function recomputeCategoryScores(lhr: LighthouseResult): void {
   for (const cat of Object.values(lhr.categories)) {
     if (!cat?.auditRefs)
       continue
-    let num = 0
-    let den = 0
-    for (const ref of cat.auditRefs) {
-      if (!ref.weight)
-        continue
-      const a = lhr.audits[ref.id]
-      if (!a || a.score === null || a.score === undefined)
-        continue
-      if (a.scoreDisplayMode === 'notApplicable' || a.scoreDisplayMode === 'manual' || a.scoreDisplayMode === 'informative')
-        continue
-      num += a.score * ref.weight
-      den += ref.weight
+    // Match the Rust category rules after replacing static results with browser data.
+    if (cat.id === 'performance' && lhr.gatherMode === 'snapshot') {
+      cat.score = null
+      continue
     }
-    if (den > 0)
-      cat.score = Math.round((num / den) * 100) / 100
+    const fraction = cat.categoryScoreDisplayMode === 'fraction'
+    let score = 0
+    let weight = 0
+    for (const ref of cat.auditRefs) {
+      if (!fraction && ref.weight <= 0)
+        continue
+      const audit = lhr.audits[ref.id]
+      if (audit?.score == null)
+        continue
+      const mode = audit.scoreDisplayMode
+      if (mode === 'notApplicable' || mode === 'manual' || mode === 'informative' || mode === 'error')
+        continue
+      score += fraction ? Number(audit.score >= 0.9) : audit.score * ref.weight
+      weight += fraction ? 1 : ref.weight
+    }
+    cat.score = weight ? Math.round((score / weight) * 100) / 100 : null
   }
 }
 
@@ -1613,9 +1619,9 @@ function setClsAudit(lhr: LighthouseResult, cls: number, note?: string): void {
 
 function updateLcpBreakdown(lhr: LighthouseResult, estimate: PaintEstimate): void {
   const breakdown = lhr.audits['lcp-breakdown-insight']
-  const items = breakdown?.details?.items
-  if (!breakdown || !Array.isArray(items))
+  if (breakdown?.details?.type !== 'table')
     return
+  const items = breakdown.details.items
   const ttfb = items.find(item => item.subpart === 'Time to first byte')?.duration
   const render = items.find(item => item.subpart === 'Element render delay')
   if (typeof ttfb === 'number' && render) {

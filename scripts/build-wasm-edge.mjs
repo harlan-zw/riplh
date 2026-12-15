@@ -77,3 +77,15 @@ const wasm = wasmModule instanceof WebAssembly.Module
   : wasmModule;`
   writeFileSync(entryFile, source.replace(originalImport, moduleImport))
 }
+
+// All standalone entries share this module. Check the actual instance so a failed
+// init can be retried, and a call made before init points to the public API.
+if (target === 'web') {
+  const entryFile = resolve(outDir, `${outName}.js`)
+  const source = readFileSync(entryFile, 'utf8')
+  const guarded = source.replace(/^export function (?!initSync\()\w+\([^\n]*\) \{$/gm, `$&
+    if (!wasm) throw new Error("Call await init() or initSync() from riplh/wasm before auditing.");`)
+  if (guarded === source || !source.includes('wasm = instance.exports;'))
+    throw new Error(`Unexpected wasm-bindgen initializer in ${entryFile}`)
+  writeFileSync(entryFile, guarded)
+}

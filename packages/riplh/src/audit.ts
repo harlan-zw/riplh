@@ -1,4 +1,4 @@
-import type { AuditChecksOutput, AuditInput, EngineBindings, FullAuditOutput } from './types.js'
+import type { AuditChecksOutput, AuditInput, AuditOutputOptions, EngineBindings, FullAuditOutput } from './types.js'
 
 export type AuditBindings = Pick<EngineBindings, 'auditJson' | 'auditHtml' | 'auditJsonAsync' | 'auditHtmlAsync'> & {
   auditChecksJson: (inputJson: string) => string
@@ -6,9 +6,7 @@ export type AuditBindings = Pick<EngineBindings, 'auditJson' | 'auditHtml' | 'au
   auditWithHtmlAsync?: (inputJson: string, html: string) => Promise<string>
 }
 
-export interface OutputOptions { output?: 'full' | 'checks' }
-
-function checksOnly({ output = 'full' }: OutputOptions = {}) {
+function checksOnly({ output = 'full' }: AuditOutputOptions = {}) {
   if (output !== 'checks' && output !== 'full')
     throw new TypeError('Expected output to be "full" or "checks".')
   return output === 'checks'
@@ -24,22 +22,24 @@ function separateHtml(input: AuditInput) {
   }
 }
 
+// Keep the default signature last so ReturnType describes a full report.
+export interface AuditFunction<Full, Checks> {
+  /** Audit supplied HTML without fetching. Pass the resulting lhr to Lighthouse generateReport. */
+  (input: AuditInput, options?: { output?: 'full' }): Full
+  /** Return scores and measurements only. A missing check did not run. */
+  (input: AuditInput, options: { output: 'checks' }): Checks
+  /** Narrow dynamic output with 'checks' in result. */
+  (input: AuditInput, options?: AuditOutputOptions): Full | Checks
+  (input: AuditInput): Full
+}
+
 export function createAudits(bindings: AuditBindings) {
-  // Put the default signature last so ReturnType still describes a full report.
-  function audit(input: AuditInput, options?: { output?: 'full' }): FullAuditOutput
-  function audit(input: AuditInput, options: { output: 'checks' }): AuditChecksOutput
-  function audit(input: AuditInput, options?: OutputOptions): FullAuditOutput | AuditChecksOutput
-  function audit(input: AuditInput): FullAuditOutput
-  function audit(input: AuditInput, options?: OutputOptions) {
+  const audit: AuditFunction<FullAuditOutput, AuditChecksOutput> = (input, options?: AuditOutputOptions) => {
     const run = checksOnly(options) ? bindings.auditChecksJson : bindings.auditJson
     return JSON.parse(run(JSON.stringify(input)))
   }
 
-  async function auditAsync(input: AuditInput, options?: { output?: 'full' }): Promise<FullAuditOutput>
-  async function auditAsync(input: AuditInput, options: { output: 'checks' }): Promise<AuditChecksOutput>
-  async function auditAsync(input: AuditInput, options?: OutputOptions): Promise<FullAuditOutput | AuditChecksOutput>
-  async function auditAsync(input: AuditInput): Promise<FullAuditOutput>
-  async function auditAsync(input: AuditInput, options?: OutputOptions) {
+  const auditAsync: AuditFunction<Promise<FullAuditOutput>, Promise<AuditChecksOutput>> = async (input, options?: AuditOutputOptions) => {
     const checks = checksOnly(options)
     const run = checks ? bindings.auditChecksJsonAsync : bindings.auditJsonAsync
     if (!run)

@@ -1,3 +1,7 @@
+import type { AuditDetails } from './audit-details.js'
+
+export type * from './audit-details.js'
+
 export interface FetchedResource {
   status?: number | null
   content?: string | null
@@ -61,6 +65,15 @@ export interface CruxFieldData {
   inpMs?: number | null
 }
 
+/** Built-in Lighthouse categories. Use includeSemantic for the optional semantic checks. */
+export type AuditCategory = 'accessibility' | 'agentic-browsing' | 'best-practices' | 'performance' | 'seo'
+
+/** Select the result shape separately from the checks to run. */
+export interface AuditOutputOptions {
+  /** Defaults to a full Lighthouse and axe report. Checks omit diagnostic details. */
+  output?: 'full' | 'checks'
+}
+
 export interface AuditOptions {
   includeCss?: boolean
   includeLayout?: boolean
@@ -70,7 +83,8 @@ export interface AuditOptions {
   experimentalTbt?: boolean
   formFactor?: 'mobile' | 'desktop'
   gatherMode?: 'navigation' | 'snapshot'
-  onlyCategories?: string[] | null
+  /** Omit to run all enabled categories. For a subset, use e.g. ['seo', 'performance']. */
+  onlyCategories?: readonly (AuditCategory | (string & {}))[] | null
 }
 
 export interface AuditInput {
@@ -199,17 +213,19 @@ export interface FinalizePageInput {
   crux?: CruxFieldData | null
 }
 
+export type ScoreDisplayMode = 'binary' | 'numeric' | 'metricSavings' | 'manual' | 'informative' | 'notApplicable' | 'error'
+
 export interface AuditResult {
   id: string
   title: string
   description: string
   score: number | null
-  scoreDisplayMode: string
+  scoreDisplayMode: ScoreDisplayMode
   numericValue?: number
   numericUnit?: string
   displayValue?: string
   explanation?: string
-  details?: Record<string, unknown>
+  details?: AuditDetails
 }
 
 export interface CategoryResult {
@@ -217,10 +233,59 @@ export interface CategoryResult {
   title: string
   description: string
   score: number | null
-  categoryScoreDisplayMode?: string
+  categoryScoreDisplayMode?: 'gauge' | 'fraction'
   auditRefs: Array<{ id: string, weight: number, group?: string, acronym?: string }>
 }
 
+/** Settings used for the supplied document. Unused Chrome controls have neutral values. */
+export interface LighthouseSettings {
+  channel: 'riplh'
+  output: 'json'
+  locale: 'en-US'
+  formFactor: 'mobile' | 'desktop'
+  screenEmulation: {
+    width: number
+    height: number
+    deviceScaleFactor: number
+    mobile: boolean
+    disabled: boolean
+  }
+  emulatedUserAgent: false
+  throttlingMethod: 'provided' | 'simulate'
+  throttling: {
+    rttMs: number
+    throughputKbps: number
+    cpuSlowdownMultiplier: number
+    requestLatencyMs: number
+    downloadThroughputKbps: number
+    uploadThroughputKbps: number
+  }
+  onlyCategories: string[] | null
+  onlyAudits: null
+  skipAudits: null
+  auditMode: true
+  gatherMode: false
+  disableStorageReset: true
+  clearStorageTypes: []
+  debugNavigation: false
+  skipAboutBlank: true
+  usePassiveGathering: true
+  disableFullPageScreenshot: true
+  ignoreStatusCode: false
+  blankPage: 'about:blank'
+  maxWaitForFcp: number
+  maxWaitForLoad: number
+  pauseAfterFcpMs: number
+  pauseAfterLoadMs: number
+  networkQuietThresholdMs: number
+  cpuQuietThresholdMs: number
+  blockedUrlPatterns: null
+  additionalTraceCategories: null
+  extraHeaders: null
+  precomputedLanternData: null
+}
+
+/** Pass directly to Lighthouse's generateReport(lhr, 'html'). */
 export interface LighthouseResult {
   lighthouseVersion: string
   requestedUrl: string
@@ -230,14 +295,23 @@ export interface LighthouseResult {
   fetchTime: string
   gatherMode: 'navigation' | 'snapshot'
   userAgent: string
-  environment: Record<string, unknown>
-  configSettings: Record<string, unknown>
+  environment: {
+    hostUserAgent: string
+    networkUserAgent: string
+    /** Zero when the engine did not measure a Chrome benchmark. */
+    benchmarkIndex: number
+    credits: Record<string, string>
+  }
+  configSettings: LighthouseSettings
   runWarnings: string[]
   audits: Record<string, AuditResult>
   categories: Record<string, CategoryResult>
   categoryGroups: Record<string, { title: string }>
-  timing: Record<string, unknown>
-  i18n: Record<string, unknown>
+  timing: {
+    total: number
+    entries: Array<{ name: string, entryType: string, startTime: number, duration: number }>
+  }
+  i18n: { rendererFormattedStrings: Record<string, string> }
 }
 
 export interface AxeNodeResult {
@@ -313,7 +387,7 @@ export interface BrowserProvenance {
 
 export type AuditCheck = [
   score: number | null,
-  scoreDisplayMode: string,
+  scoreDisplayMode: ScoreDisplayMode,
   numericValue: number | null,
   numericUnit: string | null,
 ]
@@ -577,6 +651,15 @@ export interface AuditUrlOptions {
   robotsTxt?: FetchedResource | null
   /** Pre-fetched `/llms.txt` override (pass `null` to skip fetching). */
   llmsTxt?: FetchedResource | null
+}
+
+/** Reuse this client across URLs to share asset and browser caches. */
+export interface Auditor {
+  /** Fetch and audit one URL, optionally using a prefetched document. */
+  auditUrl: (url: string, options?: AuditUrlOptions) => Promise<FullAuditOutput>
+  cache: SiteAssetCache
+  /** Release the browser adapter after the last URL finishes. */
+  close: () => Promise<void>
 }
 
 export interface AuditorOptions {

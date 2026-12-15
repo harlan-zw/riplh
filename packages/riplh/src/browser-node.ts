@@ -98,7 +98,7 @@ function formatStderrSnippet(stderrBuf: string): string {
 
 /**
  * Launches a lightweight headless Chrome or `chrome-headless-shell` process for Layer 2 auditing.
- * Pass the returned object directly to `createAuditor({ browser })`.
+ * Pass the result to `createBrowserLayer()`, then pass that adapter to `createAuditor({ browser })`.
  */
 export async function launchBrowser(options: LaunchBrowserOptions = {}): Promise<LaunchedBrowser> {
   const executablePath = options.executablePath || findChromeExecutable()

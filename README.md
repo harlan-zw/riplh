@@ -85,23 +85,34 @@ pnpm add riplh
 
 ### Quickstart
 
-Audit raw HTML in memory with zero network calls, or reuse a shared auditor across URLs:
+Audit HTML without network requests. The default result includes a Lighthouse report and axe results.
 
 ```ts
-import { auditHtml } from 'riplh'
+import { audit } from 'riplh'
+
+const page = { url: 'https://example.com/', html: '<title>Pricing</title>' }
+const { lhr } = audit(page)
+console.log(lhr.audits['document-title']?.score) // 1
+```
+
+If you already use Lighthouse, pass `lhr` directly to `generateReport(lhr, 'html')` from `lighthouse`.
+For scores alone, use `audit(page, { output: 'checks' })`. The compact result omits report details.
+
+For one live URL, import `auditUrl` from `riplh/runner`. For multiple pages, reuse the same asset cache.
+
+```ts
 import { createAuditor } from 'riplh/runner'
 
-// 1. Audit raw HTML in memory (zero network)
-const report = auditHtml(
-  'https://example.com/',
-  '<!DOCTYPE html><html lang="en"><head><title>Hi</title></head><body><main><h1>Hi</h1></main></body></html>',
-)
-console.log(report.lhr.categories.seo?.score)
-
-// 2. Audit live URLs with site-wide asset caching
 const auditor = createAuditor()
-const page1 = await auditor.auditUrl('https://example.com/')
-const page2 = await auditor.auditUrl('https://example.com/about')
+try {
+  for (const path of ['/', '/about']) {
+    const { lhr } = await auditor.auditUrl(`https://example.com${path}`)
+    console.log(path, lhr.categories.seo?.score)
+  }
+}
+finally {
+  await auditor.close()
+}
 ```
 
 ### CLI
@@ -216,7 +227,6 @@ const finalReport = finalizePageAudit({
 ```
 
 Call `extractSubresourceManifest({ url, html, finalUrl })` when you only need subresource URLs (`stylesheetUrls`, `scriptUrls`, `imageUrls`, `preloadUrls`) before auditing.
-Use `riplh/wasm/runner` and `riplh/wasm/pipeline` to share that instance.
 
 ### Cloudflare Workers and WebAssembly
 
@@ -233,7 +243,18 @@ export default {
 }
 ```
 
-Outside `workerd` (such as browsers or standalone WASM runtimes), import from `riplh/wasm` and call `await default()` or `initSync()` before auditing.
+In a browser, initialise the standalone module once before the first audit.
+
+```ts
+import init, { audit } from 'riplh/wasm'
+
+await init()
+const { lhr } = audit({ url: location.href, html: document.documentElement.outerHTML })
+console.log(lhr.categories.seo?.score)
+```
+
+If you supply the bytes, use `initSync({ module: bytes })` from `riplh/wasm`.
+Use `riplh/wasm/runner` and `riplh/wasm/pipeline` to share that instance.
 
 ### Rust crate
 
