@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use serde_json::{Value, json};
 
-use super::{AuditResult, make_node_item, make_table_details};
+use super::{AuditResult, make_node_item, make_node_row, make_table_details};
 use crate::accname::compute_accessible_name;
 use crate::aria_spec::is_valid_bcp47_lang;
 use crate::css::StyleEngine;
@@ -673,7 +673,7 @@ fn audit_crawlable_anchors(doc: &Document, input: &AuditInput) -> AuditResult {
       continue;
     }
     if raw_href.starts_with("file:") {
-      failing.push(json!({"node": make_node_item(doc, id, None)}));
+      failing.push(make_node_row(doc, id, None));
       continue;
     }
     if !el.in_svg && el.attr("name").is_some_and(|n| !n.trim().is_empty()) {
@@ -684,13 +684,13 @@ fn audit_crawlable_anchors(doc: &Document, input: &AuditInput) -> AuditResult {
       if HREF_ASSOC.iter().any(|a| el.has_attr(a))
         || CLICK_HANDLER_ATTRS.iter().any(|a| el.has_attr(a))
       {
-        failing.push(json!({"node": make_node_item(doc, id, None)}));
+        failing.push(make_node_row(doc, id, None));
       }
       continue;
     }
 
     if matches_js_void_zero(&raw_href) {
-      failing.push(json!({"node": make_node_item(doc, id, None)}));
+      failing.push(make_node_row(doc, id, None));
       continue;
     }
 
@@ -713,7 +713,7 @@ fn audit_crawlable_anchors(doc: &Document, input: &AuditInput) -> AuditResult {
         true
       };
       if !valid {
-        failing.push(json!({"node": make_node_item(doc, id, None)}));
+        failing.push(make_node_row(doc, id, None));
       }
     }
   }
@@ -912,7 +912,7 @@ pub fn audit_image_alt(doc: &Document, styles: &StyleEngine) -> AuditResult {
   let passed = failing.is_empty();
   let items: Vec<Value> = failing
     .iter()
-    .map(|&id| json!({"node": make_node_item(doc, id, Some("Fix: Element does not have an alt attribute"))}))
+    .map(|&id| make_node_row(doc, id, Some("Fix: Element does not have an alt attribute")))
     .collect();
   AuditResult::binary(
     "image-alt",

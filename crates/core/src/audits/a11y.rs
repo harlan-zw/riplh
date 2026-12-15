@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
-use super::{AuditResult, make_node_item, make_table_details};
+use super::{AuditResult, make_node_row, make_table_details};
 use crate::accname::compute_accessible_name;
 use crate::aria_spec::{
   GLOBAL_ARIA_ATTRS, effective_role, is_attr_allowed_for_role, is_deprecated_role,
@@ -38,7 +38,7 @@ impl A11yRuleOutcome {
       .failing_nodes
       .iter()
       .take(50)
-      .map(|(nid, reason)| json!({"node": make_node_item(doc, *nid, Some(reason))}))
+      .map(|(nid, reason)| make_node_row(doc, *nid, Some(reason)))
       .collect();
     AuditResult::binary(
       self.id,

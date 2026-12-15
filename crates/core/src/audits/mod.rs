@@ -8,7 +8,7 @@ pub mod semantic;
 pub mod seo;
 
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::html::{Document, NodeId};
 
@@ -122,24 +122,31 @@ impl AuditResult {
 }
 
 pub fn make_node_item(doc: &Document, node_id: NodeId, explanation: Option<&str>) -> Value {
-  let mut obj = serde_json::json!({
-    "type": "node",
-    "lhId": format!("page-node-{}", node_id),
-    "selector": doc.selector_for(node_id),
-    "snippet": doc.snippet_for(node_id),
-    "nodeLabel": doc.element(node_id).map(|e| e.tag.as_str()).unwrap_or(""),
-  });
+  let mut obj = Map::new();
+  obj.insert("type".into(), Value::from("node"));
+  obj.insert("lhId".into(), Value::String(format!("page-node-{node_id}")));
+  obj.insert("selector".into(), Value::String(doc.selector_for(node_id)));
+  obj.insert("snippet".into(), Value::String(doc.snippet_for(node_id)));
+  let label = doc.element(node_id).map_or("", |e| e.tag.as_str());
+  obj.insert("nodeLabel".into(), Value::from(label));
   if let Some(exp) = explanation {
-    obj["explanation"] = Value::String(exp.to_string());
+    obj.insert("explanation".into(), Value::from(exp));
   }
-  obj
+  Value::Object(obj)
+}
+
+fn make_node_row(doc: &Document, node_id: NodeId, explanation: Option<&str>) -> Value {
+  // Move the nested diagnostic into its row. json! would copy all its strings.
+  let mut row = Map::new();
+  row.insert("node".into(), make_node_item(doc, node_id, explanation));
+  Value::Object(row)
 }
 
 pub fn make_table_details(headings: Value, items: Vec<Value>) -> Value {
   // Move the rows into the report. json! would serialize the entire table again.
-  Value::Object(serde_json::Map::from_iter([
-    ("type".into(), Value::from("table")),
-    ("headings".into(), headings),
-    ("items".into(), Value::Array(items)),
-  ]))
+  let mut table = Map::new();
+  table.insert("type".into(), Value::from("table"));
+  table.insert("headings".into(), headings);
+  table.insert("items".into(), Value::Array(items));
+  Value::Object(table)
 }

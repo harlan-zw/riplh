@@ -306,6 +306,22 @@ fn run_audit_with_document(input: &AuditInput, doc: Document) -> FullAuditOutput
     needs_browser,
     run_warnings,
   } = evaluate(input, doc);
+  let timestamp = input
+    .fetch_time
+    .as_deref()
+    .unwrap_or("2026-12-03T00:00:00.000Z");
+  let axe = if input.options.include_axe {
+    build_axe_results(&doc, input.effective_url(), timestamp, &a11y_outcomes)
+  } else {
+    axe::empty_axe_results(input.effective_url(), timestamp)
+  };
+  let element_count = doc.element_count;
+  let max_dom_depth = doc.max_depth;
+  let stylesheets_parsed = doc.inline_styles.len() + input.stylesheets.len();
+  // Free the DOM and rule findings before allocating the remaining report metadata.
+  drop(doc);
+  drop(a11y_outcomes);
+
   // 7. Emit every audit in the Lighthouse registry, including opted-out audits with `score: None`.
   for &audit_id in ALL_AUDITS {
     let key = audit_id.as_str();
@@ -325,23 +341,14 @@ fn run_audit_with_document(input: &AuditInput, doc: Document) -> FullAuditOutput
     }
   }
 
-  let timestamp = input
-    .fetch_time
-    .as_deref()
-    .unwrap_or("2026-12-03T00:00:00.000Z");
-  let axe = if input.options.include_axe {
-    build_axe_results(&doc, input.effective_url(), timestamp, &a11y_outcomes)
-  } else {
-    axe::empty_axe_results(input.effective_url(), timestamp)
-  };
   let lhr = build_lhr(input, audit_map, timestamp, 0.0, run_warnings);
 
   let (agentic_passed, agentic_applicable) = lhr.agentic_counts();
   let stats = AuditStats {
     html_bytes: input.html.len(),
-    element_count: doc.element_count,
-    max_dom_depth: doc.max_depth,
-    stylesheets_parsed: doc.inline_styles.len() + input.stylesheets.len(),
+    element_count,
+    max_dom_depth,
+    stylesheets_parsed,
     agentic_passed,
     agentic_applicable,
     ssr_image_cls,
@@ -1070,6 +1077,32 @@ mod tests {
       "div#gallery > img:nth-of-type(1)", "div#gallery > img:nth-of-type(3)",
       r#"img[id="3:foo.bar"]"#, "img#normal", r#"img[id="a\"b\\c"]"#,
     ]);
+  }
+
+  #[test]
+  fn axe_keeps_both_failures_and_manual_reviews_for_the_same_rule() {
+    let out = run_audit(&minimal_input(
+      r#"<body><button id="bad" aria-expanded="invalid">A</button><button id="check" aria-describedby="missing">B</button></body>"#,
+    ));
+    let rule = "aria-valid-attr-value";
+    let failed = out.axe.violations.iter().find(|v| v.id == rule).unwrap();
+    let review = out.axe.incomplete.iter().find(|v| v.id == rule).unwrap();
+    assert_eq!(failed.nodes[0].target, ["button#bad"]);
+    assert_eq!(review.nodes[0].target, ["button#check"]);
+    assert!(!out.axe.passes.iter().any(|v| v.id == rule));
+  }
+
+  #[test]
+  fn lighthouse_and_axe_keep_the_same_truncated_unicode_snippet() {
+    let prefix = "猫".repeat(79);
+    let input = minimal_input(&format!("<body><img src='{prefix}&quot;more'></body>"));
+    let out = run_audit(&input);
+    let node = &out.lhr.audits["image-alt"].details.as_ref().unwrap()["items"][0]["node"];
+    let images = out.axe.violations.iter().find(|v| v.id == "image-alt").unwrap();
+    assert_eq!(node["snippet"], format!(r#"<img src="{prefix}&quot;...">"#));
+    assert_eq!(node["snippet"], images.nodes[0].html);
+    assert_eq!(node["selector"], images.nodes[0].target[0]);
+    assert_eq!(node["explanation"], images.nodes[0].failure_summary);
   }
 
   #[test]

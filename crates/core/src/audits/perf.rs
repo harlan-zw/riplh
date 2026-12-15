@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
-use super::{AuditResult, make_node_item, make_table_details};
+use super::{AuditResult, make_node_item, make_node_row, make_table_details};
 use crate::css::StyleEngine;
 use crate::html::dom::ScriptKind;
 use crate::html::url::ParsedUrl;
@@ -801,7 +801,7 @@ pub(crate) fn run_perf_audits_with_shell(
         unsized_imgs
           .iter()
           .take(30)
-          .map(|&nid| json!({"node": make_node_item(doc, nid, Some("Missing width/height attribute or CSS aspect-ratio"))}))
+          .map(|&nid| make_node_row(doc, nid, Some("Missing width/height attribute or CSS aspect-ratio")))
           .collect(),
       ))
     },
@@ -924,7 +924,7 @@ pub(crate) fn run_perf_audits_with_shell(
         },
         Some(make_table_details(
           json!([{"key": "node", "valueType": "node", "label": "Hero Image Candidate"}]),
-          vec![json!({"node": make_node_item(doc, nid, None)})],
+          vec![make_node_row(doc, nid, None)],
         )),
       )
     }
